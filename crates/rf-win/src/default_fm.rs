@@ -233,6 +233,9 @@ pub fn should_forward_to_explorer(arg: &str) -> bool {
 /// is ours, and the loop guard then dropped it. Measured here: three opens of Control Panel through this verb, three windows, and
 /// rustyfiles never called.
 pub fn open_place_in_explorer(arg: &str) -> bool {
+    if crate::arasaka::replaces_explorer() {
+        return crate::arasaka::explorer(arg.trim().trim_matches('"')).is_ok();
+    }
     use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::core::{PCWSTR, w};
     let file = crate::wide::wide(arg.trim().trim_matches('"'));

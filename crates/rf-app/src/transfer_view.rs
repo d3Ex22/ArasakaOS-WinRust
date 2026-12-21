@@ -582,7 +582,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         let vid = v.id;
         icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
     };
-    let green: Hsla = gpui_kit::rgb(0x30D158).into();
+    let green: Hsla = crate::arasaka::ok(p, 0x30D158);
     match v.stage {
         Stage::Result(Outcome::Failed) => {
             let details = {

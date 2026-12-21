@@ -9941,7 +9941,7 @@ impl FolderView {
                 use rf_core::sortkeys::{SYNC_ALWAYS_HERE, SYNC_AVAILABLE, SYNC_ONLINE_ONLY, sync_rank};
                 let state = match sync_rank(e) {
                     SYNC_ONLINE_ONLY => Some((L::Cloud, p.accent, t!("Yalnızca çevrimiçi"))),
-                    SYNC_ALWAYS_HERE => Some((L::CircleCheck, gpui_kit::rgb(0x2EA043).into(), t!("Her zaman bu cihazda"))),
+                    SYNC_ALWAYS_HERE => Some((L::CircleCheck, crate::arasaka::ok(&p, 0x2EA043), t!("Her zaman bu cihazda"))),
                     SYNC_AVAILABLE => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
                     _ => None,
                 };
@@ -9960,7 +9960,7 @@ impl FolderView {
                 use rf_core::sortkeys::{SYNC_ALWAYS_HERE, SYNC_ONLINE_ONLY, sync_rank};
                 let (icon, color, tip) = match sync_rank(e) {
                     SYNC_ONLINE_ONLY => (Some(L::Cloud), p.accent, t!("Yalnızca çevrimiçi")),
-                    SYNC_ALWAYS_HERE => (Some(L::CircleCheck), gpui_kit::rgb(0x2EA043).into(), t!("Her zaman bu cihazda")),
+                    SYNC_ALWAYS_HERE => (Some(L::CircleCheck), crate::arasaka::ok(&p, 0x2EA043), t!("Her zaman bu cihazda")),
                     _ => (None, p.text, ""),
                 };
                 icon.map(|ic| {
@@ -11247,9 +11247,9 @@ impl FolderView {
                                         div()
                                             .h(px(6.))
                                             .w_full()
-                                            .rounded_full()
+                                            .rounded(theme::RADIUS_SM)
                                             .bg(p.pressed)
-                                            .child(div().h_full().rounded_full().bg(bar_color).w(relative(frac))),
+                                            .child(div().h_full().rounded(theme::RADIUS_SM).bg(bar_color).w(relative(frac))),
                                     )
                                     // free of total, and how full in per cent at the right (a Discord request: the card had room for it)
                                     .child(

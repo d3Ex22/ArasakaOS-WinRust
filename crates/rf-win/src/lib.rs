@@ -8,6 +8,7 @@ pub mod appvolume;
 pub mod tr;
 pub mod apppkg;
 pub mod apps;
+pub mod arasaka;
 pub mod package;
 pub mod autoplay;
 pub mod datefmt;

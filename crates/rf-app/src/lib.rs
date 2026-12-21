@@ -19,6 +19,7 @@ pub(crate) use linux_stubs::{
 };
 
 mod actions;
+mod arasaka;
 #[cfg(windows)]
 mod admin_helper;
 mod torrent_choice;
@@ -1399,7 +1400,7 @@ pub fn main() {
                     rf_win::default_fm::note_forward(&arg);
                     rf_win::handover::trace("main: handed to Explorer, this process ends");
                     rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
+                    let _ = rf_win::arasaka::explorer(&arg);
                     return;
                 }
                 if shell_namespace {

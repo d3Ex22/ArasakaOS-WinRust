@@ -3541,6 +3541,7 @@ pub fn apply_component_theme(cx: &mut App) {
     } else {
         Theme::update(cx, |t| t.font_family = ".SystemUIFont".into());
     }
+    crate::arasaka::apply_component(cx);
 }
 
 /// Rasterize the common pack icons before the next paint. A new pack (or a new light/dark variant)

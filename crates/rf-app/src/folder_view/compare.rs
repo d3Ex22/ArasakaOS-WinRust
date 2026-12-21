@@ -382,7 +382,7 @@ pub(crate) fn summary_chips(s: &panecompare::Summary, busy: bool, p: &Palette) -
             gpui_kit::component::h_flex()
                 .gap_1()
                 .items_center()
-                .child(Icon::new(L::CircleCheck).size(px(12.)).text_color(rgb(0x30D158)))
+                .child(Icon::new(L::CircleCheck).size(px(12.)).text_color(crate::arasaka::ok(p, 0x30D158)))
                 .child(t!("Klasörler aynı"))
                 .into_any_element(),
         ];

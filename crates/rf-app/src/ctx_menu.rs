@@ -741,14 +741,12 @@ impl FolderView {
                     }));
                 }
             } else if rf_win::fileactions::is_disk_image(&p) && !in_archive && rf_win::fileactions::has_verb(&p, "mount") {
-                // a disk image: Windows' own Mount, which was only under "Show more options" (issue 310)
+                // a disk image: Windows' own Mount, which was only under "Show more options" (issue 310). ArasakaOS: mounted by
+                // rust-explorer, whose drive opens here; shell32's verb opens an Explorer window
                 v.push(Item::action(t!("Bağla"), icon(L::Disc3), move |_, _| {
-                    let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "mount", cursor()) {
-                            log::warn!("mount: {e:#}");
-                        }
-                    });
+                    if let Err(e) = rf_win::arasaka::explorer(&p.to_string_lossy()) {
+                        log::warn!("mount: {e:#}");
+                    }
                 }));
             } else if rf_win::fileactions::is_inf(&p) && !in_archive && rf_win::fileactions::has_verb(&p, "install") {
                 // a setup information file: the Install verb Windows gives it which was only under Show more options (issue 3375)

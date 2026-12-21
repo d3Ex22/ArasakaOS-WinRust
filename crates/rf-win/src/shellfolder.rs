@@ -450,6 +450,10 @@ pub(crate) fn id_list(parsing: &str) -> anyhow::Result<*mut ITEMIDLIST> {
 
 /// Opens an item with the shell's default verb (what a double-click in Explorer does).
 pub fn open(parsing: &str) -> anyhow::Result<()> {
+    if is_applet(parsing) {
+        crate::arasaka::explorer(parsing)?;
+        return Ok(());
+    }
     let pidl = id_list(parsing)?;
     unsafe {
         let mut info = SHELLEXECUTEINFOW {

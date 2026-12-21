@@ -641,7 +641,8 @@ fn apply(cx: &mut App, role: Role) {
         Role::Main => (false, false),
     };
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
-    let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
+    // ArasakaOS answers Win+E itself: taken here only in a build with RUSTYFILES_WIN_E
+    let win_e = option_env!("RUSTYFILES_WIN_E").is_some() && win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     let task_manager = task_manager_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.hypertask_key), hypertask_installed(), dock_enabled);
     if !win && !alt && !win_e && !task_manager {
         stop_because(cx, "both settings are off");

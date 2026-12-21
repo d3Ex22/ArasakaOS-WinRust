@@ -161,6 +161,11 @@ fn is_run_dialog_path(path: &Path) -> bool {
 /// which other programs rewrite: 360 Total Security points it at its own program and renames its `DelegateExecute`, after which the
 /// chooser never appeared from rustyfiles while it still did from Explorer (issue 1147, found by the reporter).
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // ArasakaOS: shell32's "mount" opens an Explorer window; rust-explorer mounts the image instead
+    if crate::fileactions::is_disk_image(path) && path.is_file() && crate::fileactions::has_verb(path, "mount") {
+        crate::arasaka::explorer(&path.to_string_lossy())?;
+        return Ok(());
+    }
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {

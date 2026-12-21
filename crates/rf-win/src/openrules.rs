@@ -114,7 +114,8 @@ pub fn together_or_alone(files: Vec<std::path::PathBuf>, own: impl Fn(&Path) -> 
 /// the UI thread.
 pub fn open_many(files: Vec<std::path::PathBuf>, sort: SortSpec) {
     let rules = rules();
-    let own = |f: &Path| default_for(f, &rules, |p| p.is_dir()).is_some() || opens_with_its_folder(f);
+    // (ArasakaOS: disk images one by one, so that `shell::open` hands them to rust-explorer, not shell32's mount)
+    let own = |f: &Path| default_for(f, &rules, |p| p.is_dir()).is_some() || opens_with_its_folder(f) || crate::fileactions::is_disk_image(f);
     let (together, alone) = together_or_alone(files, own);
     let together = if together.is_empty() {
         together

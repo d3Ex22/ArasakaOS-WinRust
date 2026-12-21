@@ -7099,7 +7099,7 @@ impl Workspace {
             .gap_1()
             .items_center()
             .when(explorer_look, |d| d.rounded(theme::RADIUS))
-            .when(!explorer_look, |d| d.rounded_full())
+            .when(!explorer_look, |d| d.rounded(theme::RADIUS))
             .bg(if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
             .border_1()
             .border_color(if focused { p.accent } else { p.border })
@@ -8996,9 +8996,9 @@ impl Workspace {
                     .mt(px(5.))
                     .h(px(2.))
                     .w_full()
-                    .rounded_full()
+                    .rounded(theme::RADIUS_SM)
                     .bg(p.pressed)
-                    .child(div().h_full().rounded_full().bg(if frac > 0.9 { p.danger } else { p.accent }).w(relative(frac)));
+                    .child(div().h_full().rounded(theme::RADIUS_SM).bg(if frac > 0.9 { p.danger } else { p.accent }).w(relative(frac)));
                 if !space_numbers {
                     return line.into_any_element();
                 }

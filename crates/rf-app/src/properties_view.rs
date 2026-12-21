@@ -1924,7 +1924,7 @@ impl PropsView {
         let Some(s) = &self.signatures else { return vec![] };
         let mut out = Vec::new();
         let (ok_icon, color, text) = match &s.verdict {
-            Ok(()) => (L::ShieldCheck, hsla(140. / 360., 0.6, 0.45, 1.), t!("Bu dijital imza geçerli.").to_string()),
+            Ok(()) => (L::ShieldCheck, crate::arasaka::ok(p, 0x2EB85C), t!("Bu dijital imza geçerli.").to_string()),
             Err(e) => (L::ShieldAlert, p.danger, format!("{} ({})", t!("Bu dijital imza geçerli değil."), verdict_reason(e))),
         };
         out.push(

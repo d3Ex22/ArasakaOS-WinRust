@@ -179,7 +179,7 @@ pub(crate) fn edit(index: Option<usize>, window: &mut Window, cx: &mut App) {
                         });
                         cx.refresh_windows();
                     })))
-                .children(error.read(cx).clone().map(|msg| div().text_color(rgb(0xd84949)).child(msg))))
+                .children(error.read(cx).clone().map(|msg| div().text_color(palette.danger).child(msg))))
             .on_ok(move |_, _, cx| {
                 let label = label_in.read(cx).value().trim().to_owned();
                 let program = program_in.read(cx).value().trim().trim_matches('"').to_owned();
