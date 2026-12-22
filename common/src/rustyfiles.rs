@@ -105,7 +105,7 @@ pub fn theme_toml(look: &Look) -> String {
 /// one-time migration from turning the background process back on for a file it takes for one from before 1.2.0.
 fn settings_keys(look: &Look) -> toml::Table {
     use toml::Value::{Boolean, Integer, String as Text};
-    let off = ["auto_update", "beta_updates", "addons_auto_update", "catch_explorer_windows", "run_in_background", "directlook_enabled", "quick_search", "dock_enabled", "ferry_enabled", "state_api", "seasonal_decor"];
+    let off = ["auto_update", "beta_updates", "addons_auto_update", "catch_explorer_windows", "run_in_background", "directlook_enabled", "quick_search", "dock_enabled", "ferry_enabled", "state_api", "seasonal_decor", "show_whats_new"];
     let on = ["star_asked", "donate_never", "tips_off", "quick_setup_closed", "background_offered"];
     let mut t = toml::Table::new();
     t.insert("first_start_ms".into(), Integer(1));
