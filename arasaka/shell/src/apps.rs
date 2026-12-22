@@ -1,6 +1,15 @@
 //! The open app windows and what the dock does with them: start an app, bring a window forward, minimize it.
 use crate::config::Pin;
-use std::{cell::RefCell, collections::HashMap, time::{Duration, Instant}};
+use winrust_common::launch::shell_run;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, PROPERTYKEY, RECT, WPARAM},
@@ -10,7 +19,7 @@ use windows::{
             Packaging::Appx::GetApplicationUserModelId,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ, StructuredStorage::PropVariantToStringAlloc},
+            Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM_READ, StructuredStorage::PropVariantToStringAlloc},
             Environment::ExpandEnvironmentStringsW,
             Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess},
         },
@@ -18,7 +27,7 @@ use windows::{
             Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL, INPUT, IsWindowEnabled, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_E, VK_LWIN},
             Shell::{
                 ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager, IShellLinkW, PropertiesSystem::SHGetPropertyStoreForWindow, QUNS_RUNNING_D3D_FULL_SCREEN,
-                SHQueryUserNotificationState, ShellExecuteW, ShellLink,
+                SHQueryUserNotificationState, ShellLink,
             },
             WindowsAndMessaging::*,
         },
@@ -224,6 +233,52 @@ pub fn let_forward() {
     }
 }
 
+/// The starts under way.
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// A start under way until dropped, by a panic too.
+struct Starting;
+
+impl Starting {
+    fn new() -> Self {
+        STARTING.fetch_add(1, SeqCst);
+        Self
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Runs `start` on a thread of its own: it waits on disks and other programs, and handles the thread's messages
+/// meanwhile, which would find the shell busy. Two starts asked one after the other have no order.
+pub fn begin(start: impl FnOnce() + Send + 'static) {
+    let starting = Starting::new();
+    aside(move || {
+        let _starting = starting;
+        start();
+    });
+}
+
+/// `begin`, for a start the end of the process does not wait for: it asks the user for admin rights.
+fn aside(start: impl FnOnce() + Send + 'static) {
+    let_forward();
+    std::thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        start();
+    });
+}
+
+/// Waits for the starts under way, no longer than `most`: the end of the process would take them with it.
+pub fn finish_starts(most: Duration) {
+    let since = std::time::Instant::now();
+    while STARTING.load(SeqCst) > 0 && since.elapsed() < most {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 thread_local! {
     /// Windows we minimized while maximized: some lose that flag, and must still come back maximized.
     static WAS_MAX: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
@@ -236,6 +291,11 @@ enum Bring {
     Maximized,
     Switch,
     Activate,
+}
+
+/// `place` shown maximized, by the window's own thread when it can: a program that does not answer must not hold the shell.
+fn maximized(place: WINDOWPLACEMENT) -> WINDOWPLACEMENT {
+    WINDOWPLACEMENT { flags: place.flags | WPF_ASYNCWINDOWPLACEMENT, showCmd: SW_SHOWMAXIMIZED.0 as u32, ..place }
 }
 
 fn bring_how(iconic: bool, placed: bool, was_max: bool) -> Bring {
@@ -255,10 +315,10 @@ pub fn focus(h: HWND) {
         let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let placed = GetWindowPlacement(h, &mut place).is_ok();
         let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == h.0 as isize).map(|i| v.swap_remove(i)).is_some());
-        match bring_how(IsIconic(h).as_bool(), placed, remembered || place.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0) {
+        let how = bring_how(IsIconic(h).as_bool(), placed, remembered || place.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
+        match how {
             Bring::Maximized => {
-                place.showCmd = SW_SHOWMAXIMIZED.0 as u32;
-                if SetWindowPlacement(h, &place).is_err() {
+                if SetWindowPlacement(h, &maximized(place)).is_err() {
                     SwitchToThisWindow(h, true);
                 }
             }
@@ -268,8 +328,9 @@ pub fn focus(h: HWND) {
             Bring::Switch => SwitchToThisWindow(h, true),
             Bring::Activate => {}
         }
-        // the foreground lock can leave it minimized, as WinRust's bar found; async, as a hung app must not hang the shell
-        if IsIconic(h).as_bool() && !held(h) {
+        // the foreground lock can leave it minimized, as WinRust's bar found; async, as a hung app must not hang the shell.
+        // One on its way to maximized may still be minimized, and would come back at its normal size
+        if how != Bring::Maximized && IsIconic(h).as_bool() && !held(h) {
             let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         let top = dialog_of(h);
@@ -357,13 +418,11 @@ pub fn held(h: HWND) -> bool {
     arasaka_winfx::hub::held(pid_of(h))
 }
 
-thread_local! {
-    static GAMES: RefCell<arasaka_winfx::games::Filter> = RefCell::new(arasaka_winfx::games::Filter::unblocking());
-}
+static GAMES: LazyLock<Mutex<arasaka_winfx::games::Filter>> = LazyLock::new(|| Mutex::new(arasaka_winfx::games::Filter::unblocking()));
 
 /// Starts reading the game stores' libraries, so that the first program started finds them read.
 pub fn preload() {
-    GAMES.with(|_| ());
+    LazyLock::force(&GAMES);
 }
 
 /// Starts program `exe` held until the window module is in it, so that its first window opens played: false when the
@@ -374,7 +433,11 @@ fn start_held(exe: &str, args: &str, dir: Option<&str>, show: Option<u16>) -> bo
         return false;
     }
     let Some(modules) = arasaka_winfx::trust::program_folder() else { return false };
-    if GAMES.with_borrow_mut(|g| g.leave_start(std::path::Path::new(exe), args, &arasaka_winfx::games::windir())).is_some() {
+    // a program on a share that is gone is waited for here, not with the libraries held from the other starts
+    if std::fs::File::open(exe).is_err() {
+        return false;
+    }
+    if GAMES.lock().unwrap_or_else(PoisonError::into_inner).leave_start(std::path::Path::new(exe), args, &arasaka_winfx::games::windir()).is_some() {
         return false;
     }
     arasaka_winfx::inject::start(exe, args, dir, show, modules).is_ok()
@@ -384,7 +447,11 @@ fn start_held(exe: &str, args: &str, dir: Option<&str>, show: Option<u16>) -> bo
 /// Windows' own folder handler starts a hidden Explorer to show them. Programs go through WinRust's launcher, which
 /// starts them with the user's own token, also without Explorer.
 pub fn open(target: &str) {
-    let_forward();
+    let target = target.to_string();
+    begin(move || open_now(&target));
+}
+
+fn open_now(target: &str) {
     if target.to_ascii_lowercase().starts_with("ms-settings:") {
         winrust_common::settings::open(target);
     } else if let Some(rx) = winrust_common::file_manager().filter(|_| target.eq_ignore_ascii_case("shell:RecycleBinFolder") || std::path::Path::new(target).is_dir()) {
@@ -395,7 +462,7 @@ pub fn open(target: &str) {
         }
     } else if target.to_ascii_lowercase().ends_with(".lnk") && link(target).is_some_and(|(exe, args, dir, show)| start_held(&exe, &args, Some(&dir), show)) {
     } else {
-        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+        shell_run("open", target, "", "", SW_SHOWNORMAL.0);
     }
 }
 
@@ -423,7 +490,12 @@ pub fn start(p: &Pin) {
 /// Starts a Store app (`Family!App`, alone or after `shell:AppsFolder\`) through Windows' activation manager: Explorer
 /// fails on some of them with "Class not registered". Anything else opens as Explorer would.
 pub fn launch(target: &str) {
-    let_forward();
+    let target = target.to_string();
+    begin(move || launch_now(&target));
+}
+
+/// `launch`, done when it returns.
+pub fn launch_now(target: &str) {
     let id = target.strip_prefix(r"shell:AppsFolder\").unwrap_or(target);
     if id.contains('!') && !id.contains('\\') {
         let started = unsafe { CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
@@ -431,9 +503,9 @@ pub fn launch(target: &str) {
         if started.is_ok() {
             return;
         }
-        return open(&format!(r"shell:AppsFolder\{id}"));
+        return open_now(&format!(r"shell:AppsFolder\{id}"));
     }
-    open(target)
+    open_now(target)
 }
 
 /// Windows' Run box. Explorer shows it for Win+R; without Explorer, shell32's RunFileDlg (ordinal 61) does. It runs a
@@ -545,7 +617,8 @@ pub fn close(h: HWND) {
 }
 
 fn elevated_taskkill(args: &str) {
-    unsafe { ShellExecuteW(None, w!("runas"), w!("taskkill.exe"), &HSTRING::from(args), None, SW_HIDE) };
+    let args = args.to_string();
+    aside(move || _ = shell_run("runas", "taskkill.exe", &args, "", SW_HIDE.0));
 }
 
 pub fn kill(windows: &[HWND]) {
@@ -566,14 +639,16 @@ pub fn kill(windows: &[HWND]) {
 }
 
 pub fn run_as_admin(path: &str) {
-    let_forward();
-    let dir = std::path::Path::new(path).parent().map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
-    unsafe { ShellExecuteW(None, w!("runas"), &HSTRING::from(path), None, &dir, SW_SHOWNORMAL) };
+    let path = path.to_string();
+    aside(move || {
+        let dir = std::path::Path::new(&path).parent().map(|d| d.to_string_lossy()).unwrap_or_default();
+        shell_run("runas", &path, "", &dir, SW_SHOWNORMAL.0);
+    });
 }
 
 pub fn reveal(path: &str) {
-    let_forward();
-    winrust_common::reveal(path);
+    let path = path.to_string();
+    begin(move || winrust_common::reveal(&path));
 }
 
 fn is_link(file: &str) -> bool {
@@ -582,8 +657,11 @@ fn is_link(file: &str) -> bool {
 
 /// "Open file location": a shortcut's target in its folder, else the file itself.
 pub fn reveal_target(file: &str) {
-    let target = is_link(file).then(|| link_target(file)).flatten();
-    reveal(target.as_deref().unwrap_or(file));
+    let file = file.to_string();
+    begin(move || {
+        let target = is_link(&file).then(|| link_target(&file)).flatten();
+        winrust_common::reveal(target.as_deref().unwrap_or(&file));
+    });
 }
 
 /// What "open file location" offers for an app's file.
@@ -686,8 +764,8 @@ pub fn app_id(h: HWND) -> Option<String> {
 
 /// Runs a program with arguments, as the Run box would.
 pub fn run(exe: &str, args: &str) {
-    let_forward();
-    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(exe), &HSTRING::from(args), None, SW_SHOWNORMAL) };
+    let (exe, args) = (exe.to_string(), args.to_string());
+    begin(move || _ = shell_run("open", &exe, &args, "", SW_SHOWNORMAL.0));
 }
 
 /// What takes a screen, in rising order.
@@ -883,6 +961,31 @@ mod tests {
     use super::*;
 
     const M: RECT = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+
+    #[test]
+    fn a_start_that_blocks_holds_neither_the_shell_nor_the_next_one() {
+        let long = Duration::from_secs(10);
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        begin(move || _ = blocked.recv());
+        begin(move || tell.send(()).unwrap());
+        assert_eq!(told.recv_timeout(long), Ok(()), "the next one runs beside it");
+        let since = std::time::Instant::now();
+        finish_starts(Duration::from_millis(100));
+        assert!((Duration::from_millis(100)..long).contains(&since.elapsed()), "waited for, then given up");
+        drop(free);
+        finish_starts(long);
+        assert_eq!(STARTING.load(SeqCst), 0);
+        begin(|| panic!("a start that fails"));
+        finish_starts(long);
+        assert_eq!(STARTING.load(SeqCst), 0, "a panic ends it");
+    }
+
+    #[test]
+    fn a_window_comes_back_maximized_on_its_own_thread() {
+        let place = maximized(WINDOWPLACEMENT { flags: WPF_RESTORETOMAXIMIZED, showCmd: SW_SHOWMINIMIZED.0 as u32, ..Default::default() });
+        assert_eq!((place.flags, place.showCmd), (WPF_RESTORETOMAXIMIZED | WPF_ASYNCWINDOWPLACEMENT, SW_SHOWMAXIMIZED.0 as u32));
+    }
 
     #[test]
     fn a_shortcut_s_variables_are_expanded() {

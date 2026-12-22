@@ -88,7 +88,9 @@ pub fn every(hwnd: HWND, id: usize, ms: u32) {
                     std::thread::park();
                     continue;
                 }
-                arasaka_ui::wait_frame();
+                if !arasaka_ui::wait_frame() {
+                    std::thread::sleep(std::time::Duration::from_millis(FRAME_MS as u64));
+                }
                 let due = due(ON.load(Relaxed), &POSTED);
                 for id in (0..32).filter(|i| due & (1 << i) != 0) {
                     let hwnd = HWND(TO[id].load(Relaxed) as *mut _);

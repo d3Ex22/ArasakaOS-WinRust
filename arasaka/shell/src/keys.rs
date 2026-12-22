@@ -452,7 +452,8 @@ pub fn install(target: HWND) {
                 // cleared the flag itself
                 if state().helper.load(Relaxed) && !helper_alive() {
                     state().helper.store(false, Relaxed);
-                    ended();
+                    // no file is written on this thread: every key of the session waits on it
+                    std::thread::spawn(ended);
                 }
             }
         }

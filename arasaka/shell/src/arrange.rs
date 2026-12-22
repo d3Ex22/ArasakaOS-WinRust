@@ -19,7 +19,7 @@ use windows::{
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC},
         System::{
-            DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+            DataExchange::{CloseClipboard, GetClipboardData, GetClipboardOwner, OpenClipboard},
             LibraryLoader::GetModuleHandleW,
             Memory::{GlobalLock, GlobalUnlock},
         },
@@ -235,7 +235,8 @@ fn typed(text: &str, all: bool, c: u32, paste: impl FnOnce() -> String) -> Optio
 fn clipboard() -> String {
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(None).is_err() {
+        // a text not rendered yet is asked of its owner
+        if IsHungAppWindow(GetClipboardOwner().unwrap_or_default()).as_bool() || OpenClipboard(None).is_err() {
             return String::new();
         }
         let mut out = String::new();

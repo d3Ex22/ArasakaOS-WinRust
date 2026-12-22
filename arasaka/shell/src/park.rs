@@ -21,6 +21,10 @@ const LATE_MS: u32 = 3000;
 pub const T_DRESS: usize = 55;
 const DRESS_MS: u32 = 600;
 const LAST_TIMER: usize = 64;
+/// How long the start waits for a card whose driver is being updated or reset, before the processor draws.
+pub const CARD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The seconds between two looks for that card, while the processor draws.
+const CARD_LOOK_S: u32 = 60;
 
 /// What is left of the app while it holds no graphics device.
 struct Parked {
@@ -55,10 +59,10 @@ fn rested(since: &mut Option<Instant>, calm: bool, now: Instant) -> bool {
 /// `keep_game`: the Windows key does nothing in a game.
 fn rouses(msg: u32, exclusive: impl Fn() -> bool, keep_game: bool) -> bool {
     match msg {
-        WM_TOAST | keys::WM_VOLKEY => shows_over(true, exclusive()),
+        WM_TOAST | status::WM_LEVEL => shows_over(true, exclusive()),
         keys::WM_START => start_in_game(true, keep_game),
         // read again, or kept where it was put, for when the app is back
-        WM_TIMECHANGE | WM_SIZES | WM_STARTREAD | WM_CLOSEMENU | WM_STILL | desk::WM_WALL | desk::WM_GROUPS | desk::WM_MEDIA | flyout::WM_FLYREAD => false,
+        WM_TIMECHANGE | WM_SIZES | WM_STARTREAD | WM_CLOSEMENU | WM_STILL | desk::WM_WALL | desk::WM_GROUPS | desk::WM_MEDIA | flyout::WM_FLYREAD | keys::WM_VOLKEY | status::WM_STATUS => false,
         _ => true,
     }
 }
@@ -106,7 +110,7 @@ pub fn park() {
     }
     let Some(app) = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take())) else { return drop_stills() };
     let windows = app.windows();
-    let App { gpu, wins, art, menu_surface, peek_surface, switch_surface, osd_surface, hint, hint_fill, winfx, fly, start, desk, probe, bin, covers, scanner, order, frames, stats, locked, dark, zoom, rest, hearing, .. } = app;
+    let App { gpu, wins, art, menu_surface, peek_surface, switch_surface, osd_surface, hint, hint_fill, winfx, fly, start, desk, bin, covers, scanner, order, frames, stats, locked, dark, zoom, rest, hearing, .. } = app;
     if hearing {
         raw_input(&[MOUSE], false);
     }
@@ -134,11 +138,20 @@ pub fn park() {
             let _ = DestroyWindow(w);
         }
     }
-    let st = probe.last;
-    PARKED.set(Some(Parked { kept: Kept { probe, st, bin, covers, scanner, order, frames, stats, locked, dark }, desk, start_read, zoom, rest: (rest.0, 0), look: LOOK_MS }));
-    unsafe { SetTimer(Some(host()), T_EDGE, LOOK_MS, None) };
+    PARKED.set(Some(Parked { kept: Kept { st: status::last(), bin, covers, scanner, order, frames, stats, locked, dark }, desk, start_read, zoom, rest: (rest.0, 0), look: LOOK_MS }));
+    seek(!locked && !dark);
     // what happened meanwhile
     scan_soon(host());
+}
+
+/// The processor draws, and the card gives a device again. Asked each second.
+pub fn card_back() -> bool {
+    static BACK: AtomicBool = AtomicBool::new(false);
+    static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if arasaka_ui::draws_soft() && ASKED.fetch_add(1, Relaxed).is_multiple_of(CARD_LOOK_S) {
+        std::thread::spawn(|| BACK.store(arasaka_ui::card_answers(), Relaxed));
+    }
+    BACK.load(Relaxed)
 }
 
 /// The driver's DLL stays loaded: loading it again is half of the wait for the app, and costs a working set of 2 MB.
@@ -179,6 +192,7 @@ fn back(p: Parked) -> Result<App> {
     for w in &app.wins {
         app.paint(w)?;
     }
+    app.module_look();
     unsafe { SetTimer(Some(host()), T_DRESS, DRESS_MS, None) };
     Ok(app)
 }
@@ -253,12 +267,12 @@ pub fn quiet(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // the bin's size waits for the app
             _ => {}
         },
-        WM_INPUT => unsafe {
-            raw_input(&[MOUSE], false);
-            SetTimer(Some(host()), T_EDGE, LOOK_MS, None);
-            PARKED.with_borrow_mut(|p| p.iter_mut().for_each(|p| p.look = LOOK_MS));
-            look();
-        },
+        WM_INPUT => {
+            if awake() {
+                seek(true);
+                look();
+            }
+        }
         WM_BINCHANGE => unsafe {
             SetTimer(Some(host()), T_BIN, BIN_LATER_MS, None);
         },
@@ -312,20 +326,39 @@ fn asleep(locked: Option<bool>, dark: Option<bool>) {
             p.kept.dark = dark.unwrap_or(p.kept.dark);
         }
     });
+    seek(awake());
     scan_soon(host());
+}
+
+/// Neither locked nor on dark screens.
+fn awake() -> bool {
+    PARKED.with_borrow(|p| p.as_ref().is_some_and(|p| !p.kept.locked && !p.kept.dark))
+}
+
+/// Starts looking for the pointer, or stops looking and hearing it: no one moves it on a locked session or a dark screen.
+fn seek(on: bool) {
+    raw_input(&[MOUSE], false);
+    PARKED.with_borrow_mut(|p| p.iter_mut().for_each(|p| (p.look, p.rest.1) = (LOOK_MS, 0)));
+    unsafe {
+        if on {
+            SetTimer(Some(host()), T_EDGE, LOOK_MS, None);
+        } else {
+            let _ = KillTimer(Some(host()), T_EDGE);
+        }
+    }
 }
 
 /// The pointer moved to the edge of a screen by the user brings the app back, which then takes it from there; one that rests is heard
 /// instead of looked for.
 fn look() {
-    let Some(at) = cursor() else { return };
+    let Some(at) = cursor().filter(|_| awake()) else { return };
     let (edge, still, look) = PARKED.with_borrow_mut(|p| {
         p.as_mut().map_or((false, false, None), |p| {
             let moved = at != p.rest.0;
             p.rest = (at, if moved { 0 } else { p.rest.1 + 1 });
             let gap = p.kept.covers.iter().filter_map(|c| bar::edge_gap(c.side, c.rect, at.x, at.y)).min();
             let look = next_look(gap);
-            (gap == Some(0) && moved && !pointer_hidden() && !p.kept.locked && !p.kept.dark, p.rest.1 == REST_LOOKS, (std::mem::replace(&mut p.look, look) != look).then_some(look))
+            (gap == Some(0) && moved && !pointer_hidden(), p.rest.1 == REST_LOOKS, (std::mem::replace(&mut p.look, look) != look).then_some(look))
         })
     });
     if edge {
@@ -388,14 +421,14 @@ mod tests {
 
     #[test]
     fn only_what_shows_brings_it_back() {
-        for msg in [WM_TOAST, keys::WM_VOLKEY] {
+        for msg in [WM_TOAST, status::WM_LEVEL] {
             assert!(rouses(msg, || false, false) && !rouses(msg, || true, false));
         }
         assert!(rouses(keys::WM_START, || true, false) && !rouses(keys::WM_START, || false, true));
         for msg in [keys::WM_ALTTAB, keys::WM_ALTUP, keys::WM_WINX, idle_msg(), play_msg()] {
             assert!(rouses(msg, || true, true));
         }
-        for msg in [WM_TIMECHANGE, WM_STARTREAD, desk::WM_WALL, desk::WM_GROUPS, desk::WM_MEDIA] {
+        for msg in [WM_TIMECHANGE, WM_STARTREAD, desk::WM_WALL, desk::WM_GROUPS, desk::WM_MEDIA, keys::WM_VOLKEY, status::WM_STATUS] {
             assert!(!rouses(msg, || false, false));
         }
     }
@@ -404,9 +437,19 @@ mod tests {
     fn keys_wait_for_the_app() {
         // with neither an app nor one to bring back, as while it is built
         for (msg, wp) in [(keys::WM_ALTTAB, 0), (keys::WM_ALTTAB, 1), (keys::WM_START, 0), (keys::WM_ALTUP, 1)] {
-            queue(msg, wp);
+            queue(msg, wp, 0);
         }
         let kept: Vec<_> = std::iter::from_fn(next_waiting).collect();
-        assert_eq!(kept, [(keys::WM_ALTTAB, 0), (keys::WM_ALTTAB, 1), (keys::WM_START, 0), (keys::WM_ALTUP, 1)]);
+        assert_eq!(kept, [(keys::WM_ALTTAB, 0, 0), (keys::WM_ALTTAB, 1, 0), (keys::WM_START, 0, 0), (keys::WM_ALTUP, 1, 0)]);
+    }
+
+    #[test]
+    fn what_every_window_does_waits_for_the_app() {
+        use arasaka_winfx::{event, hub::event_msg};
+        let all = [(event_msg(), event::CLOSE, 0x10), (event_msg(), event::MINIMIZE, 0x20), (event_msg(), event::OPEN, 0x10)];
+        for (msg, wp, window) in all {
+            queue(msg, wp, window);
+        }
+        assert_eq!(std::iter::from_fn(next_waiting).collect::<Vec<_>>(), all, "each with its window, in order");
     }
 }

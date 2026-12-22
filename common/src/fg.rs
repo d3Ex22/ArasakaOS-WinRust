@@ -14,13 +14,19 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
         },
     },
 };
 
 /// Sent to a window of ours: take the foreground from inside its own message loop. Only our own windows understand it.
 pub const WM_FORCE: u32 = 0x0400 + 0x51; // WM_USER + 0x51
+
+/// Whether thread `me` may share the input queue of `front`, the foreground window's thread (0: none): one that `hung`
+/// would hang both.
+fn may_share(front: u32, me: u32, hung: bool) -> bool {
+    front != 0 && front != me && !hung
+}
 
 pub fn force(h: HWND) {
     if h.is_null() {
@@ -32,10 +38,15 @@ pub fn force(h: HWND) {
             SetFocus(h);
             return;
         }
+        // raising it waits for its thread
+        if IsHungAppWindow(h) != 0 {
+            return;
+        }
         let me = GetCurrentThreadId();
         // 1) share the input queue of the foreground thread for a moment: while attached we may set the foreground
-        let ft = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-        let attach = ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
+        let front = GetForegroundWindow();
+        let ft = GetWindowThreadProcessId(front, std::ptr::null_mut());
+        let attach = may_share(ft, me, IsHungAppWindow(front) != 0) && AttachThreadInput(me, ft, 1) != 0;
         BringWindowToTop(h);
         SetForegroundWindow(h);
         if attach {
@@ -106,5 +117,12 @@ mod tests {
     #[test]
     fn wm_force_is_a_private_message() {
         assert_eq!(super::WM_FORCE, 0x0451);
+    }
+
+    #[test]
+    fn a_hung_foreground_s_input_is_never_shared() {
+        assert!(super::may_share(7, 8, false));
+        assert!(!super::may_share(7, 8, true), "it would hang us with it");
+        assert!(!super::may_share(8, 8, false) && !super::may_share(0, 8, false));
     }
 }

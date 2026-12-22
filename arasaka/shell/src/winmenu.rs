@@ -259,7 +259,7 @@ unsafe fn serve(owner: HWND, thread: u32) -> Result<()> {
         };
         let Some(id) = find(&rows, &pick).map(|i| ids[i]).filter(|&id| id >= FIRST_ID) else { return Ok(()) };
         if id == NVIDIA_ID {
-            apps::launch(NVIDIA_PANEL);
+            apps::launch_now(NVIDIA_PANEL);
             return Ok(());
         }
         let verb = said(&menu, id, GCS_VERBW);
@@ -399,7 +399,7 @@ unsafe fn run_and_show(verb: Option<String>, command: impl FnOnce() -> Result<()
     if !verb.is_some_and(|v| v.eq_ignore_ascii_case("newlink"))
         && let Some(new) = names(&dir).difference(&before).next()
     {
-        apps::reveal(&dir.join(new).to_string_lossy());
+        winrust_common::reveal(&dir.join(new).to_string_lossy());
     }
     Ok(())
 }

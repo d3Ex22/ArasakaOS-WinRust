@@ -227,6 +227,8 @@ pub struct Desk {
     logo_at: Option<Instant>,
     logo: Option<ID2D1Bitmap1>,
     rates: Rates,
+    /// What the next `T_GLITCH` starts.
+    due: anim::Due,
     dice: Dice,
     /// To be drawn again once the screen shows: asked for behind an app that hides it.
     stale: bool,
@@ -392,7 +394,7 @@ impl Desk {
             let widgets = out.get(host).map(|s| Widgets::new(gpu, s.look, s.surface.w as f32, s.surface.h as f32)).transpose()?;
             let d = dims();
             let sprites = (fx::sprite(gpu, winrust_common::style::mix(d.glare, crate::bar::pal::ink(), d.dust_ink))?, fx::sprite(gpu, winrust_common::style::mix(crate::bar::pal::red(), d.glare, d.ember_white))?);
-            let mut me = Self { screens: out, host, top: None, deck: None, shown: String::new(), clock: None, widgets, acts_left: 0.0, rail: None, held: false, ghost: None, ghost_on: false, player: None, player_slides: None, raised: false, dim: false, busy: Vec::new(), wiping: None, blank: false, sprites, act_sweep: None, rail_sweep: None, glitch: Vec::new(), intro: None, rail_intro: None, woke: None, doze: None, scene: None, strips: None, bars: Vec::new(), resume: None, menu: None, menu_shown: None, marquee: None, glide: None, sheets: None, scramble: None, garbles: Vec::new(), logo_at: None, logo: None, rates: Rates::new(), dice: Dice::new(), stale: false };
+            let mut me = Self { screens: out, host, top: None, deck: None, shown: String::new(), clock: None, widgets, acts_left: 0.0, rail: None, held: false, ghost: None, ghost_on: false, player: None, player_slides: None, raised: false, dim: false, busy: Vec::new(), wiping: None, blank: false, sprites, act_sweep: None, rail_sweep: None, glitch: Vec::new(), intro: None, rail_intro: None, woke: None, doze: None, scene: None, strips: None, bars: Vec::new(), resume: None, menu: None, menu_shown: None, marquee: None, glide: None, sheets: None, scramble: None, garbles: Vec::new(), logo_at: None, logo: None, rates: Rates::new(), due: anim::Due::default(), dice: Dice::new(), stale: false };
             me.make_layers(gpu)?;
             Ok(me)
         }
@@ -1325,17 +1327,32 @@ impl Desk {
         Ok(next)
     }
 
-    /// Maybe starts a glitch on one of the widgets, every 250 ms; most of them also turn a few letters of a text of
+    /// Draws what glitches next, and in how many ms.
+    pub fn next_glitch(&mut self) -> u32 {
+        let boost = self.clock.as_ref().map(|_| 0);
+        let ticks;
+        (ticks, self.due) = self.rates.ahead(self.glitchable().len(), boost, dims().text_chance, crate::config::glitch_intensity(), &mut self.dice);
+        ticks * crate::GLITCH_MS
+    }
+
+    /// Starts what `next_glitch` drew; true when something does.
+    pub fn glitch(&mut self, gpu: &Gpu) -> bool {
+        let due = std::mem::take(&mut self.due);
+        due.element.is_some_and(|i| self.glitch_element(gpu, i)) | (due.text && self.glitch_text(gpu))
+    }
+
+    /// Starts a glitch on element `i` of the widgets, unless one runs; most of them also turn a few letters of a text of
     /// the element. True when one starts.
-    pub fn glitch_roll(&mut self, gpu: &Gpu) -> bool {
+    fn glitch_element(&mut self, gpu: &Gpu, i: usize) -> bool {
         let Some(s) = self.screens.get(self.host) else { return false };
         if self.dim || !self.glitch.is_empty() || self.intro.is_some() || self.busy.contains(&s.rect) || !crate::config::animation("glitch") {
             return false;
         }
         let scale = s.look.scale;
         let els = self.glitchable();
-        let boost = self.clock.as_ref().map(|_| 0);
-        let Some(i) = self.rates.roll(els.len(), boost, crate::config::glitch_intensity(), &mut self.dice) else { return false };
+        if i >= els.len() {
+            return false;
+        }
         // the time, now and then, gives way to the logo instead
         let d = dims();
         if i == 0 && self.clock.is_some() && self.dice.below(10) < (10.0 * d.logo_chance) as usize {
@@ -1352,14 +1369,10 @@ impl Desk {
         true
     }
 
-    /// Now and then a few letters of a text on screen flicker through signs, as the previous theme did: a 30 % chance
-    /// every 250 ms. True when one starts.
-    pub fn text_roll(&mut self, gpu: &Gpu) -> bool {
+    /// A few letters of a text on screen flicker through signs, as the previous theme did. True when they do.
+    fn glitch_text(&mut self, gpu: &Gpu) -> bool {
         let Some(s) = self.screens.get(self.host) else { return false };
         if self.intro.is_some() || self.dim || self.busy.contains(&s.rect) || !crate::config::animation("glitch") {
-            return false;
-        }
-        if self.dice.below(1000) as f32 >= 1000.0 * dims().text_chance * crate::config::glitch_intensity() {
             return false;
         }
         let mut texts = self.texts(gpu);

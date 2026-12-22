@@ -18,7 +18,7 @@ use windows::{
         Foundation::{E_FAIL, E_OUTOFMEMORY, E_POINTER, HANDLE, HMODULE, HWND, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
             Direct2D::{Common::*, *},
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device},
             DirectComposition::*,
             DirectWrite::*,
@@ -46,9 +46,9 @@ pub use windows::Win32::Graphics::{
     DirectWrite::{DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL},
 };
 
-/// Waits for the compositor's next frame, at the screens' refresh rate.
-pub fn wait_frame() {
-    unsafe { DCompositionWaitForCompositorClock(None, 100) };
+/// Waits for the compositor's next frame, at the screens' refresh rate: false when the wait failed, at once.
+pub fn wait_frame() -> bool {
+    unsafe { DCompositionWaitForCompositorClock(None, 100) <= WAIT_TIMEOUT.0 }
 }
 
 pub fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
@@ -2142,14 +2142,12 @@ impl Gpu {
 /// make one, which a busy disk has held for 16 s. Past a moment this thread takes the messages sent to it again, for
 /// Windows not to count it as hung.
 fn device() -> Result<ID3D11Device> {
-    // the driver's own threads, a dozen, would cost 5 MB and a quarter of the wake-ups for what is light drawing
-    const FLAGS: D3D11_CREATE_DEVICE_FLAG = D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.0);
     let maker = std::thread::spawn(|| {
-        let mut d3d: Option<ID3D11Device> = None;
-        let kind = if std::env::var_os("ARASAKA_WARP").is_some() { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE };
-        unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), FLAGS, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None) }?;
+        let warp = SOFT.load(Relaxed) || std::env::var_os("ARASAKA_WARP").is_some();
+        let (d3d, soft) = first_device(if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, PATIENCE.get().copied(), make_device)?;
+        SOFT.fetch_or(soft, Relaxed);
         // the device is free-threaded: it goes from a thread to another as it is
-        d3d.map(|d| d.into_raw() as usize).ok_or_else(|| Error::from(E_POINTER))
+        Ok(d3d.into_raw() as usize)
     });
     let made = HANDLE(maker.as_raw_handle());
     unsafe {
@@ -2161,6 +2159,50 @@ fn device() -> Result<ID3D11Device> {
         }
         maker.join().map_err(|_| Error::from(E_FAIL))?.map(|d| ID3D11Device::from_raw(d as *mut _))
     }
+}
+
+/// How long a driver being updated or reset has to give its device back before Windows' own renderer draws instead.
+/// Left unset, a card that gives none is an error.
+pub static PATIENCE: OnceLock<Duration> = OnceLock::new();
+/// The wait between two tries.
+const AGAIN: Duration = Duration::from_millis(ANSWER_MS as u64);
+
+/// Windows' own renderer, on the processor, draws in place of a card whose driver gave no device.
+static SOFT: AtomicBool = AtomicBool::new(false);
+
+/// The processor draws from the start, for want of a card that holds.
+pub fn draw_soft() {
+    SOFT.store(true, Relaxed);
+}
+
+pub fn draws_soft() -> bool {
+    SOFT.load(Relaxed)
+}
+
+/// Whether the card gives a device now, which can take seconds to tell.
+pub fn card_answers() -> bool {
+    make_device(D3D_DRIVER_TYPE_HARDWARE).is_ok()
+}
+
+/// The device of `kind`, with `patience` asked again for that long, then the software one: and whether it came to that.
+fn first_device<D>(kind: D3D_DRIVER_TYPE, patience: Option<Duration>, make: impl Fn(D3D_DRIVER_TYPE) -> Result<D>) -> Result<(D, bool)> {
+    let since = std::time::Instant::now();
+    loop {
+        match (make(kind), patience) {
+            (Ok(d), _) => return Ok((d, false)),
+            (Err(_), Some(p)) if since.elapsed() < p => std::thread::sleep(AGAIN),
+            (Err(_), Some(_)) if kind != D3D_DRIVER_TYPE_WARP => return Ok((make(D3D_DRIVER_TYPE_WARP)?, true)),
+            (Err(e), _) => return Err(e),
+        }
+    }
+}
+
+fn make_device(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
+    // the driver's own threads, a dozen, would cost 5 MB and a quarter of the wake-ups for what is light drawing
+    const FLAGS: D3D11_CREATE_DEVICE_FLAG = D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.0);
+    let mut d3d: Option<ID3D11Device> = None;
+    unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), FLAGS, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None) }?;
+    d3d.ok_or_else(|| Error::from(E_POINTER))
 }
 
 /// DirectWrite and the fonts it draws with. Neither holds the graphics device, and reading the fonts is a third of what
@@ -2208,6 +2250,20 @@ fn font_collection(write: &IDWriteFactory5, dir: &Path) -> Result<IDWriteFontCol
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_that_comes_back_is_waited_for_else_the_processor_draws() {
+        let tries = Cell::new(0);
+        let updated = |kind| {
+            tries.set(tries.get() + 1);
+            if kind == D3D_DRIVER_TYPE_WARP || tries.get() > 1 { Ok(kind) } else { Err(Error::from(E_FAIL)) }
+        };
+        assert_eq!(first_device(D3D_DRIVER_TYPE_HARDWARE, Some(Duration::from_secs(30)), updated), Ok((D3D_DRIVER_TYPE_HARDWARE, false)));
+        assert_eq!(tries.get(), 2);
+        let gone = |kind| if kind == D3D_DRIVER_TYPE_WARP { Ok(kind) } else { Err(Error::from(E_FAIL)) };
+        assert_eq!(first_device(D3D_DRIVER_TYPE_HARDWARE, Some(Duration::ZERO), gone), Ok((D3D_DRIVER_TYPE_WARP, true)));
+        assert!(first_device(D3D_DRIVER_TYPE_HARDWARE, None, gone).is_err(), "a bench never measures the processor unasked");
+    }
 
     #[test]
     fn around_leaves_the_holes_out_and_nothing_else() {

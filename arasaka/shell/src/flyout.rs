@@ -359,7 +359,8 @@ impl Fly {
             }
             Kind::Bt => radio::refresh(true),
             Kind::Cal => notif::refresh(),
-            Kind::Sound | Kind::Lang | Kind::Power => {}
+            Kind::Sound => status::ask_sound(),
+            Kind::Lang | Kind::Power => {}
         }
     }
 
@@ -412,7 +413,7 @@ impl Fly {
     /// The periodic read of an open panel.
     pub fn tick(&mut self, gpu: &Gpu) -> Result<()> {
         match self.kind {
-            Some(Kind::Sound | Kind::Power) => self.refresh(gpu),
+            Some(Kind::Power) => self.refresh(gpu),
             Some(Kind::Lang) | None => Ok(()),
             Some(k) => Ok(Self::fetch(k, false)),
         }
@@ -494,8 +495,8 @@ impl Fly {
                 }
             }
             Kind::Sound => {
-                self.outputs = status::outputs();
-                let level = status::level();
+                let status::Sound { level, outputs } = status::sound();
+                self.outputs = outputs;
                 let name = self.outputs.iter().find(|o| o.default).map(|o| o.name.clone()).unwrap_or_default();
                 Sheet {
                     title: t(lang::SOUND),
@@ -987,7 +988,7 @@ impl Fly {
                         crate::status::bt_changed();
                         radio::set(false, !on)
                     }
-                    Kind::Sound => status::toggle_mute(),
+                    Kind::Sound => status::toggle_mute(false),
                     Kind::Cal | Kind::Lang | Kind::Power => {}
                 }
             }
@@ -1007,7 +1008,7 @@ impl Fly {
                 }
                 Kind::Sound => {
                     if let Some(o) = self.outputs.get(i) {
-                        status::set_output(&o.id);
+                        status::choose_output(&o.id);
                     }
                 }
                 Kind::Bt => {
@@ -1057,7 +1058,7 @@ impl Fly {
 
     pub fn wheel(&mut self, gpu: &Gpu, notches: f32) -> Result<()> {
         if self.kind == Some(Kind::Sound) {
-            status::step(notches > 0.0);
+            status::step(notches > 0.0, false);
             return self.rebuild(gpu);
         }
         Ok(())

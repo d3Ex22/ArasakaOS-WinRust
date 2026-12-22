@@ -10,7 +10,7 @@
 //! the program gets the session's own token, borrowed from sihost.exe (or Explorer), so it can still ask UAC for more.
 //! `runas /trustlevel:0x20000` made a "basic user" token out of the caller's admin one instead, and UAC cannot raise that:
 //! an app opened from the bar that asked for admin rights got a copy without them, quietly (WinRust Disk relaunched
-//! itself that way forever). Other callers keep `runas /trustlevel`; ShellExecuteW is the last resort.
+//! itself that way forever). Other callers keep `runas /trustlevel`; ShellExecuteExW is the last resort.
 
 use std::{path::Path, process::Command};
 
@@ -411,13 +411,31 @@ fn shell_execute(target: &str) -> bool {
     shell_execute_args(target, "")
 }
 
-/// `ShellExecuteW("open", file, args)`: true when the shell started it.
+/// `shell_run("open", file, args)`: true when the shell started it.
 fn shell_execute_args(file: &str, args: &str) -> bool {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
+    shell_run("open", file, args, "", windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL)
+}
+
+/// The shell's `verb` on `file`, with `args` and in `dir` unless empty; `show` is a `SW_*`. True when it started. The
+/// start is over when it returns, so the calling thread may end right after; a failure shows no dialog.
+pub fn shell_run(verb: &str, file: &str, args: &str, dir: &str, show: i32) -> bool {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file_w, args_w) = (wide("open"), wide(file), wide(args));
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file_w.as_ptr(), if args.is_empty() { null() } else { args_w.as_ptr() }, null(), SW_SHOWNORMAL) as isize > 32 }
+    let (verb, file, args_w, dir_w) = (wide(verb), wide(file), wide(args), wide(dir));
+    let given = |s: &str, w: &[u16]| if s.is_empty() { std::ptr::null() } else { w.as_ptr() };
+    unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: given(args, &args_w),
+            lpDirectory: given(dir, &dir_w),
+            nShow: show,
+            ..std::mem::zeroed()
+        };
+        ShellExecuteExW(&mut info) != 0
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +448,12 @@ mod tests {
         assert_eq!(shortcut_line(exe, ""), r#""C:\Program Files\App\App.exe""#);
         let args = r#"--profile-directory="Profile 1" --new-window"#;
         assert_eq!(shortcut_line(exe, args), r#""C:\Program Files\App\App.exe" --profile-directory="Profile 1" --new-window"#);
+    }
+
+    #[test]
+    fn what_is_not_there_is_not_started() {
+        let gone = std::env::temp_dir().join("arasaka-not-there.exe");
+        assert!(!super::shell_run("open", &gone.to_string_lossy(), "", "", 0));
     }
 
     #[test]

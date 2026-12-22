@@ -197,7 +197,6 @@ struct App {
     switch_win: HWND,
     switch_surface: Surface,
     switch: Option<Switch>,
-    probe: status::Probe,
     osd_win: HWND,
     osd_surface: Surface,
     /// A notification shows in the OSD: the next ones wait in `notif::FRESH` until it goes.
@@ -669,6 +668,10 @@ static SINGLE: AtomicIsize = AtomicIsize::new(0);
 /// Starts the shell again, for new screens or an Explorer kept as the shell that went: every window is built for the screens and the desktop
 /// window Explorer had when we started.
 fn restart() {
+    restart_with(&[config::RESTART_ARG]);
+}
+
+fn restart_with(args: &[&str]) {
     // once: a failed start is not tried again on every message that finds the device still lost
     static TRIED: AtomicBool = AtomicBool::new(false);
     if TRIED.swap(true, Relaxed) {
@@ -681,7 +684,7 @@ fn restart() {
         }
     }
     // with no new shell started, this one stays: a broken surface beats no desktop at all
-    if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(config::RESTART_ARG).spawn()).is_err() {
+    if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()).is_err() {
         return;
     }
     end();
@@ -689,12 +692,16 @@ fn restart() {
 
 /// Ends the process now. Not exit(): unloading the drivers' DLLs can hang it for good, its windows left on screen.
 fn end() -> ! {
+    apps::finish_starts(STARTS_END);
     arasaka_winfx::inject::settle();
     unsafe {
         let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
     unreachable!()
 }
+
+/// What the end of the process leaves to the programs asked for just before it.
+const STARTS_END: std::time::Duration = std::time::Duration::from_secs(2);
 /// Watches "Show desktop" put the windows down.
 const T_SHOWDESK: usize = 15;
 /// The curtain's fade, on the beat.
@@ -740,6 +747,8 @@ const FORWARD_MS: u32 = 250;
 /// without moving it.
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(4);
 const LOOK_MS: u32 = 100;
+/// The glitches are rolled for each of these ticks.
+const GLITCH_MS: u32 = 250;
 /// When the desktop's first neon flicker and glitch surge come.
 const NEON_FIRST_MS: u32 = 12_000;
 const SURGE_FIRST_MS: u32 = 90_000;
@@ -1451,11 +1460,16 @@ impl App {
             glitch: config::animation("glitch"),
             gauges: config::widget("gauges"),
         });
-        for (id, ms) in [(T_EDGE, LOOK_MS), (desk::T_GLITCH, 250), (T_STATS, self.gauge_ms())] {
+        for id in [T_EDGE, desk::T_GLITCH, T_STATS] {
             let bit = 1 << id;
             unsafe {
                 match (want & bit != 0, self.armed & bit != 0) {
                     (true, false) => {
+                        let ms = match id {
+                            T_EDGE => LOOK_MS,
+                            desk::T_GLITCH => self.desk.next_glitch(),
+                            _ => self.gauge_ms(),
+                        };
                         SetTimer(Some(host()), id, ms, None);
                     }
                     (false, true) => {
@@ -1466,6 +1480,13 @@ impl App {
             }
         }
         self.armed = want;
+    }
+
+    /// Draws when the next glitch comes, and waits for it.
+    fn wait_glitch(&mut self) {
+        if self.armed & (1 << desk::T_GLITCH) != 0 {
+            unsafe { SetTimer(Some(host()), desk::T_GLITCH, self.desk.next_glitch(), None) };
+        }
     }
 
     /// The session locked or unlocked (`locked`), or the screens went off or on (`dark`): the desktop's motions, the
@@ -1620,7 +1641,10 @@ impl App {
         let (time, date) = now();
         let lang = lang();
         // a fullscreen app gets the machine: the network and sound outputs are not asked under it
-        let st = if self.covers.iter().any(|c| c.state == apps::Cover::Full) { self.probe.last } else { self.probe.read() };
+        if !self.covers.iter().any(|c| c.state == apps::Cover::Full) {
+            status::ask();
+        }
+        let st = status::last();
         let shown: Vec<bool> = self.wins.iter().map(|w| matches!(w.part, Part::Tray(_)) && self.bar_shown(w.screen)).collect();
         let key = format!("{time} {lang} {} {} {} {shown:?}", st.net, st.bt, st.mute);
         if key == self.clock_key {
@@ -1656,7 +1680,7 @@ impl App {
     /// The volume level above the sound button of the screen under the pointer, for a moment.
     fn show_osd(&mut self) -> Result<()> {
         self.tick()?;
-        let Some((level, mute)) = status::level() else { return Ok(()) };
+        let Some((level, mute)) = status::sound().level else { return Ok(()) };
         self.pop_osd(bar::TrayAction::Volume, Slot::Osd, 1500, |gpu, look| bar::Osd::new(gpu, look, level, mute))
     }
 
@@ -2852,6 +2876,8 @@ impl App {
     fn take_look(&mut self) -> Result<()> {
         config::take_motions();
         self.module_look();
+        // their rate may have changed
+        self.wait_glitch();
         self.reveal = std::time::Duration::from_millis(config::reveal_ms());
         let now = live::Keys::now();
         let mut todo = self.drawn.todo(&now);
@@ -2893,7 +2919,7 @@ impl App {
         if reshape {
             self.places = bar::Places::read();
             let (time, date) = now();
-            let (lang, st) = (lang(), self.probe.last);
+            let (lang, st) = (lang(), status::last());
             for w in &mut self.wins {
                 let scale = w.look.scale;
                 if matches!(w.part, Part::Dock(_)) {
@@ -3261,24 +3287,24 @@ fn play_msg() -> u32 {
 
 thread_local! {
     /// The messages that came while the app was busy or being built, in order.
-    static WAITING: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+    static WAITING: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Message `msg` for the app, now or once it is free: dropped, an Alt release would leave the switcher open, screens
 /// turned on would leave the desktop still. The keys and ejections all come, in order; of the other messages, which
 /// tell a state, the last alone.
-fn queue(msg: u32, wp: usize) {
+fn queue(msg: u32, wp: usize, lp: isize) {
     WAITING.with_borrow_mut(|k| {
-        if !matches!(msg, keys::WM_ALTTAB | keys::WM_ALTUP | keys::WM_START | WM_EJECTED) {
+        if !matches!(msg, keys::WM_ALTTAB | keys::WM_ALTUP | keys::WM_START | WM_EJECTED) && msg != arasaka_winfx::hub::event_msg() {
             k.retain(|m| m.0 != msg);
         }
-        k.push((msg, wp));
+        k.push((msg, wp, lp));
     });
     with_app(|_| Ok(()));
 }
 
 /// The next message that waited for the app, now that it is free.
-fn next_waiting() -> Option<(u32, usize)> {
+fn next_waiting() -> Option<(u32, usize, isize)> {
     WAITING.with_borrow_mut(|k| (!k.is_empty()).then(|| k.remove(0)))
 }
 
@@ -3287,7 +3313,7 @@ fn next_waiting() -> Option<(u32, usize)> {
 fn with_app(f: impl FnOnce(&mut App) -> Result<()>) {
     run_app(f);
     while APP.with(|a| a.try_borrow_mut().is_ok_and(|a| a.is_some()))
-        && let Some((msg, wp)) = next_waiting()
+        && let Some((msg, wp, lp)) = next_waiting()
     {
         run_app(|a| match msg {
             keys::WM_ALTTAB => a.alt_tab(wp == 1),
@@ -3318,21 +3344,26 @@ fn with_app(f: impl FnOnce(&mut App) -> Result<()>) {
             desk::WM_GROUPS | desk::WM_MEDIA if park::bare() => Ok(()),
             desk::WM_GROUPS => a.desk.take_groups(&a.gpu),
             desk::WM_MEDIA => a.desk.media(&a.gpu),
+            _ if msg == arasaka_winfx::hub::event_msg() => a.module_event(wp, HWND(lp as *mut _)),
             _ => a.play(wp),
         });
     }
 }
 
+/// A driver update or reset took the graphics device: every surface is gone with it.
+fn device_lost(e: &windows::core::Error) -> bool {
+    use windows::Win32::{Foundation::D2DERR_RECREATE_TARGET, Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET}};
+    [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET].contains(&e.code())
+}
+
 fn run_app(f: impl FnOnce(&mut App) -> Result<()>) {
     park::wake();
-    use windows::Win32::{Foundation::D2DERR_RECREATE_TARGET, Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET}};
     APP.with(|a| {
         if let Ok(mut a) = a.try_borrow_mut() {
             if let Some(a) = a.as_mut()
                 && let Err(e) = f(a)
-                && [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET].contains(&e.code())
+                && device_lost(&e)
             {
-                // a driver update or reset took the graphics device: every surface is gone with it
                 restart();
             }
         }
@@ -3390,14 +3421,14 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             // a volume came or went
             if matches!(wp.0, 0x8000 | 0x8004) {
                 winrust_common::recycle::rescan();
+                stats::VOLUMES.fetch_add(1, Relaxed);
             }
         }
         _ if msg == winrust_common::style::msg() && hwnd == host() => {
             winrust_common::style::reload();
             restyle(hwnd);
         }
-        _ if msg == play_msg() && hwnd == host() => queue(msg, wp.0),
-        _ if msg == arasaka_winfx::hub::event_msg() && hwnd == host() => with_app(|a| a.module_event(wp.0, HWND(lp.0 as *mut _))),
+        _ if (msg == play_msg() || msg == arasaka_winfx::hub::event_msg()) && hwnd == host() => queue(msg, wp.0, lp.0),
         _ if msg == idle_msg() && hwnd == host() => with_app(App::idle_now),
         _ if msg == groups::changed_msg() && hwnd == host() => {
             groups::reload();
@@ -3490,7 +3521,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             h if h == a.fly.win => a.fly.hover(&a.gpu, None),
             _ => Ok(a.hover(hwnd, None)),
         }),
-        keys::WM_START | keys::WM_ALTTAB | keys::WM_ALTUP | WM_EJECTED | desk::WM_WALL | desk::WM_GROUPS | desk::WM_MEDIA => queue(msg, wp.0),
+        keys::WM_START | keys::WM_ALTTAB | keys::WM_ALTUP | WM_EJECTED | desk::WM_WALL | desk::WM_GROUPS | desk::WM_MEDIA => queue(msg, wp.0, lp.0),
         WM_LBUTTONUP if hwnd == held(&PEEK) => with_app(|a| a.peek_click(point(lp).0, point(lp).1)),
         WM_LBUTTONUP if hwnd == held(&MENU) => with_app(|a| a.menu_click(point(lp).0, point(lp).1, true)),
         WM_RBUTTONUP if hwnd == held(&MENU) => with_app(|a| a.menu_click(point(lp).0, point(lp).1, false)),
@@ -3514,7 +3545,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             bench::T_SOAK => with_app(bench::soak_tick),
             // every step runs each second, whatever an earlier one ran into; the first error still reaches with_app
             T_CLOCK => with_app(|a| {
-                if desk::orphaned() {
+                if desk::orphaned() || park::card_back() {
                     restart();
                 }
                 let desk = a.desk.tick(&a.gpu);
@@ -3578,7 +3609,12 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 Ok(())
             }),
-            desk::T_GLITCH => with_app(|a| Ok(if a.desk.glitch_roll(&a.gpu) | a.desk.text_roll(&a.gpu) { arm_motion(&a.desk) })),
+            desk::T_GLITCH => with_app(|a| {
+                if a.desk.glitch(&a.gpu) {
+                    arm_motion(&a.desk);
+                }
+                Ok(a.wait_glitch())
+            }),
             desk::T_SURGE => with_app(|a| {
                 let (started, next) = a.desk.surge(&a.gpu);
                 if started {
@@ -3674,8 +3710,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             T_OSD => with_app(|a| unsafe {
                 KillTimer(Some(hwnd), T_OSD)?;
                 a.toast = false;
-                if !notif::FRESH.lock().unwrap().is_empty() {
-                    return a.next_toast();
+                a.next_toast()?;
+                // none came: nothing waits, or a fullscreen app holds it back
+                if a.toast {
+                    return Ok(());
                 }
                 // back into the bar it came from
                 let (dx, dy) = bar::toward(bar::Look::new(1.0).bar_side);
@@ -3723,18 +3761,19 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             a.pointer_moved();
             a.stirred()
         }),
-        WM_WTSSESSION_CHANGE if hwnd == host() && matches!(wp.0 as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) => queue(msg, (wp.0 as u32 == WTS_SESSION_LOCK) as usize),
+        WM_WTSSESSION_CHANGE if hwnd == host() && matches!(wp.0 as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) => queue(msg, (wp.0 as u32 == WTS_SESSION_LOCK) as usize, 0),
         WM_POWERBROADCAST if hwnd == host() && wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
             let p = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
             if p.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
                 // 0: off, 1: on, 2: dimmed
-                queue(msg, (p.Data[0] == 0) as usize);
+                queue(msg, (p.Data[0] == 0) as usize, 0);
             }
             return LRESULT(1);
         }
         park::WM_STILL => park::park(),
-        keys::WM_VOLKEY => with_app(|a| {
-            turn_volume(wp);
+        keys::WM_VOLKEY => turn_volume(wp),
+        status::WM_STATUS => with_app(App::tick),
+        status::WM_LEVEL => with_app(|a| {
             if a.fly.kind == Some(flyout::Kind::Sound) {
                 return a.fly.refresh(&a.gpu);
             }
@@ -3786,9 +3825,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The volume key of a WM_VOLKEY.
 fn turn_volume(key: WPARAM) {
     match VIRTUAL_KEY(key.0 as u16) {
-        VK_VOLUME_MUTE => status::toggle_mute(),
-        VK_VOLUME_UP => status::step(true),
-        _ => status::step(false),
+        VK_VOLUME_MUTE => status::toggle_mute(true),
+        VK_VOLUME_UP => status::step(true, true),
+        _ => status::step(false, true),
     }
 }
 
@@ -4210,7 +4249,7 @@ impl App {
             _ => return Ok(()),
         };
         let played = match way {
-            Some(way) => self.real_fx(way, h, then)?,
+            Some(way) => self.real_fx(way, h, then).inspect_err(|_| self.tell(key, then))?,
             None => false,
         };
         if !played {
@@ -4853,7 +4892,6 @@ fn wait_ready(app: &mut App) -> Result<()> {
 
 /// What outlives the graphics device when the shell lets go of it.
 struct Kept {
-    probe: status::Probe,
     st: status::Status,
     bin: String,
     covers: Vec<Cover>,
@@ -4960,7 +4998,6 @@ fn build(kept: Kept, shown: bool) -> Result<App> {
         switch_win,
         switch_surface,
         switch: None,
-        probe: kept.probe,
         osd_win,
         osd_surface,
         toast: false,
@@ -5047,6 +5084,9 @@ fn main() -> Result<()> {
         arasaka_ui::film::start();
     }
     config::RESTARTED.store(std::env::args().any(|a| a == config::RESTART_ARG), Relaxed);
+    if std::env::args().any(|a| a == config::SOFT_ARG) {
+        arasaka_ui::draw_soft();
+    }
     let shown = snapshot_dir.is_none();
     if live {
         // held until exit: a second start would double every window and hook
@@ -5062,6 +5102,7 @@ fn main() -> Result<()> {
         if idle {
             return Ok(());
         }
+        let _ = arasaka_ui::PATIENCE.set(park::CARD_WAIT);
         SINGLE.store(one.map_or(0, |h| h.0 as isize), Relaxed);
         apps::preload();
         // the old theme's "Veille" action put Windows to sleep: it asks for the smart idle now
@@ -5076,10 +5117,16 @@ fn main() -> Result<()> {
         snap::reclaim_work_areas(host_hwnd);
     }
     read_usb();
-    let mut probe = status::Probe::new();
-    let st = if bench::on() { bench::STATUS } else { probe.read() };
-    let kept = Kept { probe, st, bin: sizes::first_bin(host_hwnd, WM_BIN), covers: Vec::new(), scanner: apps::Scanner::default(), order: Vec::new(), frames: frames::Frames::default(), stats: stats::Stats::new(), locked: session_locked(), dark: false };
-    let mut app = build(kept, shown)?;
+    let read = status::start(host_hwnd);
+    let st = if bench::on() { bench::STATUS } else { read };
+    let kept = Kept { st, bin: sizes::first_bin(host_hwnd, WM_BIN), covers: Vec::new(), scanner: apps::Scanner::default(), order: Vec::new(), frames: frames::Frames::default(), stats: stats::Stats::new(), locked: session_locked(), dark: false };
+    let mut app = build(kept, shown).inspect_err(|e| {
+        // the card went again as the shell started, as during a driver's update: not up, the shell would be given up for
+        // Explorer after a few starts
+        if live && device_lost(e) {
+            restart_with(&[config::RESTART_ARG, config::SOFT_ARG]);
+        }
+    })?;
     if let Some(dir) = snapshot_dir {
         snapshot(&mut app, &dir)?;
         // the thread's cached brushes would be the last to let go of the graphics device, as the process ends: Direct2D
@@ -5370,15 +5417,15 @@ mod tests {
     fn what_comes_while_the_app_is_busy_waits_for_it() {
         APP.with(|a| {
             let _busy = a.borrow_mut();
-            queue(play_msg(), 1);
-            queue(keys::WM_ALTTAB, 0);
-            queue(WM_POWERBROADCAST, 1);
-            queue(keys::WM_ALTUP, keys::SWITCH);
-            queue(play_msg(), 2);
-            queue(WM_POWERBROADCAST, 0);
+            queue(play_msg(), 1, 0);
+            queue(keys::WM_ALTTAB, 0, 0);
+            queue(WM_POWERBROADCAST, 1, 0);
+            queue(keys::WM_ALTUP, keys::SWITCH, 0);
+            queue(play_msg(), 2, 0);
+            queue(WM_POWERBROADCAST, 0, 0);
         });
         let waited: Vec<_> = std::iter::from_fn(next_waiting).collect();
-        assert_eq!(waited, [(keys::WM_ALTTAB, 0), (keys::WM_ALTUP, keys::SWITCH), (play_msg(), 2), (WM_POWERBROADCAST, 0)], "every key in order, the last of each state");
+        assert_eq!(waited, [(keys::WM_ALTTAB, 0, 0), (keys::WM_ALTUP, keys::SWITCH, 0), (play_msg(), 2, 0), (WM_POWERBROADCAST, 0, 0)], "every key in order, the last of each state");
     }
 
     #[test]

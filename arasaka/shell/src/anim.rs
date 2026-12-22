@@ -1,6 +1,6 @@
 //! The desktop widgets' motions, as the previous theme played them: their entrance, the red sweep entering a hovered
 //! button, the gauges filling to a new reading, and the glitch that now and then tears an element apart.
-use crate::{bar::pal, config::glitch_style, skin::Skin, slots, wall::Dice};
+use crate::{GLITCH_MS, bar::pal, config::glitch_style, skin::Skin, slots, wall::Dice};
 use arasaka_winfx::motion::Signal;
 use arasaka_ui::{
     D2D_RECT_F, Dc, Gpu, ID2D1Brush, ID2D1Image, Surface,
@@ -824,26 +824,45 @@ pub fn scrambled(old: &str, new: &str, t: f32, dice: &mut Dice) -> String {
         .collect()
 }
 
+/// What glitches on a tick: an element of the widgets, a text.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Due {
+    pub element: Option<usize>,
+    pub text: bool,
+}
+
 /// Each element's glitch rate, in events a minute, drawn again every 45 s as the previous theme did.
 pub struct Rates {
     rates: Vec<f32>,
-    at: Instant,
+    /// The ticks these rates still hold for.
+    left: u32,
 }
 
 impl Rates {
     pub fn new() -> Self {
-        Self { rates: Vec::new(), at: Instant::now() }
+        Self { rates: Vec::new(), left: 0 }
     }
 
-    /// The element to glitch on this 250 ms tick, if any: `boost` holds the clock's place, which glitches six times as often.
-    pub fn roll(&mut self, n: usize, boost: Option<usize>, intensity: f32, dice: &mut Dice) -> Option<usize> {
+    /// Rolls the ticks to come up to the first on which one of `n` elements or a text glitches: how many they are, and what
+    /// it is, nothing when the rates end before. `boost` holds the clock's place, which glitches six times as often;
+    /// `text` is the chance of a text on a tick.
+    pub fn ahead(&mut self, n: usize, boost: Option<usize>, text: f32, intensity: f32, dice: &mut Dice) -> (u32, Due) {
         let d = fx();
-        if self.rates.len() != n || self.at.elapsed().as_secs() >= d.rates_s {
+        if self.rates.len() != n || self.left == 0 {
             self.rates = (0..n).map(|i| (d.rate.0 + dice.below(d.rate.1 as usize) as f32 / 1000.0) * if Some(i) == boost { d.boost } else { 1.0 }).collect();
-            self.at = Instant::now();
+            self.left = d.rates_s as u32 * 1000 / GLITCH_MS;
         }
         let roll = |dice: &mut Dice| dice.below(1_000_000) as f32 / 1_000_000.0;
-        (0..n).find(|&i| roll(dice) < self.rates[i] * intensity * d.tick)
+        let ticks = self.left;
+        while self.left > 0 {
+            self.left -= 1;
+            let element = (0..n).find(|&i| roll(dice) < self.rates[i] * intensity * d.tick);
+            let due = Due { element, text: (dice.below(1000) as f32) < 1000.0 * text * intensity };
+            if due != Due::default() {
+                return (ticks - self.left, due);
+            }
+        }
+        (ticks, Due::default())
     }
 }
 
@@ -858,6 +877,28 @@ mod tests {
             assert!((1..400).contains(&moves), "{variant}: {moves} of 500 frames");
             assert!(dims(Part::Button, variant, 0.0, 1.0) && !dims(Part::Button, variant, 1.0, 1.0));
         }
+    }
+
+    #[test]
+    fn glitches_drawn_ahead_keep_the_odds_of_each_tick() {
+        let (mut rates, mut dice, d) = (Rates::new(), Dice::new(), fx());
+        let life = d.rates_s as u32 * 1000 / GLITCH_MS;
+        let (mut ticks, mut texts, mut clocks, mut others) = (0, 0, 0, 0);
+        while ticks < 400_000 {
+            let (n, due) = rates.ahead(4, Some(0), 0.3, 1.0, &mut dice);
+            assert!((1..=life).contains(&n));
+            ticks += n;
+            texts += due.text as u32;
+            clocks += (due.element == Some(0)) as u32;
+            others += due.element.is_some_and(|i| i > 0) as u32;
+        }
+        let near = |seen: u32, odds: f32| (seen as f32 / ticks as f32 / odds - 1.0).abs() < 0.15;
+        // the middle of the rates drawn, in events a tick
+        let mean = (d.rate.0 + d.rate.1 / 2000.0) * d.tick;
+        assert!(near(texts, 0.3), "{texts} texts of {ticks} ticks");
+        assert!(near(clocks, mean * d.boost), "{clocks} clocks of {ticks} ticks");
+        assert!(near(others, 3.0 * mean), "{others} others of {ticks} ticks");
+        assert_eq!(rates.ahead(4, Some(0), 0.3, 0.0, &mut dice).1, Due::default(), "none at intensity 0");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use windows::{
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
         UI::{
             Shell::{
-                BHID_EnumItems, IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
+                BHID_EnumItems, IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCreateItemFromParsingName,
                 SHELLEXECUTEINFOW, SHGetIDListFromObject, ShellExecuteExW, SIGDN_PARENTRELATIVEPARSING,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
@@ -234,9 +234,7 @@ pub fn most_used(items: &[Item], usage: &Usage, n: usize) -> Vec<usize> {
 
 /// A Control Panel task only runs through its shell item: Explorer cannot open its path.
 pub fn run_task(path: String) {
-    crate::apps::let_forward();
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    crate::apps::begin(move || unsafe {
         let Ok(tasks) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(TASKS), None) else { return };
         let Ok(all) = tasks.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return };
         let mut one = [None];
@@ -248,7 +246,8 @@ pub fn run_task(path: String) {
             let Ok(pidl) = SHGetIDListFromObject(&it) else { return };
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_INVOKEIDLIST,
+                // this thread ends with the call
+                fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
                 lpVerb: w!("open"),
                 lpIDList: pidl as *mut _,
                 nShow: SW_SHOWNORMAL.0,

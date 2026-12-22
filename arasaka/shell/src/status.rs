@@ -2,7 +2,12 @@
 use std::{
     cell::RefCell,
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -10,14 +15,15 @@ use windows::{
             Bluetooth::{BLUETOOTH_FIND_RADIO_PARAMS, BluetoothFindFirstRadio, BluetoothFindRadioClose, BluetoothIsConnectable},
             FunctionDiscovery::PKEY_Device_FriendlyName,
         },
-        Foundation::{CloseHandle, HANDLE, PROPERTYKEY},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM},
         Media::Audio::{
             AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl}, IMMDeviceEnumerator, IMMNotificationClient,
             IMMNotificationClient_Impl, MMDeviceEnumerator, eMultimedia, eRender,
         },
         Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
-        System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ},
+        System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ},
+        UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Result, implement},
 };
@@ -29,12 +35,13 @@ pub struct Status {
     pub mute: bool,
 }
 
-use std::time::{Duration, Instant};
-
 /// The network is asked this often: the service answers over RPC. Its own events are no way out: the process hangs as it
 /// ends while they are heard. Windows tells of the sound's changes; it is asked as often all the same, should its service
 /// have started again without us.
 const ASK_EVERY: Duration = Duration::from_secs(5);
+const BT_EVERY: Duration = Duration::from_secs(15);
+/// How long a radio takes to settle once switched.
+const BT_SETTLES: Duration = Duration::from_secs(5);
 
 static SOUND_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -48,58 +55,194 @@ impl IAudioEndpointVolumeCallback_Impl for SoundChanges_Impl {
     }
 }
 
-pub struct Probe {
-    network: Option<INetworkListManager>,
-    net_at: Option<Instant>,
-    /// When the sound was asked, and the `OUTPUTS` count then.
-    sound_at: Option<Instant>,
-    outputs: u32,
-    /// The last read.
-    pub last: Status,
+/// The status bar's signs changed.
+pub const WM_STATUS: u32 = WM_APP + 21;
+/// A volume key was carried out: the level shows.
+pub const WM_LEVEL: u32 = WM_APP + 22;
+
+/// The start waits this long for the first answer, for the bar to come with the right signs.
+const FIRST_ANSWER: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Change {
+    Step(bool),
+    Set(u32),
+    Mute,
 }
 
-impl Probe {
-    pub fn new() -> Self {
-        Self { network: unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.ok(), net_at: None, sound_at: None, outputs: 0, last: Status::default() }
-    }
+/// What to read of the machine.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Read {
+    net: bool,
+    bt: bool,
+    level: bool,
+    outputs: bool,
+}
 
-    pub fn read(&mut self) -> Status {
-        let Status { mut net, mut mute, .. } = self.last;
-        if self.net_at.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-            net = self.network.as_ref().is_some_and(|n| unsafe { n.IsConnected() }.is_ok_and(|v| v.as_bool()));
-            self.net_at = Some(Instant::now());
+enum Ask {
+    Read(Read),
+    /// `true`: asked by a volume key.
+    Volume(Change, bool),
+    Output(String),
+}
+
+/// The default output's level and mute, none without one, and the active outputs.
+#[derive(Clone, PartialEq, Default)]
+pub struct Sound {
+    pub level: Option<(u32, bool)>,
+    pub outputs: Vec<Output>,
+}
+
+/// What is known of the machine: as last read, with the changes asked since.
+struct Seen {
+    status: Status,
+    sound: Sound,
+    /// The changes asked so far: a read made before the last of them is not shown.
+    changes: u32,
+}
+
+static SEEN: Mutex<Seen> = Mutex::new(Seen { status: Status { net: false, bt: false, mute: false }, sound: Sound { level: None, outputs: Vec::new() }, changes: 0 });
+static DUE: Mutex<Due> = Mutex::new(Due { net: None, bt: None, bt_eager: None, sound: None, outputs: None });
+static ASKED: OnceLock<mpsc::Sender<Ask>> = OnceLock::new();
+/// A read is asked and not answered yet: a service or a driver that hangs gets no second one.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// When each thing was last asked.
+struct Due {
+    net: Option<Instant>,
+    bt: Option<Instant>,
+    /// Until when the radio is asked every time.
+    bt_eager: Option<Instant>,
+    sound: Option<Instant>,
+    /// The `OUTPUTS` count then.
+    outputs: Option<u32>,
+}
+
+impl Due {
+    /// What to read at `now`, if anything; `heard`: Windows told of a change of volume. The radio's driver can take tens
+    /// of ms when the radio sleeps, so it is asked every 15 s, or at each read for a few seconds after a switch.
+    fn next(&mut self, now: Instant, heard: bool, outputs: u32) -> Option<Read> {
+        let old = |at: Option<Instant>, every| at.is_none_or(|t| now - t >= every);
+        let moved = self.outputs != Some(outputs);
+        let read = Read {
+            net: old(self.net, ASK_EVERY),
+            bt: old(self.bt, BT_EVERY) || self.bt_eager.is_some_and(|e| now < e),
+            level: heard || moved || old(self.sound, ASK_EVERY),
+            outputs: moved,
+        };
+        for (at, read) in [(&mut self.net, read.net), (&mut self.bt, read.bt), (&mut self.sound, read.level)] {
+            if read {
+                *at = Some(now);
+            }
         }
-        let outputs = OUTPUTS.load(Relaxed);
-        if SOUND_CHANGED.swap(false, Relaxed) || outputs != self.outputs || self.sound_at.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-            mute = level().is_some_and(|l| l.1);
-            (self.sound_at, self.outputs) = (Some(Instant::now()), outputs);
+        self.outputs = Some(outputs);
+        (read != Read::default()).then_some(read)
+    }
+}
+
+/// Starts the thread that asks the machine, `WM_STATUS` and `WM_LEVEL` going to `host`: its services and drivers can
+/// take seconds to answer. What it read first.
+pub fn start(host: HWND) -> Status {
+    let (tx, rx) = mpsc::channel();
+    let (tell, told) = mpsc::channel();
+    let host = host.0 as isize;
+    if ASKED.set(tx).is_ok() {
+        std::thread::spawn(move || serve(rx, host, tell));
+        ask();
+        let _ = told.recv_timeout(FIRST_ANSWER);
+    }
+    last()
+}
+
+fn serve(asked: mpsc::Receiver<Ask>, host: isize, tell: mpsc::Sender<()>) {
+    let network: Option<INetworkListManager> = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()
+    };
+    let post = |msg| {
+        let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), msg, WPARAM(0), LPARAM(0)) };
+    };
+    let mut done = 0;
+    for ask in asked {
+        let asked_read = matches!(ask, Ask::Read(_));
+        let (read, key) = match ask {
+            Ask::Read(read) => (read, false),
+            Ask::Volume(c, key) => {
+                carry_out(c);
+                done += 1;
+                (Read { level: true, ..Read::default() }, key)
+            }
+            Ask::Output(id) => {
+                set_output(&id);
+                OUTPUTS.fetch_add(1, Relaxed);
+                done += 1;
+                (Read { level: true, outputs: true, ..Read::default() }, false)
+            }
+        };
+        let net = read.net.then(|| network.as_ref().is_some_and(|n| unsafe { n.IsConnected() }.is_ok_and(|v| v.as_bool())));
+        let bt = read.bt.then(bluetooth_on);
+        let level = read.level.then(level);
+        let outputs = read.outputs.then(outputs);
+        let (signs, sound) = {
+            let mut s = SEEN.lock().unwrap();
+            let (status, was) = (s.status, s.sound.clone());
+            s.status.net = net.unwrap_or(status.net);
+            s.status.bt = bt.unwrap_or(status.bt);
+            if s.changes == done {
+                s.sound.level = level.unwrap_or(was.level);
+                s.sound.outputs = outputs.unwrap_or_else(|| was.outputs.clone());
+                s.status.mute = s.sound.level.is_some_and(|l| l.1);
+            }
+            (s.status != status, s.sound != was)
+        };
+        if asked_read {
+            READING.store(false, Relaxed);
         }
-        self.last = Status { net, bt: bluetooth_seen(), mute };
-        self.last
+        if signs {
+            post(WM_STATUS);
+        }
+        if sound {
+            crate::flyout::ready();
+        }
+        if key {
+            post(WM_LEVEL);
+        }
+        let _ = tell.send(());
     }
 }
 
-thread_local! {
-    /// The radio as last asked of its driver, when, and until when to ask every time: the driver can take tens of ms
-    /// when the radio sleeps, so it is asked every 15 s, or at each read for a few seconds after a switch.
-    static BT: std::cell::Cell<(Option<Instant>, bool, Option<Instant>)> = const { std::cell::Cell::new((None, false, None)) };
-}
-
-fn bluetooth_seen() -> bool {
-    let (at, on, eager) = BT.get();
-    let now = Instant::now();
-    if at.is_some_and(|t| now - t < Duration::from_secs(15)) && eager.is_none_or(|e| now >= e) {
-        return on;
+/// Asks for what is due, each second from the bar's clock.
+pub fn ask() {
+    if !READING.load(Relaxed) && let Some(read) = DUE.lock().unwrap().next(Instant::now(), SOUND_CHANGED.swap(false, Relaxed), OUTPUTS.load(Relaxed)) {
+        send_read(read);
     }
-    let on = bluetooth_on();
-    BT.set((Some(now), on, eager.filter(|&e| now < e)));
-    on
 }
 
-/// The radio is being switched: the next reads ask its driver until it settled.
+/// Asks for the sound now, for its panel.
+pub fn ask_sound() {
+    if !READING.load(Relaxed) {
+        send_read(Read { level: true, outputs: true, ..Read::default() });
+    }
+}
+
+fn send_read(read: Read) {
+    if let Some(tx) = ASKED.get() {
+        READING.store(true, Relaxed);
+        let _ = tx.send(Ask::Read(read));
+    }
+}
+
+pub fn last() -> Status {
+    SEEN.lock().unwrap().status
+}
+
+pub fn sound() -> Sound {
+    SEEN.lock().unwrap().sound.clone()
+}
+
+/// The radio is being switched: it is asked at each read until it settled.
 pub fn bt_changed() {
-    let (at, on, _) = BT.get();
-    BT.set((at, on, Some(Instant::now() + Duration::from_secs(5))));
+    DUE.lock().unwrap().bt_eager = Some(Instant::now() + BT_SETTLES);
 }
 
 /// A radio that is switched off in Windows stops being connectable.
@@ -199,7 +342,7 @@ fn id_of(d: &windows::Win32::Media::Audio::IMMDevice) -> String {
 pub const FULL: u32 = 100;
 
 /// Volume from 0 to `FULL`, and mute.
-pub fn level() -> Option<(u32, bool)> {
+fn level() -> Option<(u32, bool)> {
     with_output(|v| unsafe { Ok(((v.GetMasterVolumeLevelScalar()? * FULL as f32).round() as u32, v.GetMute()?.as_bool())) })
 }
 
@@ -208,34 +351,61 @@ fn stepped(v: u32, up: bool) -> u32 {
     if up { (v / 2 + 1) * 2 } else { ((v + 1) / 2).saturating_sub(1) * 2 }.min(FULL)
 }
 
-/// A change of ours: the next read shows it without waiting for Windows to tell of it.
-fn change(f: impl Fn(&IAudioEndpointVolume) -> Result<()>) {
-    with_output(f);
-    SOUND_CHANGED.store(true, Relaxed);
+/// `level` once `c` is carried out. Going up unmutes, as with Windows' volume keys.
+fn changed((v, mute): (u32, bool), c: Change) -> (u32, bool) {
+    match c {
+        Change::Step(up) => (stepped(v, up), mute && !up),
+        Change::Set(v) => (v.min(FULL), mute && v == 0),
+        Change::Mute => (v, !mute),
+    }
 }
 
-/// Going up unmutes, as with Windows' volume keys.
-pub fn step(up: bool) {
-    change(|v| unsafe {
-        let now = v.GetMasterVolumeLevelScalar()?;
-        v.SetMasterVolumeLevelScalar(stepped((now * FULL as f32).round() as u32, up) as f32 / FULL as f32, std::ptr::null())?;
-        if up {
-            let _ = v.SetMute(false, std::ptr::null());
+fn carry_out(c: Change) {
+    with_output(|v| unsafe {
+        let was = ((v.GetMasterVolumeLevelScalar()? * FULL as f32).round() as u32, v.GetMute()?.as_bool());
+        let (to, mute) = changed(was, c);
+        if c != Change::Mute {
+            v.SetMasterVolumeLevelScalar(to as f32 / FULL as f32, std::ptr::null())?;
+        }
+        if mute != was.1 {
+            let _ = v.SetMute(mute, std::ptr::null());
         }
         Ok(())
     });
+}
+
+/// What was asked shows at once, the machine's own answer after it.
+fn change(c: Change, key: bool) {
+    let Some(tx) = ASKED.get() else { return };
+    let mut s = SEEN.lock().unwrap();
+    s.sound.level = s.sound.level.map(|l| changed(l, c));
+    s.changes += 1;
+    let _ = tx.send(Ask::Volume(c, key));
+}
+
+/// One step up or down; `key`: asked by a volume key, whose level shows.
+pub fn step(up: bool, key: bool) {
+    change(Change::Step(up), key);
 }
 
 pub fn set_level(level: u32) {
-    change(|v| unsafe {
-        v.SetMasterVolumeLevelScalar(level.min(FULL) as f32 / FULL as f32, std::ptr::null())?;
-        if level > 0 {
-            let _ = v.SetMute(false, std::ptr::null());
-        }
-        Ok(())
-    });
+    change(Change::Set(level), false);
 }
 
+pub fn toggle_mute(key: bool) {
+    change(Change::Mute, key);
+}
+
+/// Makes `id` the default output.
+pub fn choose_output(id: &str) {
+    let Some(tx) = ASKED.get() else { return };
+    let mut s = SEEN.lock().unwrap();
+    s.sound.outputs.iter_mut().for_each(|o| o.default = o.id == id);
+    s.changes += 1;
+    let _ = tx.send(Ask::Output(id.to_string()));
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Output {
     pub id: String,
     pub name: String,
@@ -243,7 +413,7 @@ pub struct Output {
 }
 
 /// The active sound outputs, the default one marked.
-pub fn outputs() -> Vec<Output> {
+fn outputs() -> Vec<Output> {
     let read = || -> Result<Vec<Output>> {
         unsafe {
             let e = devices()?;
@@ -264,7 +434,7 @@ pub fn outputs() -> Vec<Output> {
 
 /// Makes `id` the default output for every role, through the undocumented IPolicyConfig that Windows' own sound
 /// settings use; there is no public API for it.
-pub fn set_output(id: &str) {
+fn set_output(id: &str) {
     const CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const IID: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
     type SetDefault = unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT;
@@ -285,12 +455,10 @@ pub fn set_output(id: &str) {
     }
 }
 
-pub fn toggle_mute() {
-    change(|v| unsafe { v.SetMute(!v.GetMute()?.as_bool(), std::ptr::null()) });
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Only listens: nothing of the machine's sound changes.
     #[test]
     fn windows_takes_the_listener() {
@@ -300,6 +468,30 @@ mod tests {
         if let Some(heard) = super::with_output(|v| super::LISTENER.with(|l| unsafe { Ok(v.RegisterControlChangeNotify(l).is_ok()) })) {
             assert!(heard);
         }
+    }
+
+    #[test]
+    fn each_thing_is_asked_in_its_own_time() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let mut due = Due { net: None, bt: None, bt_eager: None, sound: None, outputs: None };
+        assert_eq!(due.next(t, false, 0), Some(Read { net: true, bt: true, level: true, outputs: true }));
+        assert_eq!(due.next(t + s(1), false, 0), None, "nothing is due: the thread is not woken");
+        assert_eq!(due.next(t + s(2), true, 0), Some(Read { level: true, ..Read::default() }));
+        assert_eq!(due.next(t + s(3), false, 1), Some(Read { level: true, outputs: true, ..Read::default() }), "a headset came");
+        assert_eq!(due.next(t + s(5), false, 1), Some(Read { net: true, ..Read::default() }));
+        due.bt_eager = Some(t + s(7));
+        assert_eq!(due.next(t + s(6), false, 1), Some(Read { bt: true, ..Read::default() }));
+        assert_eq!(due.next(t + s(7), false, 1), None);
+        assert!(due.next(t + s(21), false, 1).unwrap().bt);
+    }
+
+    #[test]
+    fn a_change_of_volume_shows_before_the_machine_answers() {
+        assert_eq!(changed((50, true), Change::Step(true)), (52, false));
+        assert_eq!(changed((50, true), Change::Step(false)), (48, true));
+        assert_eq!(changed((50, true), Change::Set(30)), (30, false));
+        assert_eq!(changed((50, true), Change::Set(0)), (0, true));
+        assert_eq!(changed((50, false), Change::Mute), (50, true));
     }
 
     #[test]

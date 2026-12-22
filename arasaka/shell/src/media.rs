@@ -77,7 +77,7 @@ pub fn watch(px: i32, notify: HWND, msg: u32) {
         let (mut art_key, mut art) = (String::new(), None);
         let mut manager = None;
         let mut followed = None;
-        let mut wait = Duration::from_secs(2);
+        let mut wait = FIRST_WAIT;
         loop {
             if rx.recv_timeout(wait).is_ok() {
                 std::thread::sleep(Duration::from_millis(400));
@@ -93,13 +93,21 @@ pub fn watch(px: i32, notify: HWND, msg: u32) {
                     }));
                 }
             }
-            let Some(m) = &manager else { continue };
+            let Some(m) = &manager else {
+                wait = longer(wait);
+                continue;
+            };
+            let Ok(sessions) = m.GetSessions() else {
+                // Windows' media service ended: only a new manager reaches the next one
+                (manager, followed, wait) = (None, None, longer(wait));
+                PLAYING.lock().unwrap().clear();
+                continue;
+            };
             follow(m, &mut followed, SWITCHED.swap(false, Relaxed));
             // read even while the main screen is covered: smart idle asks whether a maximized video plays
             let playing = playing_apps(m);
-            let sessions = m.GetSessions().map_or(0, |s| s.Size().unwrap_or(0));
             let away = AWAY.load(Relaxed);
-            wait = pause_for(sessions, !playing.is_empty(), away, NEEDLESS.load(Relaxed));
+            wait = pause_for(sessions.Size().unwrap_or(0), !playing.is_empty(), away, NEEDLESS.load(Relaxed));
             *PLAYING.lock().unwrap() = playing;
             if away {
                 continue;
@@ -124,6 +132,14 @@ pub fn watch(px: i32, notify: HWND, msg: u32) {
             }
         }
     });
+}
+
+/// The wait before Windows' media service is asked for again, the first time: it may still be starting.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// The wait after `wait` found no media service.
+fn longer(wait: Duration) -> Duration {
+    (wait * 2).min(pause_for(0, false, false, false))
 }
 
 /// How long the watch sleeps when no event wakes it: a player may pause without telling, so a playing one is read
@@ -557,6 +573,12 @@ mod tests {
         let read = Now { at: Instant::now() - Duration::from_secs(60), ..now(10.0, true, 0.0).unwrap() };
         let p = Player::new(&gpu, look, 2560.0, 1440.0, read, None).unwrap().moved(&gpu, look, 2560.0, 1440.0).unwrap();
         assert!((p.position() - 70.0).abs() < 1.0, "{}", p.position());
+    }
+
+    #[test]
+    fn a_missing_media_service_is_asked_for_less_and_less() {
+        let waits: Vec<u64> = std::iter::successors(Some(FIRST_WAIT), |&w| Some(longer(w))).take(6).map(|w| w.as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
     }
 
     #[test]

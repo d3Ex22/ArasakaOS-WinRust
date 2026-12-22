@@ -30,9 +30,28 @@ pub struct Gauge {
 /// Seconds between two disk readings, and between two readings of a drive that spins.
 const DISK_SECONDS: (u64, u64) = (10, 60);
 
+/// A drive's letter, its label, and whether it spins.
+type Drive = (char, String, bool);
+
+/// Counts the volumes that came or went.
+pub static VOLUMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The fixed drives: telling whether one spins opens it, which can wait on it.
+fn list_drives() -> Vec<Drive> {
+    (b'A'..=b'Z')
+        .filter(|l| unsafe { GetLogicalDrives() } >> (l - b'A') & 1 != 0)
+        .map(char::from)
+        .filter(|c| unsafe { GetDriveTypeW(&HSTRING::from(format!("{c}:\\"))) } == 3)
+        .map(|c| {
+            let hdd = spins(c);
+            (c, format!("{c}: {}", if hdd { "HDD" } else { "SSD" }), hdd)
+        })
+        .collect()
+}
+
 /// The space used on each drive. One that spins keeps its `last` figure unless `spun`: asking a sleeping hard drive
 /// wakes it.
-fn read_disks(drives: &[(char, String, bool)], last: &[Disk], spun: bool) -> Vec<Disk> {
+fn read_disks(drives: &[Drive], last: &[Disk], spun: bool) -> Vec<Disk> {
     drives
         .iter()
         .map(|(c, label, spins)| {
@@ -228,27 +247,19 @@ pub struct Stats {
     /// The bytes down and up since the graph's last bar, and since when: a bar per second, however often it reads.
     net_bucket: (u64, u64, std::time::Instant),
     net_hist: std::collections::VecDeque<(f32, f32)>,
-    /// Each drive's letter, label, and whether it spins.
-    drives: Vec<(char, String, bool)>,
+    drives: Vec<Drive>,
+    /// The `VOLUMES` count `drives` was listed at, none before the first list.
+    listed: Option<u32>,
     disks: Vec<Disk>,
     disks_at: Option<std::time::Instant>,
     spun_at: Option<std::time::Instant>,
     /// The next disk reading, made on a thread: asking a sleeping hard drive wakes it, which takes seconds.
-    disks_next: std::sync::Arc<std::sync::Mutex<Option<Vec<Disk>>>>,
+    disks_next: std::sync::Arc<std::sync::Mutex<Option<(Vec<Drive>, Vec<Disk>)>>>,
 }
 
 impl Stats {
     pub fn new() -> Self {
-        let drives = (b'A'..=b'Z')
-            .filter(|l| unsafe { GetLogicalDrives() } >> (l - b'A') & 1 != 0)
-            .map(char::from)
-            .filter(|c| unsafe { GetDriveTypeW(&HSTRING::from(format!("{c}:\\"))) } == 3)
-            .map(|c| {
-                let hdd = spins(c);
-                (c, format!("{c}: {}", if hdd { "HDD" } else { "SSD" }), hdd)
-            })
-            .collect();
-        Self { cpu_name: cpu_name(), masks: core_masks(), threads: Vec::new(), threads_now: Vec::new(), times: vec![ProcessorTimes::default(); 1024], nvidia: Nvidia::load(), net_seen: Vec::new(), net_now: Vec::new(), net_at: std::time::Instant::now(), net_scan: None, net_bucket: (0, 0, std::time::Instant::now()), net_hist: std::collections::VecDeque::with_capacity(NET_SECONDS), drives, disks: Vec::new(), disks_at: None, spun_at: None, disks_next: Default::default() }
+        Self { cpu_name: cpu_name(), masks: core_masks(), threads: Vec::new(), threads_now: Vec::new(), times: vec![ProcessorTimes::default(); 1024], nvidia: Nvidia::load(), net_seen: Vec::new(), net_now: Vec::new(), net_at: std::time::Instant::now(), net_scan: None, net_bucket: (0, 0, std::time::Instant::now()), net_hist: std::collections::VecDeque::with_capacity(NET_SECONDS), drives: Vec::new(), listed: None, disks: Vec::new(), disks_at: None, spun_at: None, disks_next: Default::default() }
     }
 
     fn net(&mut self) -> Gauge {
@@ -300,11 +311,13 @@ impl Stats {
     /// The disks as last read, if they show; every `DISK_SECONDS` a new reading, and the ping, start on a thread and show
     /// at a later call: a sleeping drive would hold the UI thread while it spins up. A stuck one gets no second thread.
     fn disks(&mut self, disks: bool, net: bool) -> Vec<Disk> {
-        if let Some(d) = self.disks_next.lock().unwrap().take() {
-            self.disks = d;
+        if let Some((drives, read)) = self.disks_next.lock().unwrap().take() {
+            (self.drives, self.disks) = (drives, read);
         }
-        // the disks turned on after readings made for the ping alone are read at once
-        let whole = self.disks.len() == self.drives.len();
+        let volumes = VOLUMES.load(Relaxed);
+        let stale = self.listed != Some(volumes);
+        // the disks turned on after readings made for the ping alone are read at once, as are those that just came
+        let whole = !stale && self.disks.len() == self.drives.len();
         let due = (disks || net) && !self.disks_at.is_some_and(|t| t.elapsed().as_secs() < DISK_SECONDS.0) || disks && !whole;
         if due && std::sync::Arc::strong_count(&self.disks_next) == 1 {
             let now = std::time::Instant::now();
@@ -313,9 +326,14 @@ impl Stats {
             if disks && spun {
                 self.spun_at = Some(now);
             }
-            let (drives, last, next) = (if disks { self.drives.clone() } else { Vec::new() }, self.disks.clone(), self.disks_next.clone());
+            if disks {
+                self.listed = Some(volumes);
+            }
+            let (drives, last, next) = (self.drives.clone(), self.disks.clone(), self.disks_next.clone());
             std::thread::spawn(move || {
-                *next.lock().unwrap() = Some(read_disks(&drives, &last, spun));
+                let drives = if disks && stale { list_drives() } else { drives };
+                let read = if disks { read_disks(&drives, &last, spun) } else { Vec::new() };
+                *next.lock().unwrap() = Some((drives, read));
                 if net {
                     ping();
                 }
@@ -378,12 +396,26 @@ mod tests {
     #[test]
     fn disks_turned_on_show_without_waiting_for_the_next_reading() {
         let mut s = Stats::new();
-        s.drives = vec![('?', "?: SSD".into(), false)];
+        (s.drives, s.listed) = (vec![('?', "?: SSD".into(), false)], Some(VOLUMES.load(Relaxed)));
         // just read for the ping alone, with the disks off
         (s.disks, s.disks_at) = (Vec::new(), Some(std::time::Instant::now()));
         let since = std::time::Instant::now();
         while s.disks(true, false).is_empty() {
             assert!(since.elapsed().as_secs() < 5, "not read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_volume_that_goes_leaves_the_list_at_the_next_reading() {
+        let mut s = Stats::new();
+        (s.drives, s.listed) = (vec![('?', "?: SSD".into(), false)], Some(VOLUMES.load(Relaxed)));
+        (s.disks, s.disks_at) = (read_disks(&s.drives, &[], true), Some(std::time::Instant::now()));
+        assert_eq!(s.disks(true, false).len(), 1);
+        VOLUMES.fetch_add(1, Relaxed);
+        let since = std::time::Instant::now();
+        while s.disks(true, false).iter().any(|d| d.label.starts_with('?')) {
+            assert!(since.elapsed().as_secs() < 10, "still listed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }

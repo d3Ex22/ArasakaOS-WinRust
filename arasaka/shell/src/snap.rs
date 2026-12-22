@@ -53,16 +53,20 @@ pub fn moved(w: HWND, start: bool, others: impl FnOnce() -> Vec<HWND>) {
     };
     unsafe {
         let a = work(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)).1;
-        let half = (a.right - a.left) / 2;
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = if pt.y <= m.top + 1 {
-            ShowWindow(w, SW_MAXIMIZE).ok()
+        let middle = a.left + (a.right - a.left) / 2;
+        if pt.y <= m.top + 1 {
+            let _ = ShowWindowAsync(w, SW_MAXIMIZE);
         } else if pt.x <= m.left + 1 {
-            SetWindowPos(w, None, a.left, a.top, half, a.bottom - a.top, flags)
+            put(w, RECT { right: middle, ..a });
         } else {
-            SetWindowPos(w, None, a.left + half, a.top, half, a.bottom - a.top, flags)
-        };
+            put(w, RECT { left: middle, right: 2 * middle - a.left, ..a });
+        }
     }
+}
+
+/// Moves and sizes `w` to `r`, on its own thread's time: a program that does not answer must not hold the shell.
+fn put(w: HWND, r: RECT) {
+    let _ = unsafe { SetWindowPos(w, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
 }
 
 /// The pointer and its screen, when a resizable window is dropped with the pointer on the top, left or right edge.
@@ -147,8 +151,7 @@ fn free_work_areas() {
             if IsWindowVisible(w).as_bool() && IsZoomed(w).as_bool() && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == m {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(w, &mut r);
-                let n = regrow(r, old, full);
-                let _ = SetWindowPos(w, None, n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                put(w, regrow(r, old, full));
             }
         }
         true.into()
@@ -239,14 +242,20 @@ fn stick(w: HWND, r: RECT, others: &[HWND]) {
         let mut wr = RECT::default();
         unsafe {
             let _ = GetWindowRect(w, &mut wr);
-            let _ = SetWindowPos(w, None, wr.left + dx, wr.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(w, None, wr.left + dx, wr.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
 }
 
-/// Puts the open windows that are not minimized side by side in the primary screen's work area.
+/// Puts the open windows that are not minimized side by side in the primary screen's work area. On a thread of its own:
+/// Windows' tiling waits for every window to move.
 pub fn tile(wins: &[HWND]) {
-    let wins: Vec<HWND> = wins.iter().copied().filter(|&w| unsafe { !IsIconic(w).as_bool() }).collect();
+    let wins: Vec<isize> = wins.iter().map(|w| w.0 as isize).collect();
+    std::thread::spawn(move || tile_now(wins));
+}
+
+fn tile_now(wins: Vec<isize>) {
+    let wins: Vec<HWND> = wins.into_iter().map(|w| HWND(w as *mut _)).filter(|&w| unsafe { !IsIconic(w).as_bool() && !IsHungAppWindow(w).as_bool() }).collect();
     if wins.is_empty() {
         return;
     }
@@ -293,6 +302,26 @@ mod tests {
         assert_eq!(pull(r, &[100, 400], &[0], 14), (-5, 0));
         assert_eq!(pull(r, &[310], &[262], 14), (5, 12));
         assert_eq!(pull(r, &[50, 500], &[300], 14), (0, 0));
+    }
+
+    #[test]
+    fn a_window_that_does_not_answer_holds_no_one() {
+        let (tell, made) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        // never shown, and its thread reads no message
+        let owner = std::thread::spawn(move || unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            tell.send(w.0 as isize).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            let _ = DestroyWindow(w);
+        });
+        let w = HWND(made.recv().unwrap() as *mut _);
+        let since = std::time::Instant::now();
+        put(w, RECT { left: 5, top: 5, right: 50, bottom: 50 });
+        let took = since.elapsed();
+        done.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     #[test]
