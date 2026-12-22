@@ -245,24 +245,27 @@ pub(crate) unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND
     match ev {
         EVENT_OBJECT_CREATE if adoptable(h) => take(h, shell_listens()),
         EVENT_OBJECT_CREATE if appsdk::controls(h) => appsdk::found(h),
-        EVENT_OBJECT_SHOW => {
-            if borderless_fullscreen(h) {
-                if with(h, |_| ()).is_some() {
-                    release(h, event::LEFT);
-                }
-                return;
-            }
-            if with(h, |_| ()).is_some() {
-                if draws_own(h) {
-                    return release(h, event::LEFT);
-                }
-                dress(h);
-            }
-            if with(h, |w| std::mem::replace(&mut w.opening, false)) == Some(true) {
-                if notify(event::OPEN, h as isize) { arm_timeout(h) } else { cloak(h, false) }
-            }
-        }
+        EVENT_OBJECT_SHOW => shown(h),
         _ => {}
+    }
+}
+
+/// `h` shows: left alone in fullscreen, else dressed, and played in if it was made cloaked.
+fn shown(h: HWND) {
+    if borderless_fullscreen(h) {
+        if with(h, |_| ()).is_some() {
+            release(h, event::LEFT);
+        }
+        return;
+    }
+    if with(h, |_| ()).is_some() {
+        if draws_own(h) {
+            return release(h, event::LEFT);
+        }
+        dress(h);
+    }
+    if with(h, |w| std::mem::replace(&mut w.opening, false)) == Some(true) {
+        if notify(event::OPEN, h as isize) { arm_timeout(h) } else { cloak(h, false) }
     }
 }
 
@@ -420,6 +423,39 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             caption::square(h);
             contour::follow(h);
         }
+        // redrawing turned back on shows a hidden window without the event of one that shows
+        if matches!(msg, WM_SETREDRAW | WM_STYLECHANGED | WM_WINDOWPOSCHANGED | WM_ACTIVATE | WM_PAINT) && IsWindowVisible(h) != 0 && with(h, |w| w.opening) == Some(true) {
+            shown(h);
+        }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn a_window_shown_by_its_redrawing_is_not_left_cloaked() {
+        unsafe {
+            let class = arasaka_winfx::wide("Static");
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_CAPTION, -9000, -9000, 50, 50, null_mut(), null_mut(), null_mut(), null());
+            take(h, false);
+            with(h, |w| w.opening = true);
+            cloak(h, true);
+            SendMessageW(h, WM_SETREDRAW, 0, 0);
+            assert_eq!(with(h, |w| w.opening), Some(true), "still hidden");
+            SendMessageW(h, WM_SETREDRAW, 1, 0);
+            assert_ne!(IsWindowVisible(h), 0);
+            assert_eq!(with(h, |w| w.opening), Some(false));
+            // a running shell may have been told, and does not answer for a program it does not hold: the timer does
+            let mut msg = std::mem::zeroed();
+            while with(h, |w| w.cloaked) == Some(true) && GetMessageW(&mut msg, h, 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+            assert_eq!(with(h, |w| w.cloaked), Some(false));
+            DestroyWindow(h);
+        }
     }
 }

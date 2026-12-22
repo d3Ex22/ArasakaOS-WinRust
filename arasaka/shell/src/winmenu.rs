@@ -31,7 +31,7 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
                 BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, DEFCONTEXTMENU, GCS_HELPTEXTW, GCS_VERBW, IContextMenu,
-                IContextMenu2, IContextMenu3, IShellItem, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateDefaultContextMenu, SHCreateItemFromParsingName, SHCreateThreadRef, SHGetDesktopFolder, SHGetSpecialFolderLocation, SHSetInstanceExplorer, SHSetThreadRef,
+                IContextMenu2, IContextMenu3, IShellItem, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateDefaultContextMenu, SHCreateItemFromParsingName, SHCreateThreadRef, SHGetDesktopFolder, SHGetSpecialFolderLocation, SHSetInstanceExplorer, SHSetThreadRef, SIGDN_NORMALDISPLAY,
             },
             WindowsAndMessaging::{
                 CreatePopupMenu, CreateWindowExW, DispatchMessageW, GetMenuItemCount, GetMenuItemInfoW, GetMessageW, HMENU, MENUITEMINFOW, MFS_GRAYED, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
@@ -57,6 +57,9 @@ const MOST_BYTES: u64 = 64 << 10;
 const DEEPEST: usize = 3;
 const FIRST_ID: u32 = 1;
 const LAST_ID: u32 = 0x7FFF;
+/// NVIDIA's extension answers Explorer only: its control panel, a Store app, gets its row from us.
+const NVIDIA_PANEL: &str = r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel";
+const NVIDIA_ID: u32 = LAST_ID + 1;
 /// The menu has these rows of its own.
 const OURS: [&str; 3] = ["display", "personalize", "paste"];
 
@@ -238,6 +241,10 @@ unsafe fn serve(owner: HWND, thread: u32) -> Result<()> {
         let popup = CreatePopupMenu()?;
         menu.QueryContextMenu(popup, 0, FIRST_ID, LAST_ID, CMF_NORMAL).ok()?;
         let (mut rows, mut ids) = (Vec::new(), Vec::new());
+        if let Some(label) = app_name(NVIDIA_PANEL) {
+            rows.push(Row { depth: 0, off: false, label });
+            ids.push(NVIDIA_ID);
+        }
         walk(&menu, popup, 0, &mut rows, &mut ids);
         LISTED.store(true, Relaxed);
         let list: String = rows.iter().map(|r| line(r.depth, r)).chain([format!("{END}\n")]).collect();
@@ -251,8 +258,23 @@ unsafe fn serve(owner: HWND, thread: u32) -> Result<()> {
             pump();
         };
         let Some(id) = find(&rows, &pick).map(|i| ids[i]).filter(|&id| id >= FIRST_ID) else { return Ok(()) };
+        if id == NVIDIA_ID {
+            apps::launch(NVIDIA_PANEL);
+            return Ok(());
+        }
         let verb = said(&menu, id, GCS_VERBW);
         run_and_show(verb, || invoke(&menu, owner, PCSTR((id - FIRST_ID) as usize as *const u8), PCWSTR((id - FIRST_ID) as usize as *const u16)))
+    }
+}
+
+/// The name of a Store app, none when it is not installed.
+fn app_name(target: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let label = name.to_string().ok().map(|n| tidy(&n));
+        CoTaskMemFree(Some(name.0 as *const _));
+        label.filter(|l| !l.is_empty())
     }
 }
 
