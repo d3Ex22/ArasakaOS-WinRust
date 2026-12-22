@@ -102,6 +102,15 @@ $winfx = [ordered]@{
 $pins = Join-Path $keys 'arasaka-winmod.pin'
 $links = @{ 'Task manager' = Join-Path $tm 'rtaskmgr-win32.exe'; 'WinRust Settings' = Join-Path $st 'rust-settings.exe' }
 
+# `cargo test` puts exes built for the tests over the release ones: their settings live in a temp folder (`SANDBOX` in
+# common\src\lib.rs) that goes when they close
+function Need-Release($files) {
+    foreach ($f in $files) {
+        if (-not (Test-Path $f)) { throw "missing $f" }
+        if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).Contains('winrust-test-')) { throw "$f was built for the tests: run cargo build --release again" }
+    }
+}
+
 function Our-Debugger { "$((Get-ItemProperty $ifeo -ErrorAction SilentlyContinue).Debugger)" -match 'rtaskmgr' }
 # $under: only the copies run from that folder
 function Stop-Exe($names, [string]$under) {
@@ -136,7 +145,7 @@ function Register-Elevated([string]$name, [hashtable]$action, [hashtable]$settin
 function Install-Apps {
     $pairs = [ordered]@{}
     foreach ($d in $appFiles.Keys) { foreach ($f in $appFiles[$d]) { $pairs[(Join-Path $d $f)] = Join-Path $src $f } }
-    $pairs.Values | ForEach-Object { if (-not (Test-Path $_)) { throw "missing $_" } }
+    Need-Release $pairs.Values
     Stop-Exe 'rtaskmgr-win32', 'rust-settings'
     Stop-Exe arasaka-shell $keys
     if (Test-Path $rfSrc) { Stop-Exe rustyfiles $keys; $pairs[$rf] = $rfSrc }
@@ -265,7 +274,7 @@ if ($Remove) {
 if ($Apps) { Machine '-Apps'; $null = Ready-RustyFiles; "task manager and settings app installed in $programFiles"; exit }
 
 # checked before anything stops: a missing build would leave the session with no shell at all
-$exes | ForEach-Object { if (-not (Test-Path (Join-Path $src $_))) { throw "missing $_ in $src" } }
+Need-Release ($exes | ForEach-Object { Join-Path $src $_ })
 New-Item -ItemType Directory $dir -Force | Out-Null
 Stop-Ours
 try {

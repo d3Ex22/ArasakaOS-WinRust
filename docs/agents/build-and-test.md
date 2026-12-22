@@ -26,6 +26,8 @@ Every workspace exe lands in `target\release`. Close a running `plugin-launcher.
 ## Tests
 
 - `cargo test --workspace` for the workspace, `cargo test` inside `plugins\rust-search`.
+- `cargo test --release` replaces `topbar.exe` and others in `target\release` with test builds, whose settings are not kept: give it
+  `--target-dir target\tests`.
 - Plain `cargo test` at the root runs only the installer's extra test targets (see `docs/agents/gotchas.md`).
 - Put logic that needs no Windows call in small pure modules with tests (examples: `plugins/topbar/src/pinmatch.rs`, `fit.rs`).
 - Tests expect Russian texts: use `lang!()` / `en!()`.

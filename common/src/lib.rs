@@ -513,6 +513,14 @@ macro_rules! __lang {
 
 #[cfg(test)]
 mod tests {
+    /// install.ps1 knows an exe built for the tests, which keeps no setting, by the name of its folder.
+    #[test]
+    fn the_installer_tells_a_test_build() {
+        let name = super::env_dir("APPDATA").unwrap().parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let mark = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        assert!(include_str!("../../arasaka/install.ps1").contains(&format!("Contains('{mark}')")), "{mark}");
+    }
+
     #[test]
     fn an_elevated_caller_takes_a_file_manager_only_from_program_files() {
         use std::path::{Path, PathBuf};
