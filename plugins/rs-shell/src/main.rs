@@ -193,10 +193,46 @@ fn bar_down(window: bool, hung: bool, hung_since: &mut Option<Instant>, now: Ins
     now.duration_since(*hung_since.get_or_insert(now)) >= HUNG_LIMIT
 }
 
+/// A bar still without its window after this long is stuck: it makes one as it starts.
+const STUCK_AGE: Duration = Duration::from_secs(30);
+
+/// Whether the process that runs `path`, started by `cmdline` and `age` ago, is a stuck bar once no bar has a window:
+/// our own exe, as the desktop, not just started. What cannot be read is left alone.
+fn stuck(path: Option<&str>, cmdline: Option<&str>, age: Duration, exe: &str) -> bool {
+    path.is_some_and(|p| p.eq_ignore_ascii_case(exe)) && age > STUCK_AGE && cmdline.and_then(split_exe_command).is_some_and(|(_, args)| winrust_common::arasaka::is_desktop(&args))
+}
+
+fn session(pid: u32) -> Option<u32> {
+    let mut s = 0;
+    (unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut s) } != 0).then_some(s)
+}
+
+/// Ends the bars of this session that never made their window, or outlived it: they hold the single-instance lock too.
+fn end_stuck_bars() {
+    use winrust_common::proc;
+    use windows_sys::Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}};
+    let exe = find_exe(BAR);
+    let here = session(std::process::id());
+    for pid in proc::pids(BAR).into_iter().filter(|&p| here.is_some() && session(p) == here) {
+        unsafe {
+            // held open, so that the pid stays this process's
+            let p = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() { continue; }
+            // its window may have come meanwhile
+            if stuck(proc::exe_path(pid).as_deref(), proc::cmdline(pid).as_deref(), proc::age(p), &exe.to_string_lossy()) && bar_window().0.is_null() {
+                let ended = TerminateProcess(p, 1) != 0 && WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+                log(&format!("bar {pid} without a window ended: {ended}"));
+            }
+            CloseHandle(p);
+        }
+    }
+}
+
 /// Ends a hung bar and waits for it to exit: alive, it holds the single-instance lock and every new bar quits at once.
 fn end_hung_bar() {
     use windows_sys::Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}};
     let (h, hung) = bar_window();
+    if h.is_null() { return end_stuck_bars(); }
     if !hung { return; }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, &mut pid) };
@@ -223,10 +259,8 @@ impl Restarts {
         Self { count: 0, last: Instant::now() }
     }
 
-    /// Three at once, then 10 s after the last start, 20, 40, and every minute from there.
     fn due(&self, now: Instant) -> bool {
-        let wait = if self.count < 3 { 0 } else { (10 << (self.count - 3).min(3)).min(60) };
-        now.duration_since(self.last) >= Duration::from_secs(wait)
+        now.duration_since(self.last) >= winrust_common::arasaka::restart_wait(self.count)
     }
 
     /// No start since the bar has been up for good.
@@ -395,13 +429,50 @@ fn open_files() {
     }
 }
 
-/// Keeps the bar alive.
+/// How often Explorer's absence is looked after: each look is a process snapshot.
+const ABSENCE_LOOK: Duration = Duration::from_secs(30);
+
+/// What a session without Explorer needs, for both watchdogs.
+#[derive(Default)]
+struct Absence {
+    runtime: Option<Instant>,
+    stray: Option<Instant>,
+}
+
+impl Absence {
+    fn due(last: Option<Instant>) -> bool {
+        last.is_none_or(|t| t.elapsed() >= ABSENCE_LOOK)
+    }
+
+    /// Called at each turn of a watchdog, once Explorer is gone; `steady`: the bar is up and does not keep dying.
+    fn look(&mut self, steady: bool) {
+        // only once Explorer's shell window is really gone (TerminateProcess is asynchronous), and again later: the runtime
+        // can exit, leaving Store apps closed and Snipping Tool's clipboard formats without image data. Started earlier, while
+        // Explorer has not made its desktop yet, ShellAppRuntime runs the autostart itself and ignores the Startup apps the
+        // user turned off.
+        if Self::due(self.runtime) && unsafe { GetShellWindow().is_null() } {
+            winrust_common::settings::ensure_app_runtime();
+            self.runtime = Some(Instant::now());
+        }
+        // an Explorer that took the desktop is ended, unless Settings lent it; one that only shows folders stays. While the
+        // bar keeps dying it is the user's way out
+        if steady && Self::due(self.stray) && !winrust_common::settings::explorer_lent() {
+            self.stray = Some(Instant::now());
+            if winrust_common::settings::explorer_shell() {
+                kill_shell_explorer();
+            }
+        }
+    }
+}
+
+/// Keeps the bar alive, and Explorer out.
 fn supervise() {
-    let (mut restarts, mut misses, mut hung_since) = (Restarts::new(), 0, None);
+    let (mut restarts, mut misses, mut hung_since, mut absence) = (Restarts::new(), 0, None, Absence::default());
     loop {
         unsafe { EnumWindows(Some(park), 0) };
         let (h, hung) = bar_window();
         if bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses += 1; } else { misses = 0; }
+        absence.look(misses == 0 && restarts.settled(Instant::now()));
         if misses >= 6 && restarts.retry() { misses = 0; } // ~6 s: the loop ticks every second
         thread::sleep(Duration::from_secs(1));
     }
@@ -669,7 +740,7 @@ fn overlay_watch(policy: DesktopPolicy) {
     let replace = policy.replace;
     let mut native_retry = Instant::now();
     let (mut restarts, mut misses, mut stable, mut killed, mut hung_since) = (Restarts::new(), 0, 0, false, None);
-    let (mut runtime_check, mut stray_check): (Option<Instant>, Option<Instant>) = (None, None);
+    let mut absence = Absence::default();
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
     let (list, expected, untracked) = if replace {
@@ -715,25 +786,7 @@ fn overlay_watch(policy: DesktopPolicy) {
                 }
             }
         }
-        // once we ended Explorer and its shell window is really gone (TerminateProcess is asynchronous), and again every 30 s:
-        // the runtime can exit later, leaving Snipping Tool's clipboard formats without image data. Started earlier, while
-        // Explorer has not made its desktop yet, ShellAppRuntime runs the autostart itself and ignores the Startup apps the
-        // user turned off.
-        if replace && killed && runtime_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) && unsafe { GetShellWindow().is_null() } {
-            winrust_common::settings::ensure_app_runtime();
-            runtime_check = Some(Instant::now());
-        }
-        // a shell Explorer back after we ended it (an app, a restart) is ended again, unless Settings lent it. Looked for every
-        // 30 s at most: each look is a process snapshot and a PEB read per explorer.exe. While the bar keeps dying it is
-        // the user's way out
-        if replace && killed && misses == 0 && restarts.settled(Instant::now()) && stray_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) && !winrust_common::settings::explorer_lent() {
-            stray_check = Some(Instant::now());
-            let explorers = winrust_common::proc::shell_explorers();
-            if !explorers.is_empty() {
-                log(&format!("stray shell explorer detected: {}", explorers.len()));
-                kill_shell_explorer();
-            }
-        }
+        if replace && killed { absence.look(misses == 0 && restarts.settled(Instant::now())); }
         let (h, hung) = bar_window();
         if !bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses = 0; continue; }
         misses += 1;
@@ -845,6 +898,28 @@ mod tests {
         assert_eq!(super::window_of("Static", &std::env::current_exe().unwrap()), h);
         assert!(super::window_of("Static", std::path::Path::new(r"C:\elsewhere\arasaka-shell.exe")).is_null());
         unsafe { super::DestroyWindow(h) };
+    }
+    #[test]
+    fn only_a_windowless_desktop_of_ours_that_is_not_new_is_stuck() {
+        let exe = r"C:\My Apps\arasaka-shell.exe";
+        let run = |args: &str| format!("\"{exe}\" {args}");
+        let old = super::STUCK_AGE + Duration::from_secs(1);
+        let stuck = |path, cmd: &str, age| super::stuck(path, Some(cmd), age, exe);
+        assert!(stuck(Some(exe), &run(""), old));
+        assert!(stuck(Some(exe), &run("--again --soft --card-wait=120"), old));
+        assert!(!stuck(Some(exe), &run(""), super::STUCK_AGE), "still starting");
+        assert!(!stuck(Some(r"C:\Bench\arasaka-shell.exe"), &run(""), old), "another copy");
+        for helper in ["--keys", "--temp", "--desktop-menu", "--idle", "--snapshot C:\\x", "--soak 60", "--again --keys"] {
+            assert!(!stuck(Some(exe), &run(helper), old), "{helper}");
+        }
+        assert!(!stuck(None, &run(""), old) && !super::stuck(Some(exe), None, old, exe), "what cannot be read is left alone");
+    }
+    #[test]
+    fn explorers_absence_is_looked_after_every_30_s() {
+        let now = std::time::Instant::now();
+        assert!(super::Absence::due(None));
+        assert!(!super::Absence::due(Some(now)));
+        assert!(now.checked_sub(super::ABSENCE_LOOK).is_none_or(|t| super::Absence::due(Some(t))));
     }
     #[test]
     fn an_exe_renamed_by_an_update_is_still_ours() {

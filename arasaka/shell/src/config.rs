@@ -222,10 +222,6 @@ pub fn widget_settings(json: &str) -> (String, String) {
 /// Started again by the shell itself (a setting changed, the graphics device was lost): no boot sequence, the desktop
 /// comes back as it was.
 pub static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The argument that tells it.
-pub const RESTART_ARG: &str = "--again";
-/// With it, the card went again while the shell started: the processor draws.
-pub const SOFT_ARG: &str = "--soft";
 
 /// How often the widgets glitch, `"glitchIntensity"` in theme.json.
 pub fn glitch_intensity() -> f32 {

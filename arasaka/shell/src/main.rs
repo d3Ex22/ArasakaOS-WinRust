@@ -687,8 +687,8 @@ fn restart_with(soft: bool) {
             let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(single as *mut _));
         }
     }
-    let mut args = vec![config::RESTART_ARG.to_string()];
-    args.extend(soft.then(|| config::SOFT_ARG.to_string()));
+    let mut args = vec![winrust_common::arasaka::RESTART_ARG.to_string()];
+    args.extend(soft.then(|| winrust_common::arasaka::SOFT_ARG.to_string()));
     args.extend(park::wait_arg(soft));
     // with no new shell started, this one stays: a broken surface beats no desktop at all
     if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()).is_err() {
@@ -5109,8 +5109,8 @@ fn main() -> Result<()> {
     if film.is_some() {
         arasaka_ui::film::start();
     }
-    config::RESTARTED.store(std::env::args().any(|a| a == config::RESTART_ARG), Relaxed);
-    if std::env::args().any(|a| a == config::SOFT_ARG) {
+    config::RESTARTED.store(std::env::args().any(|a| a == winrust_common::arasaka::RESTART_ARG), Relaxed);
+    if std::env::args().any(|a| a == winrust_common::arasaka::SOFT_ARG) {
         arasaka_ui::draw_soft();
     }
     park::take_wait(std::env::args());

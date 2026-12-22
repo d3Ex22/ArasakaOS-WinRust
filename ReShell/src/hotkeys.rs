@@ -43,15 +43,20 @@ fn send(keys: &[INPUT]) {
     unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
-/// Win+E: ArasakaOS's RustyFiles or rust-explorer, as every folder opens (`file_manager`), else Explorer.
+/// Win+E: ArasakaOS's RustyFiles or rust-explorer, as every folder opens (`file_manager`), else Explorer, which a bare
+/// start could make the shell: never under ArasakaOS.
 /// Null std handles: this process has no console (FreeConsole) and a child that inherits the invalid ones fails to start.
 fn open_files() {
     use std::process::{Command, Stdio};
     if winrust_common::rustyfiles::open_home() {
         return;
     }
-    let exe = winrust_common::file_manager().unwrap_or_else(|| "explorer.exe".into());
+    let Some(exe) = files_exe(winrust_common::file_manager(), winrust_common::arasaka::installed()) else { return };
     let _ = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+fn files_exe(found: Option<std::path::PathBuf>, arasaka: bool) -> Option<std::path::PathBuf> {
+    found.or_else(|| (!arasaka).then(|| "explorer.exe".into()))
 }
 
 fn open_settings() {
@@ -198,6 +203,14 @@ pub fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn win_e_never_starts_explorer_under_arasaka_os() {
+        let found = || Some(std::path::PathBuf::from("rust-explorer.exe"));
+        assert_eq!((super::files_exe(found(), true), super::files_exe(found(), false)), (found(), found()));
+        assert_eq!(super::files_exe(None, true), None);
+        assert_eq!(super::files_exe(None, false), Some("explorer.exe".into()));
+    }
+
     #[test]
     fn finds_index() {
         let ids = [[1u8; 16], [2; 16], [3; 16]].concat();

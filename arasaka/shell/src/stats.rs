@@ -1,6 +1,6 @@
 //! What the desktop gauges show: processor load (whole and per core), the NVIDIA graphics card, memory, network and
 //! fixed drives, as the previous theme showed them.
-use crate::{cpu_temp, lang, nvidia::Nvidia};
+use crate::{cpu_temp, lang, nvidia::{self, Nvidia}};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use windows::{
     Win32::{
@@ -238,6 +238,8 @@ pub struct Stats {
     /// The buffer of `thread_times`, 48 KB, kept between readings.
     times: Vec<ProcessorTimes>,
     nvidia: Option<Nvidia>,
+    /// When the card was last looked for.
+    nvidia_at: std::time::Instant,
     /// Bytes in and out per adapter at the last reading: an adapter that appears brings no burst of its past traffic.
     net_seen: Vec<(u64, u64, u64)>,
     net_now: Vec<(u64, u64, u64)>,
@@ -259,7 +261,7 @@ pub struct Stats {
 
 impl Stats {
     pub fn new() -> Self {
-        Self { cpu_name: cpu_name(), masks: core_masks(), threads: Vec::new(), threads_now: Vec::new(), times: vec![ProcessorTimes::default(); 1024], nvidia: Nvidia::load(), net_seen: Vec::new(), net_now: Vec::new(), net_at: std::time::Instant::now(), net_scan: None, net_bucket: (0, 0, std::time::Instant::now()), net_hist: std::collections::VecDeque::with_capacity(NET_SECONDS), drives: Vec::new(), listed: None, disks: Vec::new(), disks_at: None, spun_at: None, disks_next: Default::default() }
+        Self { cpu_name: cpu_name(), masks: core_masks(), threads: Vec::new(), threads_now: Vec::new(), times: vec![ProcessorTimes::default(); 1024], nvidia: Nvidia::load(), nvidia_at: std::time::Instant::now(), net_seen: Vec::new(), net_now: Vec::new(), net_at: std::time::Instant::now(), net_scan: None, net_bucket: (0, 0, std::time::Instant::now()), net_hist: std::collections::VecDeque::with_capacity(NET_SECONDS), drives: Vec::new(), listed: None, disks: Vec::new(), disks_at: None, spun_at: None, disks_next: Default::default() }
     }
 
     fn net(&mut self) -> Gauge {
@@ -363,10 +365,13 @@ impl Stats {
             self.net_seen.clear();
             Gauge::default()
         };
+        if self.nvidia.is_none() && on("gpu") && self.nvidia_at.elapsed() >= nvidia::AGAIN {
+            (self.nvidia, self.nvidia_at) = (Nvidia::load(), std::time::Instant::now());
+        }
         Reading {
             cpu: Gauge { pct, text: on("cpu").then(cpu_temp::read).flatten().map_or_else(|| self.cpu_name.clone(), |t| format!("{} · {t} °C", self.cpu_name)), value: format!("{}%", pct.round()) },
             cores,
-            gpu: self.nvidia.as_ref().filter(|_| on("gpu")).map(Nvidia::read),
+            gpu: self.nvidia.as_ref().filter(|_| on("gpu")).and_then(Nvidia::read),
             ram,
             net,
             net_hist: self.net_hist.iter().copied().collect(),

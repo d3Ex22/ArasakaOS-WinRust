@@ -731,7 +731,8 @@ impl Rail {
         self.look.inset(if self.right { Side::Right } else { Side::Left })
     }
 
-    /// The rail on a screen of `look`, `w` by `h`; at another scale its names and icons are made again.
+    /// The rail on a screen of `look`, `w` by `h`; at another scale its names and icons are made again, else its
+    /// scrolling names alone: the palette or the wallpaper under them may be another.
     pub fn resize(mut self, gpu: &Gpu, look: Look, w: f32, h: f32) -> Result<Self> {
         self.d = theme::of(Element::Rail).rail();
         if styled(look, &self.d).scale != self.look.scale {
@@ -743,6 +744,7 @@ impl Rail {
         }
         (self.look, self.w, self.h, self.ends) = (styled(look, &self.d), w, h, ends());
         self.close();
+        self.reink(gpu)?;
         Ok(self)
     }
 
@@ -1465,6 +1467,18 @@ mod tests {
 
     fn look(scale: f32) -> Look {
         Look { scale, icon: 40.0, pad: 8.0, lift: 10.0, edge: 20.0, gap: 20.0, bars: 66.0, side: 10.0, art: 1.0, font: 1.0, size: 1.0, skin: crate::bar::Skin::Plate, bar_side: Side::Bottom, second: false, compact: false, dims: theme::Setup::default().look(None).dock() }
+    }
+
+    #[test]
+    fn a_rail_laid_out_again_writes_its_scrolling_names_again() {
+        let gpu = Gpu::new(None, crate::bar::pal::red(), crate::bar::shape().cut).unwrap();
+        let list = vec![Group { name: "A".into(), dir: PathBuf::from("A"), items: Vec::new(), hidden: Vec::new() }];
+        let mut rail = Rail::new(&gpu, look(1.0), 2560.0, 1440.0, list, 30).unwrap();
+        // a name too long for its button, written in an ink that is no longer the one asked for
+        let old = strip(&gpu, &rail.buttons[0].name, 0x123456).unwrap();
+        (rail.buttons[0].over, rail.buttons[0].strip) = (10.0, Some(old.clone()));
+        let rail = rail.resize(&gpu, look(1.0), 1920.0, 1080.0).unwrap();
+        assert!(rail.buttons[0].strip.as_ref().is_some_and(|s| *s != old));
     }
 
     #[test]

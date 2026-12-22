@@ -1,4 +1,4 @@
-# design literals per drawing file, may only go down; total 3134
+# design literals per drawing file, may only go down; total 3060
 arasaka/shell/src/anim.rs	4
 arasaka/shell/src/apps.rs	15
 arasaka/shell/src/arrange.rs	3
@@ -40,7 +40,7 @@ arasaka/shell/src/tray.rs	6
 arasaka/shell/src/wall.rs	21
 arasaka/shell/src/widgets.rs	24
 arasaka/shell/src/wifi.rs	16
-arasaka/shell/src/wipe.rs	92
+arasaka/shell/src/wipe.rs	18
 arasaka/ui/src/lib.rs	78
 arasaka/ui/src/motion.rs	0
 common/src/caption.rs	40

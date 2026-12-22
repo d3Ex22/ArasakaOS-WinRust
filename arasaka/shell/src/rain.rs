@@ -89,12 +89,24 @@ fn heat(j: usize, trail: usize, d: &RainDims) -> (f32, f32) {
     ((1.0 - j as f32 / d.hot).max(0.0), (1.0 - far).powf(d.cool))
 }
 
-/// The signs of each depth on one picture: a row of them, then a row of their halos, twice as large.
+/// The signs of each depth on one picture: rows of them, then as many of their halos, twice as large.
 struct Sheet {
     bmp: ID2D1Bitmap1,
     /// Each depth's cell and where its rows start.
     planes: Vec<(f32, f32)>,
     signs: usize,
+    /// The signs in a row.
+    across: usize,
+}
+
+/// How many of `n` signs a row takes, their halos `size` wide, on a picture no wider than `most`.
+fn fitting(n: usize, size: f32, most: u32) -> usize {
+    ((most as f32 / size) as usize).clamp(1, n)
+}
+
+/// The place of sign `g` in rows of `across` that start at `y`, its cell `size` wide.
+fn spot(g: usize, across: usize, y: f32, size: f32) -> (f32, f32) {
+    ((g % across) as f32 * size, y + (g / across) as f32 * size)
 }
 
 /// The signs a rain writes, in their face, mirrored or not.
@@ -109,6 +121,8 @@ const LATIN: Script = Script { signs: SIGNS, face: FONT, mirrored: false };
 fn sheet(gpu: &Gpu, cells: &[f32], d: &RainDims, script: &Script) -> Result<Sheet> {
     let white = gpu.brush(rgba(theme::global().desk().glare, 1.0))?;
     let n = script.signs.chars().count();
+    let across = fitting(n, 2.0 * cells.iter().copied().fold(1.0, f32::max), unsafe { gpu.dc.GetMaximumBitmapSize() });
+    let lines = n.div_ceil(across) as f32;
     // a sign is drawn about the middle of its cell, turned over for the film's code
     let put = |dc: &Dc, t: &arasaka_ui::Text, mid: f32, y: f32| {
         let flip = if script.mirrored { Matrix3x2 { M11: -1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 2.0 * mid, M32: 0.0 } } else { Matrix3x2::identity() };
@@ -119,26 +133,28 @@ fn sheet(gpu: &Gpu, cells: &[f32], d: &RainDims, script: &Script) -> Result<Shee
         let signs = script.signs.chars().map(|c| gpu.text(&c.to_string(), script.face, cell * d.sign, DWRITE_FONT_WEIGHT_MEDIUM, 0.0)).collect::<Result<Vec<_>>>()?;
         let halo = gpu.glow(cell * d.halo, |dc| {
             for (i, t) in signs.iter().enumerate() {
-                put(dc, t, (2 * i + 1) as f32 * cell, cell);
+                let (x, y) = spot(i, across, 0.0, 2.0 * cell);
+                put(dc, t, x + cell, y + cell);
             }
             Ok(())
         })?;
         planes.push((cell, y));
         rows.push((signs, halo));
-        y += cell * 2.0 + cell;
-        w = w.max(n as f32 * 2.0 * cell);
+        y += (cell * 2.0 + cell) * lines;
+        w = w.max(across as f32 * 2.0 * cell);
     }
     let bmp = gpu.offscreen(w as u32, y as u32, |dc| {
         for (&(cell, y), (signs, halo)) in planes.iter().zip(&rows) {
             for (i, t) in signs.iter().enumerate() {
-                put(dc, t, (i as f32 + 0.5) * cell, y + cell / 2.0);
+                let (x, y) = spot(i, across, y, cell);
+                put(dc, t, x + cell / 2.0, y + cell / 2.0);
             }
-            let at = windows_numerics::Vector2 { X: 0.0, Y: y + cell };
+            let at = windows_numerics::Vector2 { X: 0.0, Y: y + cell * lines };
             unsafe { dc.DrawImage(halo, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
         }
         Ok(())
     })?;
-    Ok(Sheet { bmp, planes, signs: n })
+    Ok(Sheet { bmp, planes, signs: n, across })
 }
 
 /// The sprites of a frame, their lists kept from one to the next.
@@ -275,7 +291,8 @@ impl Rain {
 
     /// Its signs at `p`, `t` ms into it.
     pub fn signs(&self, dc: &Dc, p: f32, t: f32) -> Result<()> {
-        let (d, n) = (self.d, self.sheet.signs);
+        let (d, n, across) = (self.d, self.sheet.signs, self.sheet.across);
+        let lines = n.div_ceil(across) as f32;
         let mut all = self.sprites.borrow_mut();
         let sprites = &mut *all;
         sprites.at.clear();
@@ -286,7 +303,10 @@ impl Rain {
             let (cell, top) = self.sheet.planes[drop.plane];
             let (head, light) = ((self.reach(drop, q, &d) / cell) as usize, d.planes[drop.plane].light);
             let (x, plain) = (drop.col as f32 * cell, if drop.seed % d.second_ink == 0 { self.inks.1 } else { self.inks.0 });
-            let of = |g: usize, y: f32, size: f32| D2D_RECT_U { left: (g as f32 * size) as u32, top: y as u32, right: ((g + 1) as f32 * size) as u32, bottom: (y + size) as u32 };
+            let of = |g: usize, y: f32, size: f32| {
+                let (x, y) = spot(g, across, y, size);
+                D2D_RECT_U { left: x as u32, top: y as u32, right: (x + size) as u32, bottom: (y + size) as u32 }
+            };
             for (j, row) in (0..drop.trail).filter_map(|j| Some((j, head.checked_sub(j + 1)?))) {
                 let y = row as f32 * cell;
                 if y >= self.h {
@@ -302,7 +322,7 @@ impl Rain {
                     c.get((y / mid) as usize * across + ((x + cell / 2.0) / mid).min(*across as f32 - 1.0) as usize).copied().unwrap_or(plain)
                 });
                 if j == 0 {
-                    sprites.put(rect(x - cell / 2.0, y - cell / 2.0, 2.0 * cell, 2.0 * cell), of(g, top + cell, 2.0 * cell), (mix(ink, self.glare, 0.5), light));
+                    sprites.put(rect(x - cell / 2.0, y - cell / 2.0, 2.0 * cell, 2.0 * cell), of(g, top + cell * lines, 2.0 * cell), (mix(ink, self.glare, 0.5), light));
                 }
                 sprites.put(rect(x, y, cell, cell), of(g, top, cell), (mix(ink, self.glare, white), light * glow.max(white * light)));
             }
@@ -360,6 +380,23 @@ mod tests {
         let all: Vec<usize> = (0..60).map(turns).collect();
         assert!(all.contains(&0) && all.iter().any(|&n| n > 20));
         assert!(all.iter().collect::<std::collections::BTreeSet<_>>().len() > 4);
+    }
+
+    #[test]
+    fn the_signs_go_on_more_rows_when_one_is_too_wide() {
+        assert_eq!((fitting(70, 100.0, 16384), fitting(70, 240.0, 16384)), (70, 68));
+        let (across, size) = (fitting(70, 240.0, 16384), 240.0);
+        let all: Vec<_> = (0..70).map(|g| spot(g, across, 10.0, size)).collect();
+        assert!(all.iter().all(|&(x, _)| x + size <= 16384.0));
+        assert_eq!((all[0], all[67], all[68]), ((0.0, 10.0), (67.0 * size, 10.0), (0.0, 10.0 + size)));
+    }
+
+    #[test]
+    fn it_starts_on_a_tall_screen() {
+        let gpu = Gpu::new(None, crate::bar::pal::red(), crate::bar::shape().cut).unwrap();
+        for (w, h) in [(1440.0, 2560.0), (2160.0, 3840.0)] {
+            assert!(Rain::code(&gpu, w, h, None, &mut Dice::seeded(7)).is_ok(), "{h}");
+        }
     }
 
     #[test]

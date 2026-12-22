@@ -1,8 +1,8 @@
 # Installs ArasakaOS in place of Explorer, the way WinRust's installer does for rust-explorer (src/install/explorer.rs):
 # the files in %LOCALAPPDATA%\ArasakaOS and rs-shell as this user's shell through the "Custom User Interface" policy
 # (HKCU\...\Policies\System\Shell, an admin's to write; Windows ignores HKCU Winlogon\Shell): Explorer never starts,
-# rs-shell runs the Run keys and Startup folders, starts arasaka-shell, keeps it alive and hands the session to Explorer
-# when the bar keeps dying. AutoRestartShell = 0 so Windows does not bring Explorer back.
+# rs-shell runs the Run keys and Startup folders, starts arasaka-shell and starts it again each time it dies, for ever: the
+# session never goes back to Explorer. AutoRestartShell = 0 so Windows does not bring Explorer back.
 # WinRust's task manager and settings app go to Program Files as its installer puts them (src/install/taskmgr.rs, tools.rs):
 # rtaskmgr replaces taskmgr.exe through an IFEO Debugger, rust-settings answers the ms-settings: links the shell opens.
 # The shell's key helper goes there too, run elevated by the arasaka-keys task when the user turns it on in the settings

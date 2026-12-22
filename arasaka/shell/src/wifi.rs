@@ -2,7 +2,7 @@
 //! password, forgetting. While Windows hides the networks around from apps, the saved ones and the one in use, which it
 //! still tells. The calls wait on the driver, so they run on a thread and the panel paints the last answer.
 use std::{
-    sync::{Mutex, OnceLock, atomic::{AtomicBool, Ordering::Relaxed}},
+    sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
     time::{Duration, Instant},
 };
 use windows::{
@@ -60,21 +60,18 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 
 const CONSENT: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
 
-/// Whether location-gated calls may be made. Settings' own switches are read first, so that an app told no is never
-/// asked; a refusal Windows gives anyway closes it for the session.
+/// Whether location-gated calls may be made. Settings' own switches are read first, each time as the user may turn them
+/// on, so that an app told no is never asked; a refusal Windows gives anyway closes it for the session.
 fn locatable() -> bool {
-    static SWITCHED_OFF: OnceLock<bool> = OnceLock::new();
-    !REFUSED.load(Relaxed) && !*SWITCHED_OFF.get_or_init(|| {
-        let value = |root: HKEY, key: &str| {
-            let mut buf = [0u16; 255];
-            let mut n = size_of_val(&buf) as u32;
-            unsafe { RegGetValueW(root, &HSTRING::from(key), &HSTRING::from("Value"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut n)) }
-                .is_ok()
-                .then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
-        };
-        let desktop = format!(r"{CONSENT}\NonPackaged");
-        denies([value(HKEY_LOCAL_MACHINE, CONSENT), value(HKEY_CURRENT_USER, CONSENT), value(HKEY_CURRENT_USER, &desktop)])
-    })
+    let value = |root: HKEY, key: &str| {
+        let mut buf = [0u16; 255];
+        let mut n = size_of_val(&buf) as u32;
+        unsafe { RegGetValueW(root, &HSTRING::from(key), &HSTRING::from("Value"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut n)) }
+            .is_ok()
+            .then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+    };
+    let desktop = format!(r"{CONSENT}\NonPackaged");
+    !REFUSED.load(Relaxed) && !denies([value(HKEY_LOCAL_MACHINE, CONSENT), value(HKEY_CURRENT_USER, CONSENT), value(HKEY_CURRENT_USER, &desktop)])
 }
 
 fn denies(values: [Option<String>; 3]) -> bool {
@@ -88,6 +85,11 @@ fn refused(err: u32) -> bool {
         REFUSED.store(true, Relaxed);
     }
     no
+}
+
+/// The error of a location-gated `call`, made only when `allowed`: `None` when Windows or its switches say no.
+fn gated(allowed: bool, call: impl FnOnce() -> u32) -> Option<u32> {
+    allowed.then(call).filter(|&err| !refused(err))
 }
 
 /// The network being joined.
@@ -201,13 +203,13 @@ fn read_one(h: HANDLE, g: &GUID, no_access: &mut bool) -> (Vec<Net>, Option<Link
     let mut out: Vec<Net> = Vec::new();
     unsafe {
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-        let err = if locatable() { WlanGetAvailableNetworkList(h, g, 0, None, &mut list) } else { ERROR_ACCESS_DENIED.0 };
-        let hidden = refused(err);
+        let seen = gated(locatable(), || WlanGetAvailableNetworkList(h, g, 0, None, &mut list));
+        let hidden = seen.is_none();
         *no_access |= hidden;
         if hidden {
             out = saved(h, g);
         }
-        if err == 0 {
+        if seen == Some(0) {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
                 let n = &*l.Network.as_ptr().add(i);
@@ -234,10 +236,7 @@ fn read_one(h: HANDLE, g: &GUID, no_access: &mut bool) -> (Vec<Net>, Option<Link
             WlanFreeMemory(list as *const _);
         }
         let (mut size, mut data) = (0u32, std::ptr::null_mut());
-        let asked = locatable() && {
-            let err = WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None);
-            !refused(err) && err == 0
-        };
+        let asked = gated(locatable(), || WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None)) == Some(0);
         let link = asked.then(|| {
             let at = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
             let a = &at.wlanAssociationAttributes;
@@ -496,9 +495,11 @@ mod tests {
 
     #[test]
     fn a_refusal_closes_the_gated_calls_for_the_session() {
-        assert!(!refused(0));
+        assert_eq!(gated(false, || unreachable!("asked while switched off")), None);
+        assert!(!REFUSED.load(Relaxed), "a switch turned off is no refusal: turned on again, Windows is asked");
+        assert_eq!(gated(true, || 0), Some(0));
         assert!(!REFUSED.load(Relaxed));
-        assert!(refused(ERROR_ACCESS_DENIED.0));
+        assert_eq!(gated(true, || ERROR_ACCESS_DENIED.0), None);
         assert!(!locatable());
         REFUSED.store(false, Relaxed);
     }
