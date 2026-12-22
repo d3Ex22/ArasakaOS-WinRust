@@ -186,6 +186,8 @@ pub struct Desk {
     dim: bool,
     /// Screens a window takes, where no effect plays.
     busy: Vec<RECT>,
+    /// A game runs, on any screen.
+    calm: bool,
     /// The change of picture running.
     wiping: Option<wipe::Run>,
     /// The next pictures come over black: the same ones would change into themselves.
@@ -394,7 +396,7 @@ impl Desk {
             let widgets = out.get(host).map(|s| Widgets::new(gpu, s.look, s.surface.w as f32, s.surface.h as f32)).transpose()?;
             let d = dims();
             let sprites = (fx::sprite(gpu, winrust_common::style::mix(d.glare, crate::bar::pal::ink(), d.dust_ink))?, fx::sprite(gpu, winrust_common::style::mix(crate::bar::pal::red(), d.glare, d.ember_white))?);
-            let mut me = Self { screens: out, host, top: None, deck: None, shown: String::new(), clock: None, widgets, acts_left: 0.0, rail: None, held: false, ghost: None, ghost_on: false, player: None, player_slides: None, raised: false, dim: false, busy: Vec::new(), wiping: None, blank: false, sprites, act_sweep: None, rail_sweep: None, glitch: Vec::new(), intro: None, rail_intro: None, woke: None, doze: None, scene: None, strips: None, bars: Vec::new(), resume: None, menu: None, menu_shown: None, marquee: None, glide: None, sheets: None, scramble: None, garbles: Vec::new(), logo_at: None, logo: None, rates: Rates::new(), due: anim::Due::default(), dice: Dice::new(), stale: false };
+            let mut me = Self { screens: out, host, top: None, deck: None, shown: String::new(), clock: None, widgets, acts_left: 0.0, rail: None, held: false, ghost: None, ghost_on: false, player: None, player_slides: None, raised: false, dim: false, busy: Vec::new(), calm: false, wiping: None, blank: false, sprites, act_sweep: None, rail_sweep: None, glitch: Vec::new(), intro: None, rail_intro: None, woke: None, doze: None, scene: None, strips: None, bars: Vec::new(), resume: None, menu: None, menu_shown: None, marquee: None, glide: None, sheets: None, scramble: None, garbles: Vec::new(), logo_at: None, logo: None, rates: Rates::new(), due: anim::Due::default(), dice: Dice::new(), stale: false };
             me.make_layers(gpu)?;
             Ok(me)
         }
@@ -648,7 +650,7 @@ impl Desk {
             let first = !std::mem::replace(&mut s.pictured, true);
             s.wall = Some(wall);
             let kinds = fx::kinds(&c.name);
-            if first || !wipe || self.busy.contains(&s.rect) {
+            if first || !wipe || self.calm || self.busy.contains(&s.rect) {
                 s.kinds = kinds;
                 glazes |= i == self.host;
                 // a wipe still running here would end on a surface drawn without its picture
@@ -743,7 +745,7 @@ impl Desk {
     pub fn wipe_tick(&mut self, gpu: &Gpu) -> Result<Option<u32>> {
         let Some(run) = self.wiping.as_mut() else { return Ok(None) };
         // a window, the idle, the lock or a game taking a screen ends the change at once
-        let cut = self.dim || self.screens.iter().any(|s| s.wipe.is_some() && self.busy.contains(&s.rect));
+        let cut = self.dim || self.calm || self.screens.iter().any(|s| s.wipe.is_some() && self.busy.contains(&s.rect));
         let (style, p) = (run.style, if cut { 1.0 } else { run.advance() });
         let d = dims();
         let glazes = self.wiping.as_ref().is_some_and(|r| !r.glazed && (p >= 1.0 || self.behind(r, p)));
@@ -886,12 +888,12 @@ impl Desk {
         Ok(())
     }
 
-    /// The screens a window takes: no effect plays under it.
-    pub fn set_busy(&mut self, gpu: &Gpu, busy: Vec<RECT>) -> Result<bool> {
-        if busy == self.busy {
+    /// The screens a window takes: nothing is drawn under it. `calm`: a game runs, what only adorns stops on the others.
+    pub fn set_busy(&mut self, gpu: &Gpu, busy: Vec<RECT>, calm: bool) -> Result<bool> {
+        if busy == self.busy && calm == self.calm {
             return Ok(false);
         }
-        self.busy = busy;
+        (self.busy, self.calm) = (busy, calm);
         if self.stale && !self.host_busy() {
             self.redraw(gpu)?;
         }
@@ -905,7 +907,7 @@ impl Desk {
         let mut any = false;
         for i in 0..self.screens.len() {
             let s = &self.screens[i];
-            let play = on && s.kinds.any() && !self.busy.contains(&s.rect);
+            let play = on && s.kinds.any() && !self.still_on(&s.rect);
             match (&s.fx, play) {
                 (Some((_, f)), true) if f.kinds == s.kinds => any = true,
                 (None, false) => {}
@@ -958,8 +960,7 @@ impl Desk {
             Some(part) => self.repaint(gpu, part)?,
             None => self.paint_around(gpu, was)?,
         }
-        let Some(s) = self.screens.get(self.host) else { return Ok(()) };
-        if self.intro.is_none() && !self.dim && !self.busy.contains(&s.rect) && crate::config::animation("glitch") && self.clock.is_some() {
+        if self.intro.is_none() && !self.dim && !self.calm && crate::config::animation("glitch") && self.clock.is_some() {
             self.scramble = Some((Instant::now(), old));
         }
         Ok(())
@@ -1345,7 +1346,7 @@ impl Desk {
     /// the element. True when one starts.
     fn glitch_element(&mut self, gpu: &Gpu, i: usize) -> bool {
         let Some(s) = self.screens.get(self.host) else { return false };
-        if self.dim || !self.glitch.is_empty() || self.intro.is_some() || self.busy.contains(&s.rect) || !crate::config::animation("glitch") {
+        if self.dim || !self.glitch.is_empty() || self.intro.is_some() || self.still_on(&s.rect) || !crate::config::animation("glitch") {
             return false;
         }
         let scale = s.look.scale;
@@ -1372,7 +1373,7 @@ impl Desk {
     /// A few letters of a text on screen flicker through signs, as the previous theme did. True when they do.
     fn glitch_text(&mut self, gpu: &Gpu) -> bool {
         let Some(s) = self.screens.get(self.host) else { return false };
-        if self.intro.is_some() || self.dim || self.busy.contains(&s.rect) || !crate::config::animation("glitch") {
+        if self.intro.is_some() || self.dim || self.still_on(&s.rect) || !crate::config::animation("glitch") {
             return false;
         }
         let mut texts = self.texts(gpu);
@@ -1420,7 +1421,7 @@ impl Desk {
         let d = dims();
         let next = ((d.surge_ms.0 + self.dice.below(d.surge_ms.1 as usize) as u32) as f32 / crate::config::glitch_intensity().max(0.1)) as u32;
         let Some(s) = self.screens.get(self.host) else { return (false, next) };
-        if self.intro.is_some() || self.dim || self.busy.contains(&s.rect) || !crate::config::animation("glitch") {
+        if self.intro.is_some() || self.dim || self.still_on(&s.rect) || !crate::config::animation("glitch") {
             return (false, next);
         }
         let scale = s.look.scale;
@@ -1466,7 +1467,7 @@ impl Desk {
 
     /// Long names scroll on the rail while the desktop shows and is not dimmed.
     fn rail_scrolls(&self) -> bool {
-        !self.dim && self.screens.get(self.host).is_some_and(|s| !self.busy.contains(&s.rect)) && self.rail.as_ref().is_some_and(Rail::scrolling)
+        !self.dim && self.screens.get(self.host).is_some_and(|s| !self.still_on(&s.rect)) && self.rail.as_ref().is_some_and(Rail::scrolling)
     }
 
     /// The focus the rail stands still at while the compositor can run its long names: they scroll, and nothing
@@ -1595,7 +1596,7 @@ impl Desk {
         if w.reading.as_ref() == Some(&r) {
             return Ok(());
         }
-        w.read(r, !self.dim);
+        w.read(r, !self.dim && !self.calm);
         self.sync_glide(gpu, true)?;
         // the card's height is known once drawn: the player under it makes way
         let before = self.player.as_ref().map(Player::area);
@@ -1952,6 +1953,16 @@ impl Desk {
         self.screens.get(self.host).is_none_or(|s| self.busy.contains(&s.rect))
     }
 
+    /// Nothing adorns the screen `r`: a window hides it, or a game runs on any.
+    fn still_on(&self, r: &RECT) -> bool {
+        self.calm || self.busy.contains(r)
+    }
+
+    /// A game runs: what only adorns the desktop is stopped.
+    pub fn calm(&self) -> bool {
+        self.calm
+    }
+
     /// Every screen is hidden by an app.
     pub fn all_busy(&self) -> bool {
         self.screens.iter().all(|s| self.busy.contains(&s.rect))
@@ -2128,7 +2139,7 @@ impl Desk {
 
     /// A failing neon tube on one picture no window hides, the idle aside; the time to the next one, 9 to 25 s.
     pub fn neon(&mut self, gpu: &Gpu) -> Result<u32> {
-        let free: Vec<usize> = (0..self.screens.len()).filter(|&i| !self.busy.contains(&self.screens[i].rect)).collect();
+        let free: Vec<usize> = (0..self.screens.len()).filter(|&i| !self.still_on(&self.screens[i].rect)).collect();
         if !self.dim && !free.is_empty() && crate::config::animation("neon") {
             let i = free[self.dice.below(free.len())];
             gpu.flicker(self.veil(gpu, i)?, dims().neon, 0.0)?;

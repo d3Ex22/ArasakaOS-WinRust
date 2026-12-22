@@ -217,7 +217,8 @@ fn back(p: Parked) -> Result<App> {
     app.start.resume(&app.gpu, p.start_read)?;
     let full: Vec<RECT> = app.covers.iter().filter(|c| c.state == apps::Cover::Full).map(|c| c.rect).collect();
     app.desk.place(&app.gpu, &full)?;
-    app.desk.set_busy(&app.gpu, full)?;
+    let calm = !full.is_empty();
+    app.desk.set_busy(&app.gpu, full, calm)?;
     LEFT.set(Some(p.desk));
     app.refresh()?;
     for w in &app.wins {

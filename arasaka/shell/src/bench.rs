@@ -892,7 +892,7 @@ fn start_cost(app: &mut App, file: &str, step: usize) -> Result<()> {
         app.set_idle(false)?;
         app.covers.iter_mut().for_each(|c| c.state = apps::Cover::Free);
         app.desk.place(&app.gpu, &[])?;
-        app.desk.set_busy(&app.gpu, Vec::new())?;
+        app.desk.set_busy(&app.gpu, Vec::new(), false)?;
         if slot == Slot::Idle {
             // it stays asleep through the wait, where the settings' play would wake it
             app.set_idle(true)?;

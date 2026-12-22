@@ -1447,10 +1447,11 @@ impl App {
             let _ = self.next_toast();
         }
         // the desktop's motions stop wherever windows hide most of it: DWM would still compose every frame; and
-        // everywhere while a game runs, even windowed: it gets the whole machine
-        let still = self.gaming() || self.locked || self.dark;
+        // everywhere while a game runs, even windowed, or an app takes a whole screen, as most games no store installed
+        let calm = self.gaming() || self.covers.iter().any(|c| c.state == apps::Cover::Full);
+        let still = self.locked || self.dark;
         let busy = self.covers.iter().zip(&hidden).filter(|(c, h)| still || **h || c.state != apps::Cover::Free).map(|(c, _)| c.rect).collect();
-        if self.desk.set_busy(&self.gpu, busy).unwrap_or(false) {
+        if self.desk.set_busy(&self.gpu, busy, calm).unwrap_or(false) {
             pace::every(host(), desk::T_FX, pace::FRAME_MS);
         }
         // a bar in view is over the apps, whatever put one of them above it
@@ -1467,6 +1468,7 @@ impl App {
             asleep: self.locked || self.dark,
             idle: self.idle,
             covered: self.desk.host_busy(),
+            calm: self.desk.calm(),
             edges: !self.hearing && (self.autohide || self.covers.iter().any(|c| c.state != apps::Cover::Free)),
             glitch: config::animation("glitch"),
             gauges: config::widget("gauges"),
@@ -3582,7 +3584,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 a.desk.disarm(&a.gpu)
             }),
             desk::T_WALL => with_app(|a| {
-                if !a.gaming() && !a.desk.all_busy() {
+                if !a.desk.calm() && !a.desk.all_busy() {
                     a.desk.load(true, true, hwnd);
                 }
                 Ok(next_wall(hwnd))
@@ -4470,9 +4472,9 @@ impl App {
         Ok(())
     }
 
-    /// How often the gauges read now: slower while the screen idles.
+    /// How often the gauges read now: slower while the screen idles or a game runs.
     fn gauge_ms(&self) -> u32 {
-        if self.idle { stats::IDLE_PERIOD } else { stats::period() }
+        if self.idle || self.desk.calm() { stats::IDLE_PERIOD } else { stats::period() }
     }
 
     /// The gauges, read every `gauge_ms` while the main screen shows: `sync_watches` stops their timer otherwise.
@@ -4524,6 +4526,8 @@ struct Calm {
     idle: bool,
     /// An app hides the main screen, where the gauges and the glitches are.
     covered: bool,
+    /// A game runs: only the gauges are still watched beside it, slowly.
+    calm: bool,
     /// A bar waits for the pointer on a screen edge: autohide, or an app over it.
     edges: bool,
     glitch: bool,
@@ -4536,7 +4540,7 @@ struct Calm {
 fn watches(c: Calm) -> u32 {
     let on = |id: usize, run: bool| if run { 1u32 << id } else { 0 };
     let quiet = c.asleep || c.idle;
-    on(T_EDGE, !quiet && c.edges) | on(desk::T_GLITCH, !quiet && !c.covered && c.glitch) | on(T_STATS, !c.asleep && !c.covered && c.gauges)
+    on(T_EDGE, !quiet && c.edges) | on(desk::T_GLITCH, !quiet && !c.covered && !c.calm && c.glitch) | on(T_STATS, !c.asleep && !c.covered && c.gauges)
 }
 
 /// The least a menu keeps from the edges of its screen.
@@ -5506,7 +5510,7 @@ mod tests {
     }
 
     fn calm() -> Calm {
-        Calm { asleep: false, idle: false, covered: false, edges: false, glitch: true, gauges: true }
+        Calm { asleep: false, idle: false, covered: false, calm: false, edges: false, glitch: true, gauges: true }
     }
 
     #[test]
@@ -5514,6 +5518,7 @@ mod tests {
         assert_eq!(watches(Calm { asleep: true, edges: true, ..calm() }), 0);
         assert_eq!(watches(Calm { idle: true, edges: true, ..calm() }), 1 << T_STATS, "the gauges go on while the screen idles");
         assert_eq!(watches(calm()), 1 << desk::T_GLITCH | 1 << T_STATS);
+        assert_eq!(watches(Calm { calm: true, ..calm() }), 1 << T_STATS, "a game beside the desktop leaves it its gauges");
         assert_eq!(watches(Calm { covered: true, edges: true, ..calm() }), 1 << T_EDGE);
         assert_eq!(watches(Calm { glitch: false, gauges: false, ..calm() }), 0);
     }
