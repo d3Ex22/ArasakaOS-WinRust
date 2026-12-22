@@ -341,6 +341,19 @@ impl<'a> G<'a> {
     pub fn unclip(&self) {
         unsafe { SelectClipRgn(self.dc, null_mut()) };
     }
+
+    /// Intersects `r` with the current DC clip region and restores the previous clip on return.
+    pub fn with_clip(&self, r: R, f: impl FnOnce()) {
+        let saved = unsafe {
+            let s = SaveDC(self.dc);
+            IntersectClipRect(self.dc, r.l, r.t, r.r, r.b);
+            s
+        };
+        f();
+        if saved != 0 {
+            unsafe { RestoreDC(self.dc, saved) };
+        }
+    }
 }
 
 /// Цвет «тепловой» подсветки ячейки по доле от шкалы (корень — чтобы малые значения были заметны).
@@ -351,7 +364,7 @@ pub fn heat(th: &Theme, value: f64, scale: f64) -> Rgb {
 /// Человекочитаемые единицы.
 pub fn fmt_mem(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
-    if mb >= 1000.0 { tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", group_thousands(mb as u64)) } else if mb >= 100.0 { tf!("{:.0} МБ", "{:.0} MB", ja: "{:.0} MB", pt: "{:.0} MB", zh: "{:.0} MB", fr: "{ :.0} Mo", mb) } else { tf!("{:.1} МБ", "{:.1} MB", ja: "{:.1} MB", pt: "{:.1} MB", zh: "{:.1} MB", fr: "{ :.1} Mo", mb) }
+    if mb >= 1000.0 { tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", tw: "{} MB", group_thousands(mb as u64)) } else if mb >= 100.0 { tf!("{:.0} МБ", "{:.0} MB", ja: "{:.0} MB", pt: "{:.0} MB", zh: "{:.0} MB", fr: "{ :.0} Mo", tw: "{:.0} MB", mb) } else { tf!("{:.1} МБ", "{:.1} MB", ja: "{:.1} MB", pt: "{:.1} MB", zh: "{:.1} MB", fr: "{ :.1} Mo", tw: "{:.1} MB", mb) }
 }
 
 pub fn group_thousands(n: u64) -> String {
@@ -398,5 +411,33 @@ mod tests {
     fn lerp_endpoints() {
         assert_eq!(Rgb(0, 0, 0).lerp(Rgb(100, 200, 50), 0.0), Rgb(0, 0, 0));
         assert_eq!(Rgb(0, 0, 0).lerp(Rgb(100, 200, 50), 1.0), Rgb(100, 200, 50));
+    }
+
+    #[test]
+    fn with_clip_intersects_and_restores_outer_clip() {
+        let fonts = Fonts::new(1.0);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let bmp = CreateBitmap(200, 200, 1, 32, null_mut());
+            let old = SelectObject(dc, bmp as HGDIOBJ);
+            let g = G { dc, s: 1.0, th: theme(), fonts: &fonts };
+            let clip_box = || {
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClipBox(dc, &mut rc);
+                (rc.left, rc.top, rc.right, rc.bottom)
+            };
+            assert_eq!(clip_box(), (0, 0, 200, 200));
+            g.with_clip(R::new(10, 20, 150, 160), || {
+                assert_eq!(clip_box(), (10, 20, 150, 160));
+                g.with_clip(R::new(0, 0, 100, 80), || {
+                    assert_eq!(clip_box(), (10, 20, 100, 80));
+                });
+                assert_eq!(clip_box(), (10, 20, 150, 160));
+            });
+            assert_eq!(clip_box(), (0, 0, 200, 200));
+            SelectObject(dc, old);
+            DeleteObject(bmp as HGDIOBJ);
+            DeleteDC(dc);
+        }
     }
 }

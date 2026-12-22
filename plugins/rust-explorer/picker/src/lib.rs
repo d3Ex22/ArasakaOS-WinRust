@@ -126,17 +126,17 @@ unsafe fn controls(h: HWND,v:&View, filters:&[(&str,&str)]) -> bool {
     add(BACK,"BUTTON","←",button);
     add(UP,"BUTTON","↑",button);
     let edit = WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32;
-    let search=t!("Поиск","Search",ja:"検索",pt:"Pesquisar",zh:"搜索");
-    let filename=t!("Имя файла","File name",ja:"ファイル名",pt:"Nome do arquivo",zh:"文件名");
+    let search=t!("Поиск","Search",ja:"検索",pt:"Pesquisar",zh:"搜索",tw:"搜尋");
+    let filename=t!("Имя файла","File name",ja:"ファイル名",pt:"Nome do arquivo",zh:"文件名",tw:"檔案名稱");
     add(LOCATION,"EDIT","",edit);
     let query = add(QUERY,"EDIT","",edit);
     SendMessageW(query,EM_SETCUEBANNER,1,w(search).as_ptr() as _);
     for (i,label) in [
-        t!("Главная","Home", fr: "Accueil",ja:"ホーム",pt:"Início",zh:"主页"),
-        t!("Рабочий стол","Desktop", fr: "Bureau",ja:"デスクトップ",pt:"Área de trabalho",zh:"桌面"),
-        t!("Загрузки","Downloads", fr: "Téléchargements",ja:"ダウンロード",pt:"Downloads",zh:"下载"),
-        t!("Документы","Documents", fr: "Documents",ja:"ドキュメント",pt:"Documentos",zh:"文档"),
-        t!("Изображения","Pictures", fr: "Images",ja:"画像",pt:"Imagens",zh:"图片"),
+        t!("Главная","Home", fr: "Accueil",ja:"ホーム",pt:"Início",zh:"主页",tw:"首頁"),
+        t!("Рабочий стол","Desktop", fr: "Bureau",ja:"デスクトップ",pt:"Área de trabalho",zh:"桌面",tw:"桌面"),
+        t!("Загрузки","Downloads", fr: "Téléchargements",ja:"ダウンロード",pt:"Downloads",zh:"下载",tw:"下載"),
+        t!("Документы","Documents", fr: "Documents",ja:"ドキュメント",pt:"Documentos",zh:"文档",tw:"文件"),
+        t!("Изображения","Pictures", fr: "Images",ja:"画像",pt:"Imagens",zh:"图片",tw:"圖片"),
     ].into_iter().enumerate() { add(PLACE+i as i32,"BUTTON",label,button); }
     let list=add(LIST,"LISTBOX","",WS_TABSTOP|WS_VSCROLL|WS_BORDER|(LBS_NODATA|LBS_OWNERDRAWFIXED|LBS_NOINTEGRALHEIGHT|LBS_NOTIFY) as u32);
     SendMessageW(list,LB_SETITEMHEIGHT,0,v.px(30) as _);
@@ -146,9 +146,9 @@ unsafe fn controls(h: HWND,v:&View, filters:&[(&str,&str)]) -> bool {
     let types=add(TYPES,"COMBOBOX","",WS_VSCROLL|WS_TABSTOP|CBS_DROPDOWNLIST as u32);
     for &(label,_) in filters { SendMessageW(types,CB_ADDSTRING,0,w(label).as_ptr() as _); }
     SendMessageW(types,CB_SETCURSEL,0,0);
-    add(IDOK,"BUTTON",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开"),button);
-    add(IDCANCEL,"BUTTON",t!("Отмена","Cancel",ja:"キャンセル",pt:"Cancelar",zh:"取消"),button);
-    add(NATIVE,"BUTTON",t!("Диалог Windows","Windows dialog",ja:"Windows ダイアログ",pt:"Diálogo do Windows",zh:"Windows 对话框"),button);
+    add(IDOK,"BUTTON",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开",tw:"開啟"),button);
+    add(IDCANCEL,"BUTTON",t!("Отмена","Cancel",ja:"キャンセル",pt:"Cancelar",zh:"取消",tw:"取消"),button);
+    add(NATIVE,"BUTTON",t!("Диалог Windows","Windows dialog",ja:"Windows ダイアログ",pt:"Diálogo do Windows",zh:"Windows 对话框",tw:"Windows 對話方塊"),button);
     for id in [NAME,QUERY,LOCATION] {
         SendDlgItemMessageW(h,id,EM_SETMARGINS,(EC_LEFTMARGIN|EC_RIGHTMARGIN) as usize,(v.px(7)*0x10001) as _);
     }
@@ -212,7 +212,28 @@ unsafe fn refresh(h: HWND,v:&View,filters:&[(&str,&str)]) {
     SendMessageW(list,LB_SETCURSEL,usize::MAX,0);
     SendMessageW(list,LB_SETCOUNT,count,0);
     InvalidateRect(list,null(),1);
-    SetDlgItemTextW(h,STATUS,w(&format!("{}  ·  {count}",t!("Элементы","Items",ja:"項目",pt:"Itens",zh:"项目"))).as_ptr());
+    SetDlgItemTextW(h,STATUS,w(&format!("{}  ·  {count}",t!("Элементы","Items",ja:"項目",pt:"Itens",zh:"项目",tw:"項目"))).as_ptr());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickerKey { Up, Refresh, Address, Search }
+
+fn picker_shortcut(table: &winrust_common::shortcuts::Table, vk: u32, mods: u32, on_list: bool) -> Option<PickerKey> {
+    use winrust_common::shortcuts::{Action, MOD_ALT, MOD_CONTROL, MOD_WIN};
+    let allow_in_edit = mods & (MOD_CONTROL | MOD_ALT | MOD_WIN) != 0 || matches!(vk, 0x70..=0x87);
+    if on_list && table[Action::ExplorerParent as usize].matches(mods, vk) {
+        return Some(PickerKey::Up);
+    }
+    if (on_list || allow_in_edit) && table[Action::ExplorerRefresh as usize].matches(mods, vk) {
+        return Some(PickerKey::Refresh);
+    }
+    if (on_list || allow_in_edit) && table[Action::ExplorerAddress as usize].matches(mods, vk) {
+        return Some(PickerKey::Address);
+    }
+    if (on_list || allow_in_edit) && table[Action::ExplorerSearch as usize].matches(mods, vk) {
+        return Some(PickerKey::Search);
+    }
+    None
 }
 
 unsafe fn run(h: HWND,v: &View,folder: PathBuf, filters:&[(&str,&str)], host:HWND) -> Choice {
@@ -221,7 +242,7 @@ unsafe fn run(h: HWND,v: &View,folder: PathBuf, filters:&[(&str,&str)], host:HWN
     let set=|id,s:&str| { SetDlgItemTextW(h,id,w(s).as_ptr()); };
     let load=|path:PathBuf,accept:bool| {
         if path.as_os_str().is_empty() { return false; }
-        set(STATUS,t!("Загрузка…","Loading…",ja:"読み込み中…",pt:"Carregando…",zh:"加载中…"));
+        set(STATUS,t!("Загрузка…","Loading…",ja:"読み込み中…",pt:"Carregando…",zh:"加载中…",tw:"載入中…"));
         EnableWindow(control(LIST),0);
         reader.request(path,accept)
     };
@@ -270,30 +291,35 @@ unsafe fn run(h: HWND,v: &View,folder: PathBuf, filters:&[(&str,&str)], host:HWN
                 listing::Result::Failed=>{
                     if current.as_os_str().is_empty() { return Choice::Windows; }
                     set(LOCATION,&current.to_string_lossy());
-                    set(STATUS,t!("Файл или папка недоступны","File or folder unavailable",ja:"ファイルまたはフォルダーが利用できません",pt:"Arquivo ou pasta indisponível",zh:"文件或文件夹不可用"));
+                    set(STATUS,t!("Файл или папка недоступны","File or folder unavailable",ja:"ファイルまたはフォルダーが利用できません",pt:"Arquivo ou pasta indisponível",zh:"文件或文件夹不可用",tw:"檔案或資料夾無法使用"));
                 }
             }
             back=false;
             continue;
         }
-        let key=m.message==WM_KEYDOWN && (m.hwnd==h || IsChild(h,m.hwnd)!=0);
+        let key=(m.message==WM_KEYDOWN || m.message==WM_SYSKEYDOWN) && (m.hwnd==h || IsChild(h,m.hwnd)!=0);
         let action=if m.message==ACTION && m.hwnd==h {
             Some(((m.wParam & 0xffff) as i32,(m.wParam>>16) as u32))
         } else if key && m.hwnd != control(TYPES) {
+            let vk=m.wParam as u32;
+            let mods=winrust_common::shortcuts::current_mods();
+            let on_list=m.hwnd==control(LIST);
             match m.wParam as u16 {
                 VK_ESCAPE=>Some((IDCANCEL,0)),
                 VK_RETURN if m.lParam & (1<<30)!=0=>continue,
                 VK_RETURN if m.hwnd==control(LOCATION)=>Some((LOCATION,0)),
-                VK_RETURN if m.hwnd==control(LIST)=>Some((LIST,LBN_DBLCLK)),
+                VK_RETURN if on_list=>Some((LIST,LBN_DBLCLK)),
                 VK_RETURN if matches!(GetDlgCtrlID(m.hwnd),BACK|UP|NATIVE|IDCANCEL|1010..=1014)=>Some((GetDlgCtrlID(m.hwnd),0)),
                 VK_RETURN=>Some((IDOK,0)),
-                VK_BACK if m.hwnd==control(LIST)=>Some((UP,0)),
-                VK_F5=>Some((LOCATION,0)),
-                k @ (0x4c|0x46) if GetKeyState(VK_CONTROL as _) < 0=>{
-                    let c=control(if k==0x4c { LOCATION } else { QUERY });
-                    SetFocus(c);SendMessageW(c,EM_SETSEL,0,-1);continue;
-                }
-                _=>None,
+                _=>match picker_shortcut(&winrust_common::shortcuts::snapshot(), vk, mods, on_list) {
+                    Some(PickerKey::Up)=>Some((UP,0)),
+                    Some(PickerKey::Refresh)=>Some((LOCATION,0)),
+                    k @ Some(PickerKey::Address | PickerKey::Search)=>{
+                        let c=control(if k==Some(PickerKey::Address) { LOCATION } else { QUERY });
+                        SetFocus(c);SendMessageW(c,EM_SETSEL,0,-1);continue;
+                    }
+                    None=>None,
+                },
             }
         } else { None };
         if let Some((id,event))=action {
@@ -383,7 +409,7 @@ pub fn open(owner: HWND, folder: Option<&Path>, spec: &str, external: bool) -> C
         let dpi=owner_dpi(owner);
         let width=(860*dpi/96).min(r.right-r.left);
         let height=(570*dpi/96).min(r.bottom-r.top);
-        let title=format!("{}  ·  WinRust Explorer",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开"));
+        let title=format!("{}  ·  WinRust Explorer",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开",tw:"開啟"));
         // Cross-process ownership attaches the input queues. Keep the host free
         // to process its hide request and its own validation messages.
         let (parent,host)=if external { (null_mut(),owner) } else { (owner,null_mut()) };
@@ -404,5 +430,26 @@ pub fn open(owner: HWND, folder: Option<&Path>, spec: &str, external: bool) -> C
         if IsWindow(h)!=0 { DestroyWindow(h); }
         if !parent.is_null() && IsWindow(parent)!=0 { SetActiveWindow(parent); }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_shortcuts_follow_registry_and_protect_text_edits() {
+        use winrust_common::shortcuts::{defaults, Action, Shortcut, MOD_CONTROL, MOD_SHIFT};
+        let t = defaults();
+        assert_eq!(picker_shortcut(&t, 0x08, 0, true), Some(PickerKey::Up));
+        assert_eq!(picker_shortcut(&t, 0x08, 0, false), None);
+        assert_eq!(picker_shortcut(&t, 0x74, 0, false), Some(PickerKey::Refresh));
+        assert_eq!(picker_shortcut(&t, 0x4C, MOD_CONTROL, false), Some(PickerKey::Address));
+        assert_eq!(picker_shortcut(&t, 0x46, MOD_CONTROL, false), Some(PickerKey::Search));
+
+        let mut custom = t;
+        custom[Action::ExplorerSearch as usize] = Shortcut::new(MOD_CONTROL | MOD_SHIFT, 0x46);
+        assert_eq!(picker_shortcut(&custom, 0x46, MOD_CONTROL, false), None);
+        assert_eq!(picker_shortcut(&custom, 0x46, MOD_CONTROL | MOD_SHIFT, false), Some(PickerKey::Search));
     }
 }

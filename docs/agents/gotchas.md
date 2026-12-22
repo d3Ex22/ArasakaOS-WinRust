@@ -32,17 +32,24 @@ A running exe cannot be overwritten but can be renamed. Update code renames the 
 and sweeps leftovers on the next run. New programs start from the next sign-in, reboot or restart by `rs-shell`. Do not "fix" this
 with delete-and-copy.
 
+## Starting programs after FreeConsole
+
+A console exe started with a console of its own (a logon task, or `launch::program`) that calls `FreeConsole()` keeps the closed
+console handles as its std handles. `Command` hands them to every child, and each start fails with "The handle is invalid"
+(os error 6). Clear them once (`detach_console` in `ReShell/src/main.rs`), or give each `Command` null stdio (`quiet` in rs-shell).
+Do not drop the error with `let _ =`: log it, or the failure is silent.
+
 ## Never run what hides or replaces the shell
 
 `topbar` hides the taskbar, `rs` replaces Windows Search, `rust-explorer --desktop` takes over the desktop, and `rust-explorer` as the
 shell disables `explorer.exe`. Running them to "try a change" changes the user's live session. Use the tests and
 `scripts\shot-window.ps1` for the windows that are safe to open.
 
-## Two Cargo projects live outside the workspace
+## One Cargo project lives outside the workspace
 
-`plugins/rust-search` and `plugins/chrome-rs` need `panic = "unwind"` (rust-search's service threads must not take the process
-down, chrome-rs catches panics per page). The workspace profile is `panic = "abort"`. They have their own `target\` and `Cargo.lock`.
-`vendor/rust-glass` is a third project. A workspace-wide `cargo test` does not cover them: use `scripts\check.ps1`.
+`plugins/rust-search` needs `panic = "unwind"` (its service threads must not take the process down). The workspace profile is
+`panic = "abort"`. It has its own `target\` and `Cargo.lock`. `vendor/rust-glass` is another project. A workspace-wide
+`cargo test` does not cover them: use `scripts\check.ps1`.
 
 ## Formatting
 
@@ -53,10 +60,6 @@ code base accepts are listed in `[workspace.lints.clippy]` in the root `Cargo.to
 
 Unit tests expect Russian texts. In code that has tests write `lang!()` / `en!()` instead of `lang()`. New user-visible strings go
 through `t!`/`tf!` with all languages. Without `ja:`/`pt:`/`zh:` and the other tags the English text is shown.
-
-## Flaky test
-
-`cookies_redirects_and_methods_over_http` in chrome-rs fails now and then. Run it again before blaming your change.
 
 ## Documentation exists in many languages
 

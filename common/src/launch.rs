@@ -63,6 +63,16 @@ fn cpl_target(target: &str) -> String {
     }
 }
 
+/// A bare program name resolves to System32 when it exists there (`taskmgr.exe` from the Win+X menu):
+/// CreateProcessWithTokenW and runas need a real file path (#1000).
+fn exe_target(target: &str) -> String {
+    if target.contains(['\\', '/', ':']) {
+        return target.to_string();
+    }
+    let full = format!("{}\\System32\\{}", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()), target);
+    if Path::new(&full).is_file() { full } else { target.to_string() }
+}
+
 /// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
@@ -87,14 +97,22 @@ pub fn program(target: &str) -> bool {
     // without admin rights there is nothing to drop, and the "basic user" token of runas keeps Firefox-family
     // browsers from starting
     if elevated() && matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if as_session_user(&format!("\"{target}\""), false) {
-            return true;
-        }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
-            return true;
-        }
+        let exe = exe_target(target);
+        return as_session_user(&format!("\"{exe}\""), false)
+            || Command::new("runas").args(["/trustlevel:0x20000", &exe]).creation_flags(NO_WINDOW).spawn().is_ok();
+    }
+    let ext = ext_of(target);
+    if matches!(ext.as_str(), "bat" | "cmd" | "msc") && elevated() {
+        // never with the caller's admin rights: no ShellExecute fallback here
+        let line = script_line(&exe_target("cmd.exe"), &exe_target(target), ext == "msc");
+        return as_session_user(&line, false) || Command::new("runas").args(["/trustlevel:0x20000", &line]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     shell_execute(target)
+}
+
+/// cmd.exe runs a batch file; a console file goes through `start`, the shell, which asks UAC for mmc as usual.
+fn script_line(cmd: &str, file: &str, console_file: bool) -> String {
+    if console_file { format!("\"{cmd}\" /d /c start \"\" \"{file}\"") } else { format!("\"{cmd}\" /d /s /c \"\"{file}\"\"") }
 }
 
 /// Starts an executable with arguments using the desktop user's normal token.
@@ -404,7 +422,7 @@ fn shell_execute_args(file: &str, args: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DROPPED, TOKEN_CMDLINE, args_of, cpl_target, drop_admin, file_command_lines, fits, is_program, line_params, shortcut_line, with_var};
+    use super::{DROPPED, TOKEN_CMDLINE, args_of, cpl_target, drop_admin, exe_target, file_command_lines, fits, is_program, line_params, shortcut_line, with_var};
 
     #[test]
     fn new_instance_keeps_shortcut_arguments_without_an_empty_file() {
@@ -446,6 +464,12 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_quoted_for_cmd() {
+        assert_eq!(super::script_line("c.exe", r"C:\a b\x.bat", false), r#""c.exe" /d /s /c ""C:\a b\x.bat"""#);
+        assert_eq!(super::script_line("c.exe", "x.msc", true), r#""c.exe" /d /c start "" "x.msc""#);
+    }
+
+    #[test]
     fn programs_are_told_from_shell_targets() {
         for p in ["wt.exe", "taskmgr.exe", r"C:\Windows\System32\taskmgr.exe", "devmgmt.msc", "powercfg.cpl"] {
             assert!(is_program(p), "{p} is a program");
@@ -454,6 +478,14 @@ mod tests {
         for p in ["shell:MyComputerFolder", "ms-settings:", "https://example.com", r"C:\Users", "app.lnk", "regedit"] {
             assert!(!is_program(p), "{p} is not a program");
         }
+    }
+
+    #[test]
+    fn bare_program_names_resolve_to_system32() {
+        let p = exe_target("taskmgr.exe");
+        assert!(p.to_lowercase().ends_with(r"\system32\taskmgr.exe"), "{p}");
+        assert_eq!(exe_target(r"C:\Windows\System32\taskmgr.exe"), r"C:\Windows\System32\taskmgr.exe");
+        assert_eq!(exe_target("no-such-winrust-tool.exe"), "no-such-winrust-tool.exe");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! it still holds the hotkeys. Runs unelevated so that Win+E reaches RustyFiles, which an elevated caller must not start.
 //! No undocumented COM: the current desktop comes from the registry, switching sends Ctrl+Win+Left/Right
 //! (Win is already held by the user). shortcut: relies on the system shortcuts being enabled.
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{OnceLock, atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering::Relaxed}, mpsc::{SyncSender, sync_channel}};
 use windows_sys::Win32::{Foundation::*, System::{LibraryLoader::GetModuleHandleW, Registry::*}, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
 static PREV: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -87,6 +87,37 @@ fn go(target: usize) {
     }
 }
 
+/// What a Win+ key sets off, done on the worker thread: a low-level hook that calls SendInput or starts a thread can hold
+/// up the other hooks until Windows drops it.
+enum Job {
+    Run(fn()),
+    Desktop(usize),
+}
+
+static JOBS: OnceLock<SyncSender<Job>> = OnceLock::new();
+
+fn start_jobs() {
+    JOBS.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Job>(16);
+        std::thread::spawn(move || {
+            for job in rx {
+                send(&[tap(0xE8, false), tap(0xE8, true)]); // an unassigned key tap: the Win release must not open Start
+                match job {
+                    Job::Run(act) => act(),
+                    Job::Desktop(id) => go(if id == usize::MAX { PREV.load(Relaxed) } else { id }),
+                }
+            }
+        });
+        tx
+    });
+}
+
+fn queue(job: Job) {
+    if let Some(tx) = JOBS.get() {
+        let _ = tx.try_send(job);
+    }
+}
+
 unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
@@ -99,17 +130,14 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if let (Some(act), true) = (win_action(k.vkCode), win && k.flags & LLKHF_INJECTED == 0) {
             // swallow it so Explorer's own handler (if it still answers) does not act as well
             if w == WM_KEYDOWN as usize && HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-                send(&[tap(0xE8, false), tap(0xE8, true)]); // Win release must not open Start
-                std::thread::spawn(act);
+                queue(Job::Run(act));
             }
             return 1;
         }
         let id = match k.vkCode { 0x31..=0x33 => Some(k.vkCode as usize - 0x31), 0xC0 => Some(usize::MAX), _ => None };
         if let (Some(id), true, false) = (id, win, k.flags & LLKHF_INJECTED != 0) {
             if w == WM_KEYDOWN as usize {
-                // unassigned key tap stops Win release from opening Start; switching runs off the hook thread
-                send(&[tap(0xE8, false), tap(0xE8, true)]);
-                std::thread::spawn(move || go(if id == usize::MAX { PREV.load(Relaxed) } else { id }));
+                queue(Job::Desktop(id));
             }
             return 1;
         }
@@ -123,6 +151,7 @@ fn set() -> HHOOK {
 
 /// Sets the hook on this thread, which must then `run`.
 pub fn hooked() -> bool {
+    start_jobs();
     let h = set();
     HOOK.store(h as isize, Relaxed);
     !h.is_null()

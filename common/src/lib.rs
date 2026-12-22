@@ -13,6 +13,7 @@ use std::{
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod apps;
+pub mod assoc;
 pub mod bar_displays;
 pub mod actions;
 pub mod arasaka;
@@ -21,12 +22,15 @@ pub mod calendar;
 pub mod cards;
 pub mod caption;
 pub mod desktop;
+#[cfg(feature = "dwrite")]
+pub mod dwrite;
 pub mod eco;
 pub mod fg;
 pub mod files;
 pub mod icons;
 pub mod groups;
 pub mod icon_sets;
+pub mod install;
 pub mod journal;
 pub mod launch;
 pub mod live_wallpaper;
@@ -35,7 +39,9 @@ pub mod mem;
 pub mod mft;
 pub mod mft_runs;
 pub mod mods;
+pub mod motion;
 pub mod place;
+pub mod policy;
 pub mod power;
 pub mod proc;
 #[cfg(feature = "radios")]
@@ -48,8 +54,11 @@ pub mod rustyfiles;
 pub mod search;
 pub mod settings;
 pub mod start_menu;
+pub mod shortcuts;
+pub mod startup;
 pub mod style;
 pub mod tables;
+pub mod touch;
 pub mod tweaks;
 pub mod usage;
 pub mod utf16;
@@ -211,7 +220,7 @@ impl Lang {
     }
     /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`; `zh-CN` and `zh_CN` work too).
     pub fn parse(s: &str) -> Lang {
-        let s = s.trim().to_ascii_lowercase().replace('_', "-");
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s).trim().to_ascii_lowercase().replace('_', "-");
         if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"].iter().any(|p| s.starts_with(p)) {
             return Lang::ZhTw;
         }
@@ -331,6 +340,14 @@ fn lang_of_langid(id: u16) -> Lang {
         0x12 => Lang::Ko,
         _ => Lang::En,
     }
+}
+
+#[test]
+fn language_file_accepts_utf8_bom_without_losing_chinese() {
+    assert_eq!(Lang::parse(std::str::from_utf8(b"\xef\xbb\xbfzh").unwrap()), Lang::Zh);
+    assert_eq!(Lang::parse(std::str::from_utf8(b"\xef\xbb\xbfzh-TW\r\n").unwrap()), Lang::ZhTw);
+    assert_eq!(Lang::parse(" zh_CN\r\n"), Lang::Zh);
+    assert_eq!(Lang::parse("zh-Hant"), Lang::ZhTw);
 }
 
 #[test]

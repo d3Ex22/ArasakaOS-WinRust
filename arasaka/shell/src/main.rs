@@ -2672,7 +2672,7 @@ impl App {
             dock::Action::Downloads => apps::open(&sizes::downloads_dir()),
             dock::Action::App(i) => {
                 let Some(e) = self.entries.get(i) else { return };
-                if e.windows.len() > 1 && !new && config::bar_opt("click-preview") != 0 {
+                if e.windows.len() > 1 && !new && config::bar_opt("menu-click") == 0 {
                     let _ = self.show_peek((hwnd, slot));
                     return;
                 }

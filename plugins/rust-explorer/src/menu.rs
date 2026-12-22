@@ -1,7 +1,7 @@
 //! WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it
 //! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{dims, dp, fill, font, off, pal, sc, text, ui_face};
+use crate::ui::{self, dims, dp, fill, font, off, pal, text, ui_face};
 use std::{cell::{Cell, RefCell}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
@@ -172,6 +172,7 @@ pub unsafe fn init_shell_popup(m: HMENU) {
                 crate::MENU_RENAME => "\u{E8AC}",
                 crate::MENU_CMD | crate::MENU_TERM => "\u{E756}",
                 crate::MENU_CODE => "\u{E943}",
+                crate::MENU_CALC_SIZE => "\u{E9D9}",
                 _ => "",
             },
             checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
@@ -198,9 +199,10 @@ fn ours<'a>(ctl: u32, data: usize) -> Option<&'a Entry> {
     Some(unsafe { &*p }) // boxed: stays put until `track` clears the list, after the menu is gone
 }
 
+/// Label and shortcut (after a tab) of a row. Our own items can carry a shortcut too, e.g. "New folder\tCtrl+Shift+N".
 fn parts(e: &Entry) -> (&[u16], &[u16]) {
     let text = &e.label[..e.msaa_len as usize];
-    if let Some(i) = text.iter().position(|&ch| e.shell && ch == b'\t' as u16) {
+    if let Some(i) = text.iter().position(|&ch| ch == b'\t' as u16) {
         (&text[..i], &text[i + 1..])
     } else {
         (text, &[])
@@ -249,7 +251,7 @@ unsafe fn bitmap_icon(dc: HDC, bitmap: HBITMAP, r: RECT) {
     let Some(b) = bitmap_info(bitmap) else { return };
     let src = CreateCompatibleDC(dc);
     let old = SelectObject(src, bitmap);
-    let (w, h) = (b.bmWidth.min(sc(18)), b.bmHeight.min(sc(18)));
+    let (w, h) = (b.bmWidth.min(ui::sp(&[ui::S6, ui::S1])), b.bmHeight.min(ui::sp(&[ui::S6, ui::S1])));
     let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
     if b.bmBitsPixel == 32 {
         AlphaBlend(dc, x, y, w, h, src, 0, 0, b.bmWidth, b.bmHeight, BLENDFUNCTION {
@@ -340,12 +342,13 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         let f = font(dims().body, if e.default { FW_SEMIBOLD } else { FW_NORMAL }, ui_face()) as HFONT;
         let old = SelectObject(dc, f);
         let (label, shortcut) = parts(e);
+        let hint = if shortcut.is_empty() { 0 } else { ui::sp(&[ui::S7]) + label_width(dc, shortcut) };
         let width = if e.shell {
-            label_width(dc, label) + if shortcut.is_empty() { 0 } else { sc(24) + label_width(dc, shortcut) }
+            label_width(dc, label) + hint
         } else {
             let mut extent = SIZE::default();
             GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32, &mut extent);
-            extent.cx
+            extent.cx + hint
         };
         SelectObject(dc, old);
         DeleteObject(f);
@@ -392,7 +395,7 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         let mut sr = bounds;
         SetTextColor(dc, pal().dim);
         DrawTextW(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut sr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        bounds.right -= label_width(dc, shortcut) + sc(12);
+        bounds.right -= label_width(dc, shortcut) + ui::sp(&[ui::S5]);
     }
     SetTextColor(dc, if e.off { ink } else if disabled { pal().dim } else { pal().text });
     let prefix = if !e.shell { DT_NOPREFIX } else if di.itemState & ODS_NOACCEL != 0 { DT_HIDEPREFIX } else { 0 };

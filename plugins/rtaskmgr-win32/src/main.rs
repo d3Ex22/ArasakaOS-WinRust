@@ -61,9 +61,19 @@ fn net_selftest(out: &str) {
         let all = net::drain();
         net::stop(ses);
         let (rx, tx) = all.get(&me).copied().unwrap_or((0, 0));
-        Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", all.len()))
+        Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", tw: "pid={me} 已接收={rx} 已傳送={tx} 資料中的處理程序數={}", all.len()))
     })();
     let _ = std::fs::write(out, report.unwrap_or_else(|e| tf!("ОШИБКА: {e}", "ERROR: {e}", ja: "エラー: {e}", pt: "ERRO: {e}", zh: "错误：{e}", de: "FEHLER: {e}", fr: "ERREUR : {e}", tr: "HATA: {e}", tw: "錯誤：{e}")));
+}
+
+/// (Re)registers the global "show the task manager" hotkey from the shortcut settings (none = off).
+fn sync_hotkey(hwnd: winapi::shared::windef::HWND) {
+    use winrust_common::shortcuts::{get, Action};
+    unsafe { UnregisterHotKey(hwnd, 1) };
+    let s = get(Action::TaskmgrToggle);
+    if !s.is_none() {
+        unsafe { RegisterHotKey(hwnd, 1, s.mods | 0x4000 /* MOD_NOREPEAT */, s.vk) };
+    }
 }
 
 fn xy(l: isize) -> (i32, i32) {
@@ -95,10 +105,11 @@ fn bring_running_forward(hidden: bool) -> bool {
 }
 
 fn main() {
-    if let Some(i) = std::env::args().position(|a| a == "--net-selftest")
-        && let Some(out) = std::env::args().nth(i + 1) {
+    if let Some(i) = std::env::args().position(|a| a == "--net-selftest") {
+        if let Some(out) = std::env::args().nth(i + 1) {
             return net_selftest(&out);
         }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // установщик при удалении: вернуть всё, что включили на странице «Ускорение» (код выхода 1 = что-то не вернулось)
     if args.first().is_some_and(|a| a == "--undo-speed") {
@@ -186,6 +197,7 @@ fn main() {
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)
     if let Some(h) = win.handle.hwnd() {
         single::mark_window(h);
+        single::ensure_on_screen(h);
     }
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
@@ -200,7 +212,7 @@ fn main() {
     let mut run_input = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&win)
-        .placeholder_text(Some(t!("например, notepad.exe", "e.g. notepad.exe", ja: "例: notepad.exe", pt: "por exemplo, notepad.exe", zh: "例如 notepad.exe")))
+        .placeholder_text(Some(t!("например, notepad.exe", "e.g. notepad.exe", ja: "例: notepad.exe", pt: "por exemplo, notepad.exe", zh: "例如 notepad.exe", tw: "例如 notepad.exe")))
         .flags(nwg::TextInputFlags::TAB_STOP)
         .position((0, 0))
         .size((200, 22))
@@ -269,11 +281,12 @@ fn main() {
         app.apply_speed(); // сохранённая частота обновления (в том числе «Приостановлено»)
     }
 
-    // горячая клавиша Ctrl+Alt+T
+    // global hotkey (default Ctrl+Alt+T), changeable in rust-shortcuts
     let hwnd = app.win.handle.hwnd().unwrap();
     if snapshot.is_none() {
-        unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+        sync_hotkey(hwnd);
     }
+    winrust_common::shortcuts::allow_broadcast(hwnd as _); // this window may be elevated
 
     // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
     let activate_msg = single::activate_message();
@@ -307,7 +320,14 @@ fn main() {
                 mmi.ptMinTrackSize = winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (560.0 * a.scale) as i32 };
                 Some(0)
             },
+            WM_DISPLAYCHANGE => {
+                single::ensure_on_screen(hwnd);
+                None
+            }
             WM_SIZE => {
+                if w == SIZE_RESTORED {
+                    single::ensure_on_screen(hwnd);
+                }
                 a.invalidate();
                 None
             }
@@ -338,7 +358,21 @@ fn main() {
                 a.on_wheel(((w >> 16) & 0xFFFF) as i16);
                 Some(0)
             }
-            WM_KEYDOWN => {
+            winrust_common::touch::WM_GESTURENOTIFY => unsafe {
+                winrust_common::touch::allow_vertical_pan(hwnd as _);
+                None
+            },
+            winrust_common::touch::WM_GESTURE => unsafe {
+                if let Some(steps) = winrust_common::touch::vertical_pan_steps(hwnd as _, l, steps(&[S7]) as i32) {
+                    if steps != 0 {
+                        a.on_wheel((-steps).saturating_mul(WHEEL_DELTA as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+                    }
+                    Some(0)
+                } else {
+                    None
+                }
+            },
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 a.on_key(hwnd, w as u32);
                 None
             }
@@ -353,6 +387,12 @@ fn main() {
                 winapi::um::wingdi::SetBkColor(w as _, th.panel.c());
                 Some(a.edit_brush.get())
             },
+            m if m == winrust_common::shortcuts::msg() => {
+                winrust_common::shortcuts::reload();
+                sync_hotkey(hwnd);
+                a.invalidate();
+                Some(0)
+            }
             WM_HOTKEY if w == 1 => {
                 a.show_window();
                 Some(0)
@@ -405,18 +445,20 @@ fn main() {
             E::OnContextMenu if handle == a.tray.handle => {
                 let (x, y) = nwg::GlobalCursor::position();
                 let items = a.tray_menu();
-                if let Some(h) = a.win.handle.hwnd()
-                    && let Some(act) = a.show_menu(h, &items, x, y)
-                {
-                    a.do_act(act);
+                if let Some(h) = a.win.handle.hwnd() {
+                    if let Some(act) = a.show_menu(h, &items, x, y) {
+                        a.do_act(act);
+                    }
                 }
             }
             _ => {}
         }
     });
     // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
-    if app.win.visible() && let Some(h) = app.win.handle.hwnd() {
-        winrust_common::fg::force(h as _);
+    if app.win.visible() {
+        if let Some(h) = app.win.handle.hwnd() {
+            winrust_common::fg::force(h as _);
+        }
     }
 
     // Enter — запустить, Esc — закрыть: клавиши приходят в поле ввода, до окна они не доходят

@@ -196,7 +196,7 @@ pub(crate) unsafe fn draw_rounded_rect(g: *mut GpGraphics, r: RECT, radius: f32,
 
 /// Builds a 32-bit premultiplied HBITMAP (owned by caller / IDragSourceHelper) for Explorer-style drag ghosts.
 pub unsafe fn make_drag_hbitmap(idx: i32, px: i32, count: usize) -> (HBITMAP, i32, i32) {
-    let (bw, bh) = ((px + ui::sc(28)).max(px), (px + ui::sc(28)).max(px));
+    let (bw, bh) = ((px + ui::sp(&[ui::S7, ui::S2])).max(px), (px + ui::sp(&[ui::S7, ui::S2])).max(px));
     let scr = GetDC(ptr::null_mut());
     let dc = CreateCompatibleDC(scr);
     ReleaseDC(ptr::null_mut(), scr);
@@ -215,18 +215,18 @@ pub unsafe fn make_drag_hbitmap(idx: i32, px: i32, count: usize) -> (HBITMAP, i3
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
             GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
-            draw_rounded_rect(g, RECT { left: 2, top: 2, right: bw - 2, bottom: bh - 2 }, ui::sc(6) as f32, 0x30FF_FFFF, Some((0x66FF_FFFF, 1.0)));
+            draw_rounded_rect(g, RECT { left: 2, top: 2, right: bw - 2, bottom: bh - 2 }, ui::sp(&[ui::S3]) as f32, 0x30FF_FFFF, Some((0x66FF_FFFF, 1.0)));
             let gp = ensure_cached(idx, px);
             if !gp.is_null() { GdipDrawImageRectI(g, gp as *mut GpImage, (bw - px) / 2, (bh - px) / 2, px, px); }
             if count > 1 {
                 let badge = count.to_string();
-                let bp = ui::sc(18).max(16);
-                let bwp = (ui::sc(12) + badge.len() as i32 * ui::sc(7)).max(bp);
+                let bp = ui::sp(&[ui::S6, ui::S1]).max(16);
+                let bwp = (ui::sp(&[ui::S5]) + badge.len() as i32 * (ui::sp(&[ui::S3]) + 1)).max(bp);
                 let br = RECT { left: bw - bwp - 2, top: bh - bp - 2, right: bw - 2, bottom: bh - 2 };
                 draw_rounded_rect(g, br, (bp / 2) as f32, argb(235, ui::pal().accent), Some((argb(230, 0x00FF_FFFF), 1.0)));
                 let (mut fam, mut font, mut fmt, mut sbr) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
                 if GdipCreateFontFamilyFromName(w(ui::ui_face()).as_ptr(), ptr::null_mut(), &mut fam) == 0 && !fam.is_null() {
-                    if GdipCreateFont(fam, ui::sc(11).max(9) as f32, FontStyleRegular, UnitPixel, &mut font) == 0 && !font.is_null() {
+                    if GdipCreateFont(fam, (ui::sp(&[ui::S4, ui::S1]) + 1).max(9) as f32, FontStyleRegular, UnitPixel, &mut font) == 0 && !font.is_null() {
                         if GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut fmt) == 0 && !fmt.is_null() {
                             GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
                             GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);

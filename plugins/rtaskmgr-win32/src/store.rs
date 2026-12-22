@@ -130,39 +130,42 @@ pub fn parse(text: &str) -> Settings {
             "speed" => s.speed = v.parse().unwrap_or(1).min(3),
             "colw" => {
                 // «страница:ширина,ширина,...»
-                if let Some((p, ws)) = v.split_once(':')
-                    && let Ok(p) = p.parse::<usize>() {
+                if let Some((p, ws)) = v.split_once(':') {
+                    if let Ok(p) = p.parse::<usize>() {
                         let w: Vec<f64> = ws.split(',').filter_map(|x| x.parse::<f64>().ok()).collect();
                         if w.iter().any(|w| *w > 0.0) {
                             s.colw.insert(p, w);
                         }
                     }
+                }
             }
             "rule" => {
                 let p: Vec<&str> = v.split('|').collect();
-                if let [name, cpu, secs, act, hits, ref rest @ ..] = p[..]
-                    && rest.len() <= 1
-                    && let (Ok(cpu), Ok(secs)) = (cpu.parse(), secs.parse()) {
-                        let act = match act {
-                            "lower" => RuleAct::Lower,
-                            "notify" => RuleAct::Notify,
-                            other => match priority_action(other) {
-                                Some(act) => act,
-                                None => continue,
-                            },
-                        };
-                        if name.trim().is_empty() || rest.first().is_some_and(|v| !["0", "1"].contains(v)) {
-                            continue;
+                if let [name, cpu, secs, act, hits, ref rest @ ..] = p[..] {
+                    if rest.len() <= 1 {
+                        if let (Ok(cpu), Ok(secs)) = (cpu.parse(), secs.parse()) {
+                            let act = match act {
+                                "lower" => RuleAct::Lower,
+                                "notify" => RuleAct::Notify,
+                                other => match priority_action(other) {
+                                    Some(act) => act,
+                                    None => continue,
+                                },
+                            };
+                            if name.trim().is_empty() || rest.first().is_some_and(|v| !["0", "1"].contains(v)) {
+                                continue;
+                            }
+                            s.rules.push(Rule {
+                                proc: name.to_lowercase(),
+                                cpu,
+                                secs,
+                                act,
+                                hits: hits.parse().unwrap_or(0),
+                                enabled: rest.first().is_none_or(|v| *v == "1"),
+                            });
                         }
-                        s.rules.push(Rule {
-                            proc: name.to_lowercase(),
-                            cpu,
-                            secs,
-                            act,
-                            hits: hits.parse().unwrap_or(0),
-                            enabled: rest.first().is_none_or(|v| *v == "1"),
-                        });
                     }
+                }
             }
             _ => {}
         }

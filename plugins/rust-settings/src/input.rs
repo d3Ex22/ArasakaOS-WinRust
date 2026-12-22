@@ -25,6 +25,9 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
         if x >= b.left && x < b.right && y >= b.top && y < b.bottom {
             return Some(Act::Home);
         }
+        if a.page == SECURITY_PAGE && security::is_home() {
+            return security::card_at(cw, a.dpi, a.scroll, x, y).map(Act::SecCard);
+        }
         let rows = &a.pages.get(a.page)?.rows;
         match rows.get(row_at_scrolled(a, y)?)? {
             Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row_at_scrolled(a, y)?)),
@@ -47,7 +50,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Header(_) => None,
+            Row::Info(..) | Row::Header(_) | Row::State(..) => None,
         }
     })
 }
@@ -104,6 +107,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause => live::change(op),
+        Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
@@ -143,6 +147,9 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
             }
             if let Some(rows) = rows {
                 if let Some(p) = a.pages.get_mut(page) {
+                    if page == SECURITY_PAGE {
+                        p.title = security::page_title();
+                    }
                     p.rows = rows;
                 }
                 a.hover = a.hover.filter(|&i| a.pages.get(a.page).is_some_and(|p| i < p.rows.len()));
@@ -170,6 +177,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 a.apps = None; // read the programs again
             }
             if i == SECURITY_PAGE {
+                security::close_view();
                 security::forget();
             }
         });
@@ -221,9 +229,16 @@ pub(super) fn tile_under(cw: i32, x: i32, y: i32) -> Option<usize> {
     APP.with_borrow(|a| if a.home { home::tile_at(a.pages.len(), cw, a.dpi, a.scroll, x, y) } else { None })
 }
 
-/// The page shrinks back into its tile.
+/// The page shrinks back into its tile (or returns from a Security sub-page to the card grid).
 pub(super) unsafe fn go_home(hwnd: HWND) {
     unsafe {
+        if APP.with_borrow(|a| !a.home && a.page == SECURITY_PAGE) && !security::is_home() {
+            security::close_view();
+            APP.with_borrow_mut(|a| { (a.scroll, a.hover, a.armed) = (0, None, None); });
+            refresh_page(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
         close_prompt(hwnd);
         let search = GetDlgItem(hwnd, APP_SEARCH);
         if !search.is_null() {
@@ -252,7 +267,10 @@ pub(super) fn once_more(label: &str) -> bool {
 /// What a click on an `Item` row does.
 pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
     unsafe {
-        let say = |m: String| APP.with_borrow_mut(|a| a.msg = Some(m));
+        let say = |m: String| {
+            APP.with_borrow_mut(|a| a.msg = Some(m));
+            SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
+        };
         match cmd {
             // destructive ones need a second click on the same row
             Cmd::Uninstall(c, _) => {
@@ -265,8 +283,19 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     security::restore(path);
                 }
             }
+            Cmd::RemoveExclusion(path) => {
+                if once_more(label) {
+                    security::remove_exclusion(path);
+                }
+            }
             // never removes: a second click used to unpair the headset someone was trying to connect (#768)
-            Cmd::BtDevice(_) => bt::connect(label.to_string(), ping),
+            Cmd::BtDevice(id) => {
+                if bt::state().paired.iter().any(|d| d.id == id && d.connected) {
+                    bt::disconnect(id, label.to_string(), ping);
+                } else {
+                    bt::connect(id, label.to_string(), ping);
+                }
+            }
             c => {
                 APP.with_borrow_mut(|a| a.armed = None);
                 match c {
@@ -290,6 +319,27 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             look::reset_colors();
             InvalidateRect(hwnd, null(), 0);
         }
+        Cmd::UiFont => {
+            let cur = winrust_common::style::ui_face();
+            if let Some(name) = pick_ui_font(hwnd, cur) {
+                match winrust_common::style::set_custom_ui_font(&name) {
+                    Ok(()) => {
+                        sync_ui_font_row(hwnd);
+                        say(tf!("Шрифт изменён: {}", "UI font changed: {}", tw: "介面字型已變更：{}", name));
+                    }
+                    Err(e) => say(e),
+                }
+            }
+        }
+        Cmd::ResetUiFont => {
+            match winrust_common::style::set_custom_ui_font("") {
+                Ok(()) => {
+                    sync_ui_font_row(hwnd);
+                    say(t!("Шрифт интерфейса сброшен", "UI font reset to default", tw: "介面字型已重設為預設值").into());
+                }
+                Err(e) => say(e),
+            }
+        }
         Cmd::Wallpaper => {
                         if sys::pick_wallpaper(hwnd).is_ok() {
                             winrust_common::live_wallpaper::off();
@@ -312,6 +362,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             }
                         }
                     }
+                    Cmd::Engine => live::open_engine(),
                     Cmd::LiveOff => {
                         if let Err(e) = live::play(None) {
                             say(e);
@@ -323,14 +374,22 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             security::defender(["-Scan", "-ScanType", "3", "-File"].iter().map(|a| a.to_string()).chain([folder]).collect());
                         }
                     }
-                    Cmd::Protection => {
-                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-                        ShellExecuteW(hwnd, wide("open").as_ptr(), wide("windowsdefender://threatsettings").as_ptr(), null(), null(), SW_SHOWNORMAL);
+                    Cmd::DefenderUri(uri) => security::open_uri(hwnd, uri),
+                    Cmd::SecToggle(kind) => security::toggle_defender(hwnd, kind),
+                    Cmd::AddExclusion => {
+                        if let Some(folder) = sys::pick_folder(hwnd) {
+                            security::add_exclusion(folder);
+                        }
                     }
-                    Cmd::DefaultApps => {
-                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-                        let (op, page) = (wide("open"), wide("ms-settings:defaultapps"));
-                        ShellExecuteW(null_mut(), op.as_ptr(), page.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                    Cmd::DefaultApps(app, _) => default_apps::open(hwnd, &app),
+                    Cmd::OpenShortcuts(tool) => {
+                        if !winrust_common::shortcuts::open_tool(tool) {
+                            if winrust_common::shortcuts::open_file_in_notepad() {
+                                say(t!("rust-shortcuts не установлен — файл shortcuts.txt открыт в Блокноте.", "rust-shortcuts is not installed — opened shortcuts.txt in Notepad.", ja: "rust-shortcuts が未導入のため、shortcuts.txt をメモ帳で開きました。", pt: "rust-shortcuts não está instalado — shortcuts.txt aberto no Bloco de Notas.", zh: "未安装 rust-shortcuts，已用记事本打开 shortcuts.txt。", tw: "尚未安裝 rust-shortcuts，已用記事本開啟 shortcuts.txt。").into());
+                            } else {
+                                say(t!("Установите rust-shortcuts через установщик WinRust.", "Install rust-shortcuts from the WinRust setup.", ja: "WinRust セットアップから rust-shortcuts をインストールしてください。", pt: "Instale o rust-shortcuts pelo instalador da WinRust.", zh: "请先通过 WinRust 安装程序安装 rust-shortcuts。", tw: "請透過 WinRust 安裝程式安裝 rust-shortcuts。").into());
+                            }
+                        }
                     }
                     Cmd::EmptyBin => {
                         if ext::empty_bin(hwnd) {
@@ -364,12 +423,28 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::PickUpdate(id) => wu::pick(&id),
-                    Cmd::Uninstall(..) | Cmd::BtDevice(_) | Cmd::Restore(_) => {}
+                    Cmd::Uninstall(..) | Cmd::BtDevice(_) | Cmd::Restore(_) | Cmd::RemoveExclusion(_) => {}
                 }
             }
         }
         refresh_page(hwnd);
     }
+}
+
+/// Updates cached fonts and the `UI font…` row label without rebuilding all pages.
+pub(super) unsafe fn sync_ui_font_row(hwnd: HWND) {
+    refresh_fonts();
+    let face = winrust_common::style::ui_face().to_string();
+    APP.with_borrow_mut(|a| {
+        for p in &mut a.pages {
+            for r in &mut p.rows {
+                if let Row::Item(_, val, Cmd::UiFont) = r {
+                    *val = face.clone();
+                }
+            }
+        }
+    });
+    unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
 /// Scrolls the rows by `by` logical px, keeping them inside their range (also after a resize).
@@ -378,9 +453,37 @@ pub(super) fn clamp_scroll(hwnd: HWND, by: i32) {
     APP.with_borrow_mut(|a| {
         let max = if a.home {
             home::home_max_scroll(a.pages.len(), rc.right, rc.bottom, a.dpi.max(1))
+        } else if a.page == SECURITY_PAGE && security::is_home() {
+            security::home_max_scroll(rc.right, rc.bottom, a.dpi.max(1))
         } else {
             max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / a.dpi.max(1))
         };
         a.scroll = (a.scroll + by).clamp(0, max);
     });
+}
+
+/// Opens Windows' native font picker pre-seeded with `current` and returns the selected family name.
+unsafe fn pick_ui_font(hwnd: HWND, current: &str) -> Option<String> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{FW_NORMAL, LOGFONTW},
+        UI::Controls::Dialogs::{CF_INITTOLOGFONTSTRUCT, CF_SCREENFONTS, CHOOSEFONTW, ChooseFontW},
+    };
+    unsafe {
+        let mut lf: LOGFONTW = std::mem::zeroed();
+        lf.lfWeight = FW_NORMAL as i32;
+        for (dst, src) in lf.lfFaceName.iter_mut().zip(current.encode_utf16()) {
+            *dst = src;
+        }
+        let mut cf: CHOOSEFONTW = std::mem::zeroed();
+        cf.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+        cf.hwndOwner = hwnd;
+        cf.lpLogFont = &mut lf;
+        cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT;
+        if ChooseFontW(&mut cf) == 0 {
+            return None;
+        }
+        let end = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(lf.lfFaceName.len());
+        let name = String::from_utf16_lossy(&lf.lfFaceName[..end]).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
 }

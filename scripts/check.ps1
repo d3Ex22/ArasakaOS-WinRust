@@ -1,4 +1,4 @@
-# The one command that says whether a change is good: clippy (warnings are errors) and tests of all three Cargo projects.
+# The one command that says whether a change is good: clippy (warnings are errors) and tests of both Cargo projects.
 #   check.ps1              everything
 #   check.ps1 -p topbar    only one workspace package
 param([Alias('p')][string]$Package)
@@ -10,7 +10,7 @@ if (-not $Package -and -not (Test-Path "$root\payload\*.exe")) { & "$PSScriptRoo
 # assigned in each branch: an `if` used as a value unrolls `, @(..)`, and -p then ran in a folder named after the first
 # letter of the path ("Cannot find path '...\D'")
 if ($Package) { $runs = , @($root, @('-p', $Package)) } else {
-    $runs = @($root, @('--workspace')), @("$root\plugins\rust-search", @()), @("$root\plugins\chrome-rs", @())
+    $runs = @($root, @('--workspace')), @("$root\plugins\rust-search", @())
 }
 foreach ($r in $runs) {
     Push-Location $r[0]

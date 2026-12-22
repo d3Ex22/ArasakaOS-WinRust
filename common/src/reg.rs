@@ -70,20 +70,18 @@ fn split_for(path: &str, sid: Option<&str>) -> Option<(windows_sys::Win32::Syste
     Some((root, w(sub)))
 }
 
-/// Writes a REG_DWORD natively, creating the key when missing. true on success.
-pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
-    use windows_sys::Win32::System::Registry::*;
-    let Some((root, sub)) = split(path) else { return false };
-    let b = v.to_le_bytes();
-    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_DWORD, b.as_ptr().cast(), 4) == 0 }
+/// Writes a registry value natively, creating the key when missing. Returns `Ok(())` or the Win32 error code.
+pub(crate) fn set_value(path: &str, name: &str, ty: u32, data: &[u8]) -> Result<(), u32> {
+    use windows_sys::Win32::{Foundation::ERROR_INVALID_PARAMETER, System::Registry::RegSetKeyValueW};
+    let Some((root, sub)) = split(path) else { return Err(ERROR_INVALID_PARAMETER) };
+    let rc = unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), ty, data.as_ptr().cast(), data.len() as u32) };
+    if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
-/// Writes a REG_SZ natively, creating the key when missing. true on success.
-pub fn set_text(path: &str, name: &str, v: &str) -> bool {
-    use windows_sys::Win32::System::Registry::*;
-    let Some((root, sub)) = split(path) else { return false };
-    let b = w(v);
-    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_SZ, b.as_ptr().cast(), (b.len() * 2) as u32) == 0 }
+/// Writes a REG_DWORD natively, creating the key when missing. true on success.
+pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
+    use windows_sys::Win32::System::Registry::REG_DWORD;
+    set_value(path, name, REG_DWORD, &v.to_le_bytes()).is_ok()
 }
 
 /// Deletes a value natively. true when it is gone (also when it never existed).
@@ -137,12 +135,22 @@ pub fn get_text(path: &str, name: &str) -> Option<String> {
     raw(path, Some(name)).and_then(|(ty, b)| text(ty, &b))
 }
 
+/// Writes a REG_SZ value natively (`name` "" = the key's default value). true when the write worked.
+pub fn set_text(path: &str, name: &str, value: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return false };
+    let data = w(value);
+    let name = w(name);
+    let name_ptr = if name[0] == 0 { std::ptr::null() } else { name.as_ptr() };
+    unsafe { RegSetKeyValueW(root, sub.as_ptr(), name_ptr, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) == 0 }
+}
+
 /// `path` aimed at the signed-in user the installer passed (see `user_args`): `HKCU\x` -> `HKU\<sid>\x`.
 pub fn user_path(path: &str) -> String {
     user_args(&[path]).remove(0)
 }
 
-fn raw(path: &str, name: Option<&str>) -> Option<(u32, Vec<u8>)> {
+pub(crate) fn raw(path: &str, name: Option<&str>) -> Option<(u32, Vec<u8>)> {
     use windows_sys::Win32::System::Registry::*;
     let (root, sub) = split(path)?;
     unsafe {
@@ -243,6 +251,8 @@ mod tests {
         assert!(set_dword(k, "a", 7) && get_dword(k, "a") == Some(7));
         assert!(set_dword(k, "a", 0x8000_0001) && get_dword(k, "a") == Some(0x8000_0001));
         assert_eq!(values(k), [("a".to_string(), 4, 0x8000_0001u32.to_le_bytes().to_vec())]);
+        assert!(set_text(k, "s", "hello 世界") && get_text(k, "s").as_deref() == Some("hello 世界"));
+        assert!(set_text(k, "", "default text") && get_text(k, "").as_deref() == Some("default text"));
         assert!(delete_value(k, "a") && get_dword(k, "a").is_none());
         assert!(delete_value(k, "a"), "already gone counts as done");
         unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, w(r"Software\winrust-reg-test-5c1d").as_ptr()) };

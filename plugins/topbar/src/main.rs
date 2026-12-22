@@ -21,6 +21,7 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
+mod rec; // screen recording into an MP4 file
 mod icon_contrast;
 mod widgets; // the mods' widgets on the bar
 mod emoji;
@@ -37,6 +38,7 @@ mod tray;
 mod tray_icon; // the NIF_ICON rule, testable without Windows
 mod link; // the network icon's state: which connection is in use (pure, tested on the host)
 mod status;
+mod devbat; // the battery of connected mice, headsets and controllers
 mod run;
 mod snip; // which capture hotkey the bar owns (pure: host-tested)
 mod shotcfg; // screenshot settings, names, upload arguments (pure: host-tested)
@@ -46,8 +48,9 @@ mod icon_install;
 mod settings;
 mod shared; // the look files other programs may write
 mod second; // a bar on every other monitor
-mod dnd; // files dragged over the bars: held over a button they bring its window forward
+mod drop_target; // files dropped on the bar as an OLE drop target: a file opens with the app under the button
 mod workarea; // the strip a monitor's bar reserves: pure geometry, testable on the host
+mod barmon; // which monitor hosts the main bar (topbar-bar-monitor.txt)
 mod pinmatch; // which pin a window belongs to: pure, testable on the host
 mod start_pins; // Start menu Pinned Start Apps and Pinned Groups: pure, testable on the host
 mod loose; // which loose .exe files rust-search finds become Start rows: pure, testable on the host
@@ -55,6 +58,9 @@ mod dropopen; // what a drop on an app's button does: pure, testable on the host
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
 mod shelf; // the notch a dock that got out of the way leaves at the bottom edge
+mod argus; // Argus's taskbar readings, hosted on the bar when its own taskbar is hidden
+mod barmenu; // the bar's right-click menu: which items it has, in what order
+mod arrange; // the Windows 10 arrangements of the menu: cascade, stacked, side by side, and their undo
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
 mod fit;
@@ -81,9 +87,12 @@ mod clock;
 mod appmenu;
 mod launch;
 mod snap;
+mod snap_group;
 mod snapview; // the drag-to-edge snap's rule and its preview while dragging
 mod winkeys; // Win+arrow keys without Explorer: the snap table and its geometry, pure (host-tested)
 mod jump; // the apps' own jump lists in the right-click menu
+mod gesture; // three-finger touchpad swipes: the rule, pure (host-tested)
+mod touchpad; // the touchpad's contacts through Raw Input, for those swipes
 use geometry::*;
 pub(crate) use options::*;
 use popups::*;
@@ -142,16 +151,27 @@ mod floating_bar_tests {
 
     #[test]
     fn floating_bar_is_gated_by_autohide_and_bottom_edge() {
-        assert!(super::floats(Style::Dock, Side::Bottom, false, false));
-        assert!(super::floats(Style::Mac, Side::Bottom, false, false));
-        assert!(!super::floats(Style::Dock, Side::Top, true, true));
-        assert!(!super::floats(Style::Normal, Side::Bottom, false, true));
-        assert!(!super::floats(Style::Normal, Side::Bottom, true, false));
-        assert!(super::floats(Style::Normal, Side::Bottom, true, true));
-        assert!(super::floats(Style::Tiling, Side::Bottom, true, true));
-        assert!(!super::floats(Style::Normal, Side::Top, true, true));
-        assert!(!super::floats(Style::Normal, Side::Left, true, true));
-        assert!(!super::floats(Style::Normal, Side::Right, true, true));
+        assert!(super::floats(Style::Dock, Side::Bottom, false, false, false));
+        assert!(super::floats(Style::Mac, Side::Bottom, false, false, false));
+        assert!(!super::floats(Style::Dock, Side::Top, true, true, false));
+        assert!(!super::floats(Style::Normal, Side::Bottom, false, true, false));
+        assert!(!super::floats(Style::Normal, Side::Bottom, true, false, false));
+        assert!(super::floats(Style::Normal, Side::Bottom, true, true, false));
+        assert!(super::floats(Style::Tiling, Side::Bottom, true, true, false));
+        assert!(!super::floats(Style::Normal, Side::Top, true, true, false));
+        assert!(!super::floats(Style::Normal, Side::Left, true, true, false));
+        assert!(!super::floats(Style::Normal, Side::Right, true, true, false));
+    }
+
+    #[test]
+    fn the_floating_dock_option_floats_over_full_screen_windows() {
+        // the separate option floats the bar without auto-hide: windows keep the whole screen, the bar lies over them
+        assert!(super::floats(Style::Normal, Side::Bottom, false, false, true));
+        assert!(super::floats(Style::Tiling, Side::Bottom, true, false, true));
+        // sides other than the bottom edge never float, with or without the option
+        assert!(!super::floats(Style::Normal, Side::Top, false, false, true));
+        assert!(!super::floats(Style::Normal, Side::Left, false, false, true));
+        assert!(!super::floats(Style::Normal, Side::Right, false, false, true));
     }
 }
 
@@ -179,8 +199,10 @@ pub(crate) fn winrust_settings() -> Option<PathBuf> {
 const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (sc() is applied where used)
 const POW_R: i32 = -15; // Restart button next to the clock (#173)
 const POW_S: i32 = -16; // Shut down button
+const POW_H: i32 = -19; // Hibernate button, next to them where the PC can hibernate
 const CPU_METER: i32 = -18;
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
+const DEV_I: i32 = -31; // the connected devices' batteries, at the end of the system pill
 const BELL: i32 = -30; // the macOS style's notification bell, left of the clock (clear of WinRust's own ids, which grow downwards)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
@@ -190,6 +212,7 @@ const SYS_VOL: i32 = 22; // the volume glyph
 const SYS_BAT_W: i32 = 22; // the battery itself
 const SYS_BAT_PCT: i32 = 40; // the percentage next to it
 const SYS_BAT: i32 = SYS_BAT_W + 8 + SYS_BAT_PCT; // 70: the battery and the percentage
+const SYS_DEV: i32 = 58; // one connected device: its glyph and percentage
 const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 6; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
@@ -202,11 +225,14 @@ static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open 
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static DESK_HIDE: AtomicBool = AtomicBool::new(false); // the desktop in front and the pointer away from the bar for 2 s
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0); // our Shell_TrayWnd host, readable from any thread
+static CLOSING: AtomicBool = AtomicBool::new(false); // close_bar handoff to Explorer is in progress
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 pub(crate) const FOCUS_WIN: u32 = WM_APP + 44; // posted by fly::focus_when_shown: bring window wp to the front
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
+const FLASH_TIMER: usize = 47; // the blink of a window asking for attention
 const LANG_TIMER: usize = 10; // 9 is the charging animation
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
@@ -216,6 +242,7 @@ const WIN_ARROW: u32 = WM_APP + 26; // posted by the keyboard hook: Win+arrow wi
 const WIN_MIN: u32 = WM_APP + 25; // posted by the keyboard hook with no explorer: wp 0 Win+M, 1 Win+Shift+M, 2 Win+Home
 const WIN_EMOJI: u32 = WM_APP + 23; // not 22: that is START_CHANGED // posted by the keyboard hook: Win+. / Win+; with no explorer (#581)
 const EXPLORER_GONE: u32 = WM_APP + 24; // posted by watch_explorer: the process of explorer's taskbar ended
+const CLOSE_HOST: u32 = WM_APP + 27; // sent by close_bar: wp 0 = release host for Explorer, 1 = restore after rollback
 const HOST_TIMER: usize = 45; // tray host gone with explorer: is the new explorer the shell yet (host_back)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
@@ -237,7 +264,7 @@ struct Btn {
     pin: Option<usize>,
     wins: Vec<HWND>,
     icon: HICON, // the window's icon for unpinned buttons, looked up on refresh, not every animation frame
-    mon: isize, // the other monitor whose bar alone shows it; 0 = primary
+    mon: isize, // the other monitor whose bar alone shows it; 0 = the main bar
     title: String,
 }
 
@@ -264,8 +291,8 @@ struct Cds {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, GroupClick, NoDragSnap, TrayIconPx, GpuWidget, RecycleBin, NoLang, NoStartPins, NoIconContrast, Spacing, GameWinOff, ElevatedKeys, FilesOurs }
-pub(crate) const OPTS: [(Opt, &str); 53] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, MenuClick, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, GroupClick, NoDragSnap, TrayIconPx, GpuWidget, RecycleBin, NoLang, NoStartPins, NoIconContrast, Spacing, PowerOrder, MidNew, CompactStats, IslandStats, IslandSpeed, IslandDelay, IslandFullscreen, FloatDock, StartRecent, NoMenuHints, DragCancel, NavigationIconPx, RecNoSound, SecondNoStart, SecondNoPins, SecondNoTray, SecondNoClock, GameWinOff, ElevatedKeys, FilesOurs }
+pub(crate) const OPTS: [(Opt, &str); 70] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -280,7 +307,7 @@ pub(crate) const OPTS: [(Opt, &str); 53] = [
     (Opt::MemWidget, "topbar-widget-memory.txt"),
     (Opt::NoStore, "topbar-no-store.txt"),
     (Opt::NoAltHover, "topbar-no-alttab-hover.txt"),
-    (Opt::ClickPreview, "topbar-click-preview.txt"),
+    (Opt::MenuClick, "topbar-menu-click.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
     (Opt::NoKill, "topbar-no-kill.txt"),
@@ -316,6 +343,23 @@ pub(crate) const OPTS: [(Opt, &str); 53] = [
     (Opt::NoStartPins, "topbar-no-start-pins.txt"), // 1: hide the classic Start pinned section
     (Opt::NoIconContrast, "topbar-no-icon-contrast.txt"), // 1: draw icons with their own colours, no contrast correction (#533)
     (Opt::Spacing, "topbar-spacing.txt"), // room around the app icons: an index into SPACING_AIR
+    (Opt::PowerOrder, "topbar-power-order.txt"), // the pill's power buttons, left to right: 0 Restart, Hibernate, Shut down; 1 Restart, Shut down, Hibernate; 2 Hibernate, Restart, Shut down; 3 Hibernate, Shut down, Restart; 4 Shut down, Hibernate, Restart; 5 Shut down, Restart, Hibernate
+    (Opt::MidNew, "topbar-mid-click.txt"), // middle click on a button: 0 close the window (default), 1 open a new instance
+    (Opt::CompactStats, "topbar-compact-stats.txt"), // 1: the CPU and RAM pills share one pill, CPU over RAM, so the row keeps its air
+    (Opt::IslandStats, "topbar-island-stats.txt"), // 1: the clock pill also shows the processor, the memory and the network
+    (Opt::IslandSpeed, "topbar-island-speed.txt"), // how fast it opens and closes: 0 normal, 1 fast, 2 slow
+    (Opt::IslandDelay, "topbar-island-delay.txt"), // how long the pointer rests on the edge first: 0 normal, 1 short, 2 long
+    (Opt::IslandFullscreen, "topbar-island-fullscreen.txt"), // 1: it stays over full-screen apps too
+    (Opt::FloatDock, "topbar-float-dock.txt"), // 1: the bar floats over full-screen windows; the option needs no auto-hide
+    (Opt::StartRecent, "topbar-start-recent.txt"),
+    (Opt::NoMenuHints, "topbar-no-menu-hints.txt"), // 1: the bar's right-click menu keeps its shortcut hints (Win+D and friends) to itself
+    (Opt::DragCancel, "topbar-drag-cancel.txt"), // a drag over the bar is cancelled by: 0 the right button (the default), 1 the middle button, 2 never
+    (Opt::NavigationIconPx, "topbar-navigation-icon-px.txt"), // taskbar buttons; 0 follows Icons
+    (Opt::RecNoSound, "topbar-record-no-sound.txt"), // 1: screen recordings are silent
+    (Opt::SecondNoStart, "topbar-second-no-start.txt"), // 1: the second screens' bars have no Start button
+    (Opt::SecondNoPins, "topbar-second-no-pins.txt"), // 1: the second screens' bars show no pinned apps that are not running
+    (Opt::SecondNoTray, "topbar-second-no-tray.txt"), // 1: the second screens' bars have no tray icons or overflow button
+    (Opt::SecondNoClock, "topbar-second-no-clock.txt"), // 1: the second screens' bars have no clock
     (Opt::GameWinOff, "topbar-game-win-off.txt"), // 1: the Windows key does not open Start in a fullscreen game (arasaka-shell)
     (Opt::ElevatedKeys, "topbar-elevated-keys.txt"), // 1: arasaka-shell's administrator helper catches the keys of elevated games
     (Opt::FilesOurs, winrust_common::rustyfiles::CHOICE),
@@ -335,7 +379,7 @@ thread_local! {
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
-    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static SCALE: Cell<f32> = const { Cell::new(0.0) }; // 0 = not set on this thread, see display_scale
     static FS_WND: Cell<isize> = const { Cell::new(0) }; // the window last seen fullscreen (fullscreen_now)
     static OLD_STATE: Cell<usize> = const { Cell::new(ABS_ALWAYSONTOP as usize) };
     static BAT: Cell<(i32, bool)> = const { Cell::new((-1, false)) }; // (percent or -1 = no battery, on AC)
@@ -346,6 +390,7 @@ thread_local! {
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static OVERLAYS: RefCell<Vec<(HWND, HICON)>> = const { RefCell::new(Vec::new()) };
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
+    static FLASH_ON: Cell<bool> = const { Cell::new(true) }; // blink phase of the flashing buttons/tray icons, toggled by FLASH_TIMER
 }
 
 static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0f32 shared across worker threads
@@ -384,6 +429,13 @@ mod tray_flyout_tests {
             }
             let mut pid = 0;
             GetWindowThreadProcessId(owner, &mut pid);
+            tray_foreground_changed(owner, pid + 1); // the menu comes from a helper process (#1001)
+            assert_ne!(IsWindowVisible(flyout), 0);
+            fly_proc(flyout, WM_LBUTTONDOWN, 0, at);
+            tray_foreground_changed(owner, pid); // the app's window after a left click
+            assert_eq!(IsWindowVisible(flyout), 0);
+            ShowWindow(flyout, SW_SHOWNA);
+            fly_proc(flyout, WM_RBUTTONDOWN, 0, at);
             tray_foreground_changed(owner, pid);
             assert_ne!(IsWindowVisible(flyout), 0);
             tray_foreground_changed(owner, 0); // a foreground change outside the app's menu
@@ -474,6 +526,13 @@ impl Layout {
 enum DragButton { Pin(Vec<u16>), Window(isize) }
 struct ButtonDrag { button: DragButton, new_instance: bool, start_x: i32, start_y: i32, moved: bool, grab: i32, cur_x: i32 } // grab: where on the button it was taken
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
+thread_local! { static TRAY_DRAG: RefCell<Option<String>> = const { RefCell::new(None) }; } // the tray icon held down
+
+/// The key of the tray icon kept on the bar that hit `h` is, None for anything else (the chevron too).
+fn tray_key(h: i32) -> Option<String> {
+    let slot = usize::try_from(h - TAPP).ok().filter(|s| (1..100).contains(s))?;
+    bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone())))
+}
 // where each button was last drawn (x), so one that changed slot glides there instead of jumping (Windows-style reorder)
 thread_local! { static SLIDE: RefCell<Vec<(DragButton, f32)>> = const { RefCell::new(Vec::new()) }; }
 
@@ -608,11 +667,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             fly::close_now();
             fly::output_menu(false);
         }
-        VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
+        VOL_I | BAT_I | DEV_I => fly::toggle_click(fly::Kind::Quick),
         CLOCK | BELL if left => fly::toggle_click(fly::Kind::Cal), // the notifications are under the calendar
         CLOCK => clock_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), CLOCK)), // right click: date and time and notifications (#126)
         SHOWDESK if left => winrust_common::desktop::toggle(),
-        POW_R | POW_S if left => power_click(h),
+        POW_R | POW_S | POW_H if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
         TRASH if left => { open(&wide("shell:RecycleBinFolder")); }
@@ -649,6 +708,12 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), 0)),
         1.. => {
+            if mid && opt(Opt::MidNew) != 0 {
+                if let Some(button) = button_key(h) {
+                    launch_instance(button);
+                }
+                return;
+            }
             let (wins, pin) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
             match (wins.first(), left) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
@@ -657,9 +722,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                         if !p.file_manager {
                             p.target = fix_msix_pin(&p.lnk, &p.target).unwrap_or(std::mem::take(&mut p.target));
                         }
-                        (p.file_manager, p.lnk.clone())
+                        (p.file_manager, p.lnk.clone(), p.target.clone())
                     }));
-                    if let Some((manager, lnk)) = launch {
+                    if let Some((manager, lnk, target)) = launch {
                         if mac_dock() {
                             // the Mac's launch bounce, until the app's window shows up
                             if let Some(p) = pin {
@@ -668,6 +733,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                         }
                         if manager {
                             if let Some(exe) = file_manager::replacement() { open_file_manager(&exe, false); }
+                        } else if let Some(w) = hidden_window_of(&target) {
+                            // the app is running with its window hidden: show it instead of starting a second instance
+                            if IsIconic(w) != 0 { ShowWindow(w, SW_RESTORE); } else { ShowWindow(w, SW_SHOW); }
+                            bring(w);
                         } else {
                             open(&lnk);
                         }
@@ -678,7 +747,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 (Some(_), true) if wins.len() > 1 => {
                     if !click_group(&wins) {
                         let bar = BAR.load(Relaxed) as HWND;
-                        if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
+                        if opt(Opt::MenuClick) != 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
                             app_menu(bar, h); // (#358)
                         }
                     }
@@ -688,7 +757,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        ShowWindowAsync(fg, SW_MINIMIZE); // never wait for the app: a busy one held the bar
                     } else {
                         bring(w);
                     }
@@ -722,21 +791,32 @@ const APPCOMMAND_MEDIA_PAUSE: u32 = 47;
 
 /// HSHELL_GETMINRECT: a window is minimizing / restoring and asks where its taskbar button is: the shrink animation
 /// flies there instead of to the bottom left corner of the screen.
-unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
-    let (w, l) = ((*info).hwnd, bar_layout(bar));
+/// `info` comes from any sender (the message is let past UIPI), so it is never dereferenced: Read/WriteProcessMemory on
+/// ourselves fail instead of crashing, and nothing is written unless the struct holds a live window.
+unsafe fn min_rect(info: usize, bar: HWND) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+    let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
+    let mut got: ShellHookInfo = zeroed();
+    if ReadProcessMemory(me, info as *const _, &mut got as *mut _ as *mut _, size_of::<ShellHookInfo>(), null_mut()) == 0 || IsWindow(got.hwnd) == 0 {
+        return false;
+    }
+    let (w, l) = (got.hwnd, bar_layout(bar));
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
     let (x, bw) = match i {
         Some(i) => (l.btn_pos(i as i32), l.btn_width(i as i32)),
         None => ((l.x0 + l.apps.0) / 2, l.bw), // no button (yet): the middle of the bar
     };
-    if vert() {
+    let rc = if vert() {
         let left = bar_x() + sc(4);
-        (*info).rc = RECT { left, top: x, right: left + bar_h() - sc(8), bottom: x + bw };
-        return;
-    }
-    let (top, x) = (bar_top() + sc(4), x + bar_x_w().0);
-    (*info).rc = RECT { left: x, top, right: x + bw, bottom: top + bar_h() - sc(8) };
+        let x = crate::barmon::top() + x;
+        RECT { left, top: x, right: left + bar_h() - sc(8), bottom: x + bw }
+    } else {
+        let (top, x) = (bar_top() + sc(4), x + bar_x_w().0);
+        RECT { left: x, top, right: x + bw, bottom: top + bar_h() - sc(8) }
+    };
+    let to = info.wrapping_add(std::mem::offset_of!(ShellHookInfo, rc));
+    WriteProcessMemory(me, to as *const _, &rc as *const _ as *const _, size_of::<RECT>(), null_mut()) != 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -757,7 +837,7 @@ fn bar_click_axis(vertical: bool, bar_x: i32, x: i32, y: i32) -> i32 {
 /// Screen x of the middle of a bar element, for its tooltip and menus.
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     // along the bar: screen x for a bottom bar, screen y for a side bar
-    (if vert() { 0 } else { bar_x_w().0 }) + match h {
+    (if vert() { crate::barmon::top() } else { bar_x_w().0 }) + match h {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
@@ -765,13 +845,14 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
-        POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
+        POW_R | POW_S | POW_H | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         CPU_METER => l.wid.0 + widgets::meter_width() / 2,
         LANG => l.sys.0 + sc(lang_slot()) / 2,
         WIFI_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) / 2,
         VOL_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) + sc(SYS_VOL) / 2,
         BAT_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) + sc(SYS_VOL) + sc(SYS_BAT) / 2,
-        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
+        DEV_I => l.sys.1 - sc(SYS_END + SYS_DEV * devbat::list().len() as i32) / 2,
+        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP - i32::from(!tray::chevron_shown())).max(0) * sc(24) + sc(12),
         i => l.btn_pos(i) + l.btn_width(i) / 2,
     }
 }
@@ -794,9 +875,52 @@ unsafe fn appbar_new(hwnd: HWND) {
     watch_explorer(hwnd, EXP_TRAY.get());
 }
 
+/// True while a flashing window is in its "lit" phase (FLASH_TIMER toggles `FLASH_ON` every 500 ms).
+fn flash_phase() -> bool { FLASH_ON.get() }
+
+/// PID of a window; 0 when it is gone.
+unsafe fn pid_of(w: HWND) -> u32 {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    pid
+}
+
+/// Any of `wins` is (a) listed as flashing, or (b) belongs to a process that has a flashing window.
+/// (b) is what makes tray-only apps like WeChat flash their button: the window that calls
+/// FlashWindowEx is hidden (closed to the tray), so it is not in the bar's window list, but the
+/// chat windows the app keeps open are (#129).
+fn flashing_in(wins: &[HWND]) -> bool {
+    FLASH.with_borrow(|f| {
+        f.iter().any(|&w| {
+            wins.contains(&w) || {
+                let pw = unsafe { pid_of(w) };
+                pw != 0 && wins.iter().any(|&x| unsafe { pid_of(x) } == pw)
+            }
+        })
+    })
+}
+
+/// A tray icon (by index into TAPPS) flashes when its owning process has a flashing window.
+fn tray_flashing(ix: usize) -> bool {
+    let pid = TAPPS.with_borrow(|t| t.get(ix).map_or(0, |ti| unsafe { pid_of(ti.hwnd) }));
+    pid != 0 && FLASH.with_borrow(|f| f.iter().any(|&w| unsafe { pid_of(w) } == pid))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_SETTINGCHANGE { clear_clock_date(); } // regional formats can change during the day
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { dnd::bar_press(msg == WM_LBUTTONDOWN); }
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { drop_target::bar_press(msg == WM_LBUTTONDOWN); } // a held click of our own is no file drag
+    if msg == i18n::shortcuts::msg() {
+        i18n::shortcuts::reload(); // the shortcut settings changed: the keyboard hook reads the cached table
+        settings::invalidate();
+        hist::invalidate();
+        return 0;
+    }
+    if msg == WM_SETTINGCHANGE {
+        clear_clock_date(); // regional formats can change during the day
+        // Send the usual style notification once, so open plugins also rebuild their text fonts.
+        if wp == SPI_SETNONCLIENTMETRICS as usize && BAR.load(Relaxed) == hwnd as isize {
+            i18n::style::broadcast();
+        }
+    }
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
         if BAR.load(Relaxed) != 0 { relook(true); }
@@ -812,11 +936,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         reload_icons();
         relook(true);
         second::invalidate();
+        fly::invalidate();
     }
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
-            min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
-            return 1;
+            return min_rect(lp as usize, hwnd) as isize; // HSHELL_GETMINRECT
         }
         // Without Explorer, nobody handles shell-level APPCOMMANDs (media keys, Calculator, Mail, etc., #572).
         if wp == HSHELL_APPCOMMAND as usize && !EXPLORER_UP.load(Relaxed) {
@@ -824,7 +948,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let w = lp as HWND;
         match wp {
-            0x8006 => FLASH.with_borrow_mut(|f| if !f.contains(&w) { f.push(w) }), // HSHELL_FLASH
+            0x8006 => {
+                FLASH.with_borrow_mut(|f| if !f.contains(&w) { f.push(w) }); // HSHELL_FLASH
+                FLASH_ON.set(true);
+                SetTimer(hwnd, FLASH_TIMER, 500, None); // blink while a window asks for attention
+            }
             4 | 0x8004 | 2 => FLASH.with_borrow_mut(|f| f.retain(|&x| x != w)), // activated (HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED), destroyed
             _ => return 0,
         }
@@ -843,6 +971,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     match msg {
+        WM_INPUT => {
+            touchpad::input(lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         msg if msg == winrust_common::fg::WM_FORCE => {
             winrust_common::fg::take_foreground(hwnd);
             return 0;
@@ -871,7 +1003,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 thumbs::hide_preview(); // another app's
                 let cx = tip_cx(&bar_layout(hwnd), h);
-                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx);
+                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx, false);
                 if h >= 1 {
                     SetTimer(hwnd, 42, 900, None);
                 }
@@ -885,26 +1017,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // an app button with windows shows their live previews (#92), anything else its tip
                 if !thumbs::show_preview(h, cx) {
                     thumbs::hide_preview();
-                    show_tip(tip_text(h), cx);
+                    show_tip(tip_text(h), cx, false);
                 }
             }
         }
         WM_TIMER if wp == 6 => {
             // the volume readout after a wheel turn, a screenshot's notice (which waits while the pointer is on it)
-            let (mut pt, mut tr): (POINT, RECT) = (zeroed(), zeroed());
-            GetCursorPos(&mut pt);
-            GetWindowRect(TIPWND.get(), &mut tr);
-            if shot::notice_on() && pt.x >= tr.left && pt.x < tr.right && pt.y >= tr.top && pt.y < tr.bottom {
-                SetTimer(hwnd, 6, 1000, None);
+            if shot::notice_on() {
+                shot::notice_tick(hwnd); // the fade line ticks, the pointer's presence holds it, the end brings the next shot up
             } else {
-                KillTimer(hwnd, 6);
-                shot::forget_notice();
-                hide_tip(hwnd);
+                let (mut pt, mut tr): (POINT, RECT) = (zeroed(), zeroed());
+                GetCursorPos(&mut pt);
+                GetWindowRect(TIPWND.get(), &mut tr);
+                if pt.x >= tr.left && pt.x < tr.right && pt.y >= tr.top && pt.y < tr.bottom {
+                    SetTimer(hwnd, 6, 1000, None);
+                } else {
+                    KillTimer(hwnd, 6);
+                    shot::forget_notice();
+                    hide_tip(hwnd);
+                }
             }
         }
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 44 => edge_watch(hwnd),
+        WM_TIMER if wp == 45 => drop_target::bring_rest(hwnd), // a drag rested on an app button: its first window comes forward
+        WM_TIMER if wp == 46 => drop_target::drag_tick(), // a drag is over the bar: its picture stays above the bar, the cancel is polled
         EXPLORER_GONE => explorer_gone(hwnd),
+        CLOSE_HOST => if wp == 0 { release_host(hwnd); } else { restore_host(); },
         WM_TIMER if wp == HOST_TIMER => host_back(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
@@ -922,9 +1061,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             refresh_lang();
         }
+        WM_TIMER if wp == FLASH_TIMER => {
+            // the flash blink: toggle the lit phase of flashing buttons and tray icons (1 s period)
+            if FLASH.with_borrow(|f| f.is_empty()) {
+                KillTimer(hwnd, FLASH_TIMER);
+            } else {
+                FLASH_ON.set(!FLASH_ON.get());
+                InvalidateRect(hwnd, null(), 0);
+                second::invalidate();
+            }
+        }
         WM_TIMER if wp == LANG_TIMER => {
             refresh_lang();
-            dnd::poll(); // a drag held over a button of an elevated bar (no drop target there) brings its window forward
+            drop_target::poll(); // a drag held over a button of an elevated bar (no drop target there) brings its window forward
         }
         LANG_READY => lang_ready(hwnd),
         WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
@@ -955,6 +1104,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WIN_EMOJI => emoji::show(),
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
+        hist::READ => hist::read_done(),
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
         ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)),
@@ -965,7 +1115,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 island::note(&n.app, &n.text);
             }
             let text = fresh.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
-            if !text.is_empty() && !fly::any_open() && show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK)) {
+            if !text.is_empty() && !fly::any_open() && show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK), false) {
                 SetTimer(hwnd, 6, 6000, None);
             }
         }
@@ -973,24 +1123,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 3 => screenshot_notice(hwnd, true), // Alt: the window in front
         SNIP if wp == 4 => upload_notice(hwnd),
         SNIP if wp == 2 => clip_notice(hwnd),
+        SNIP if wp == 5 => clip::text_notice(hwnd), // OCR of the selection: copied, or why not
+        SNIP if wp == 7 => rec_notice(hwnd),
+        SNIP if wp == 6 && rec::running() => rec::stop(), // Win+Shift+R again
         SNIP => {
             // the screen is copied as it is now: an open menu is in the picture, and the dimmed copy then covers
             // everything of ours (the desktop corner would take the selection's first click)
             mac::corner_hide();
-            clip::start();
+            clip::start(wp == 6);
         }
         VOLKEY => {
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
             KillTimer(hwnd, 2);
-            if show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I)) {
+            if show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
                 SetTimer(hwnd, 6, 1200, None);
             }
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
         WM_TIMER if wp == 8 => {
-            // window events since the last look (win_event): one refresh for the whole burst
+            // window events since the last look (win_event): one refresh for the whole burst; defer until a slide lands so
+            // EnumWindows / WM_GETICON / multi-bar repaints do not hitch the bar animation
             KillTimer(hwnd, 8);
+            if bar_sliding() {
+                WIN_DIRTY.set(true);
+                return 0;
+            }
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
@@ -999,13 +1157,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             second::follow_hidden(); // a display taken off or put back on the list in rust-settings
+            if bar_sliding() {
+                return 0;
+            }
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
             refresh_status();
             note_front();
+            argus::poll(hwnd); // an Argus readings strip is taken over, followed, or given back here
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
-                    show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
+                    show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER), false);
                 }
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window.
                 // Only that strip is repainted: a pill keeps its width, so nothing else on the bar has to move (#466)
@@ -1021,6 +1183,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if TICK.get().is_multiple_of(5) {
                 refresh_windows(); // safety net for a window event the hook did not report
             }
+            if TICK.get().is_multiple_of(30) {
+                i18n::shortcuts::reload(); // a safety net for a missed broadcast, kept off the hook thread
+            }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
             keep_in_place(hwnd);
             repaint_if_changed(hwnd, true);
@@ -1031,7 +1196,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { d.cur_x = x; if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
-                if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                if !arrange::locked() {
+                    if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                }
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
@@ -1063,7 +1230,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
             KillTimer(hwnd, 2);
-            if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I)) {
+            if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
                 SetTimer(hwnd, 6, 1200, None); // and the level shows above it for a moment
             }
             InvalidateRect(hwnd, null(), 0);
@@ -1084,13 +1251,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return 0;
                 }
             }
+            // a tray icon can be dragged to another place (#821): its click waits for the release
+            if msg == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL as i32) >= 0 && let Some(key) = tray_key(h) {
+                TRAY_DRAG.set(Some(key));
+                SetCapture(hwnd);
+                hide_tip(hwnd);
+                press(h);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             hide_tip(hwnd);
             thumbs::hide_preview();
             if h != NONE {
                 press(h);
             }
             if h == NONE && msg == WM_RBUTTONDOWN {
-                fly::context_menu(bar_click_axis(vert(), if vert() { 0 } else { bar_x_w().0 }, x, y)); // right click on an empty spot
+                fly::context_menu(bar_click_axis(vert(), if vert() { crate::barmon::top() } else { bar_x_w().0 }, x, y)); // right click on an empty spot
             } else if h >= 1 && msg == WM_RBUTTONDOWN {
                 app_menu(hwnd, h);
             } else {
@@ -1099,20 +1275,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONUP => {
+            if let Some(key) = TRAY_DRAG.take() {
+                ReleaseCapture();
+                let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                if let Some(target) = tray_key(h) {
+                    if target == key { click(h, true, false); } else { drag_shown(&key, &target); }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
-                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
-                    save_button_order();
+                    if !arrange::locked() { // "Lock the taskbar" stops the buttons from being dragged into a new order
+                        if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
+                        save_button_order();
+                    }
                 } else if button_key(target).as_ref() == Some(&drag.button) {
                     if drag.new_instance { launch_instance(drag.button); } else { click(target, true, false); }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED => { TRAY_DRAG.take(); if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
@@ -1120,10 +1306,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => {
+        WM_DPICHANGED => {
+            fly::close_now();
             liquid::refresh(hwnd);
             reset_drift_gate();
             DISPLAY_AT.set(now_ms());
+            barmon::apply();
+            let dpi = (wp & 0xffff) as u32;
+            let s = if dpi > 0 { dpi as f32 / 96.0 } else { main_bar_scale() };
+            apply_main_scale(s);
+            place(hwnd);
+        }
+        WM_DISPLAYCHANGE => {
+            fly::close_now();
+            liquid::refresh(hwnd);
+            reset_drift_gate();
+            DISPLAY_AT.set(now_ms());
+            barmon::apply(); // the chosen monitor may have come, gone or moved
+            if !apply_main_scale(main_bar_scale()) {
+                second::clear_icons();
+            }
             place(hwnd);
         }
         // the wallpaper changed: the glass shows the new one (a moment later, once it is on screen)
@@ -1135,21 +1337,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             lang::stop();
+            drop_target::uninstall(hwnd);
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
             SHAppBarMessage(ABM_REMOVE, &mut ab);
-            set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
+            let [l, t, r, b] = barmon::rect();
+            set_work_area(RECT { left: l, top: t, right: r, bottom: b }); // ours: give the strip back
             second::release();
+            release_host(hwnd);
+            argus::release(hwnd); // the readings strip goes back under its taskbar before the bar's children go down
             show_taskbar(OLD_STATE.get());
             forget_taskbar_state();
-            DestroyWindow(HOST.replace(null_mut()));
+            rec::finish(); // a recording's file does not play until it is closed
             announce(); // icons go back to explorer's tray
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+unsafe fn init_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+        SetProcessDPIAware();
+    }
+}
+
+pub(crate) unsafe fn main_bar_scale() -> f32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (0u32, 0u32);
+    let mon = barmon::hmon();
+    if !mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+        return dx as f32 / 96.0;
+    }
+    let dc = GetDC(null_mut());
+    let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+    ReleaseDC(null_mut(), dc);
+    if s > 0.0 { s } else { 1.0 }
+}
+
+pub(crate) unsafe fn apply_main_scale(s: f32) -> bool {
+    if !s.is_finite() || s <= 0.0 {
+        return false;
+    }
+    let changed = (SCALE.get() - s).abs() >= 0.001;
+    SCALE.set(s);
+    SCALE_BITS.store(s.to_bits(), Relaxed);
+    if changed {
+        reload_icons();
+    }
+    changed
 }
 
 fn main() {
@@ -1163,7 +1402,9 @@ fn main() {
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
-            set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
+            barmon::apply();
+            let [l, t, r, b] = barmon::rect();
+            set_work_area(RECT { left: l, top: t, right: r, bottom: b }); // a killed bar's reserved strip
             second::restore_work_areas();
             announce(); // a killed bar took its tray icons with it; apps re-register with explorer
             return;
@@ -1173,16 +1414,28 @@ fn main() {
             return;
         }
         if std::env::args().any(|a| a == "--shot") {
-            SetProcessDPIAware();
-            let dc = GetDC(null_mut());
-            let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+            init_dpi_awareness();
+            barmon::apply();
+            let s = main_bar_scale();
             SCALE.set(s);
             SCALE_BITS.store(s.to_bits(), Relaxed);
-            ReleaseDC(null_mut(), dc);
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
             screenshot();
+            return;
+        }
+        // `topbar --clip [video]`: the clipper of Win+Shift+S without a bar, until it and a recording it started are done
+        if std::env::args().any(|a| a == "--clip") {
+            SetProcessDPIAware();
+            winrust_common::style::load_private_fonts();
+            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+            clip::run(std::env::args().any(|a| a == "video"));
+            while rec::running() {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
             return;
         }
         // `topbar --preview quick|wifi|start|menu|month|settings`: one flyout (or the settings window) on its own (no bar, no hooks),
@@ -1194,12 +1447,11 @@ fn main() {
             return;
         }
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
-            SetProcessDPIAware();
-            let dc = GetDC(null_mut());
-            let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+            init_dpi_awareness();
+            barmon::apply();
+            let s = main_bar_scale();
             SCALE.set(s);
             SCALE_BITS.store(s.to_bits(), Relaxed);
-            ReleaseDC(null_mut(), dc);
             let catalog = (p == "start").then(|| thread::Builder::new().spawn(fly::load_apps));
             winrust_common::style::load_private_fonts();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
@@ -1241,17 +1493,17 @@ fn main() {
                     fly::MItem::new(t!("Завершить процесс", "End process", ja: "プロセスを終了", pt: "Finalizar processo", zh: "结束进程", es: "Finalizar proceso", de: "Prozess beenden", fr: "Terminer le processus", tr: "İşlemi sonlandır", tw: "結束處理程序")).danger(),
                 ];
                 let sub = tf!("Запущено · {}", "Running · {}", ja: "実行中 · {}", pt: "Em execução · {}", zh: "运行中 · {}", es: "En ejecución · {}", de: "Aktiv · {}", fr: "En cours · {}", tr: "Çalışıyor · {}", tw: "執行中 · {}", windows_ru(3));
-                fly::menu(GetSystemMetrics(SM_CXSCREEN) / 2, Some((null_mut(), "\u{E8A5}", "Notepad".into(), sub)), items, |_| {});
+                fly::menu(barmon::width() / 2, Some((null_mut(), "\u{E8A5}", "Notepad".into(), sub)), items, |_| {});
                 fly::menu_closer(|_| {});
             } else if p == "month" {
-                fly::toggle_month(GetSystemMetrics(SM_CXSCREEN) / 2, sc(40));
+                fly::toggle_month(barmon::left() + barmon::width() / 2, barmon::top() + sc(40));
             } else if p == "start" {
                 fly::preview_start(catalog.and_then(|r| r.ok()));
                 if let Ok(q) = std::env::var("OXID_PREVIEW_TYPE") {
                     fly::preview_type(&q); // as if this had been typed into the search
                 }
             } else {
-                fly::toggle(if p == "wifi" { fly::Kind::Wifi } else { fly::Kind::Quick });
+                fly::toggle(match p.as_str() { "wifi" => fly::Kind::Wifi, "bt" => fly::Kind::Bt, _ => fly::Kind::Quick });
             }
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1321,12 +1573,11 @@ fn main() {
         winrust_common::style::load_private_fonts(); // Inter for the macOS style, when it ships next to the exe
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
-        SetProcessDPIAware();
-        let dc = GetDC(null_mut());
-        let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+        init_dpi_awareness();
+        barmon::apply(); // the monitor chosen for the main bar (default: the primary one)
+        let s = main_bar_scale();
         SCALE.set(s);
         SCALE_BITS.store(s.to_bits(), Relaxed);
-        ReleaseDC(null_mut(), dc);
         thread::spawn(fly::load_apps); // overlap the shortcut scan with reading tray preferences and pins
         // our own list once the user moved an icon; before that, what Windows 11 shows on its taskbar
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()).or_else(windows_promoted));
@@ -1338,13 +1589,14 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        let [bx, by, br, _] = barmon::rect();
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, bx, by, br - bx, bar_h(), null_mut(), null_mut(), hi, null());
         create_host();
         // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (appbar callbacks).
         ChangeWindowMessageFilterEx(hwnd, SH_MSG.get(), MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
-        dnd::register(hwnd, false);
+        drop_target::install(hwnd); // OLE drops: a file on an app's button opens with it; WM_DROPFILES stays as well
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         let fc = wide("topbar_trayfly");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(fly_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: fc.as_ptr(), ..zeroed() });
@@ -1381,6 +1633,8 @@ fn main() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
         BAR.store(hwnd as isize, Relaxed);
+        touchpad::listen(hwnd); // three-finger swipe down: Explorer's own does nothing while its taskbar is hidden
+        i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not
         shared::let_users_write();
         hist::init(hwnd);
         island::update(); // the Dynamic Island, when it is switched on
@@ -1395,6 +1649,15 @@ fn main() {
         for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
+        i18n::shortcuts::reload();
+        let legacy_shot = opt(Opt::ShotKey);
+        if legacy_shot != 0 {
+            if i18n::shortcuts::get(i18n::shortcuts::Action::BarScreenshot) == i18n::shortcuts::Action::BarScreenshot.default() {
+                let _ = i18n::shortcuts::set(i18n::shortcuts::Action::BarScreenshot, shotcfg::to_shortcut(legacy_shot));
+            }
+            set_opt(Opt::ShotKey, 0);
+        }
+        snip::watch_external_capture();
         thread::spawn(|| {
             // every key waits for this thread: a game using all cores must not delay it (#308)
             windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
@@ -1405,13 +1668,15 @@ fn main() {
             SetTimer(null_mut(), 0, 30_000, None);
             let mut m: MSG = zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-                if m.message == WM_TIMER && !REMOTE_FG.load(Relaxed) {
-                    let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
-                    if !new.is_null() {
-                        if !hook.is_null() {
-                            UnhookWindowsHookEx(hook);
+                if m.message == WM_TIMER {
+                    if !REMOTE_FG.load(Relaxed) {
+                        let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                        if !new.is_null() {
+                            if !hook.is_null() {
+                                UnhookWindowsHookEx(hook);
+                            }
+                            hook = new;
                         }
-                        hook = new;
                     }
                 }
             }
@@ -1805,14 +2070,18 @@ mod tests {
     fn borderless_games_count_as_fullscreen() {
         use super::{RECT, covers_monitor};
         let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        assert!(covers_monitor(m, m, false, false)); // plain borderless / exclusive fullscreen
-        assert!(covers_monitor(m, m, true, false)); // borderless window that kept its caption style
+        assert!(covers_monitor(m, m, false, false, || None)); // plain borderless / exclusive fullscreen
+        assert!(covers_monitor(m, m, true, false, || None)); // borderless window that kept its caption style
         // Minecraft (SDL_app): caption style, not maximized, sized one pixel past the monitor — still fullscreen
-        assert!(covers_monitor(RECT { left: 0, top: 0, right: 1921, bottom: 1080 }, m, true, false));
-        assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, true)); // framed maximized window (#88)
-        assert!(!covers_monitor(m, m, true, true)); // a maximized window is never a game
-        assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, false)); // same, IsZoomed false (#237)
-        assert!(!covers_monitor(RECT { left: 0, top: 0, right: 1920, bottom: 1032 }, m, false, false)); // leaves the bar's strip
+        assert!(covers_monitor(RECT { left: 0, top: 0, right: 1921, bottom: 1080 }, m, true, false, || None));
+        assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, true, || None)); // framed maximized window (#88)
+        let framed_game = RECT { left: -8, top: -31, right: 1928, bottom: 1088 };
+        assert!(covers_monitor(framed_game, m, true, false, || Some(m)));
+        assert!(!covers_monitor(framed_game, m, true, false, || Some(RECT { bottom: 1032, ..m })));
+        assert!(!covers_monitor(framed_game, m, true, true, || Some(m)));
+        assert!(!covers_monitor(m, m, true, true, || None)); // a maximized window is never a game
+        assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, false, || None)); // same, IsZoomed false (#237)
+        assert!(!covers_monitor(RECT { left: 0, top: 0, right: 1920, bottom: 1032 }, m, false, false, || None)); // leaves the bar's strip
     }
 
     #[test]

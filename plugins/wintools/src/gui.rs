@@ -92,20 +92,72 @@ pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, sty
     }
 }
 
+/// (tool, Russian name, English name); the position + 1 is the icon resource id (app.rc).
+const TOOLS: [(&str, &str, &str); 8] = [
+    ("notepad", "Блокнот WinRust", "WinRust Notepad"),
+    ("calc", "Калькулятор WinRust", "WinRust Calculator"),
+    ("regedit", "Редактор реестра WinRust", "WinRust Registry Editor"),
+    ("events", "Просмотр событий WinRust", "WinRust Event Viewer"),
+    ("devices", "Диспетчер устройств WinRust", "WinRust Device Manager"),
+    ("disks", "Управление дисками WinRust", "WinRust Disk Management"),
+    ("player", "Плеер WinRust", "WinRust Player"),
+    ("notify", "Уведомления WinRust", "WinRust Notifications"),
+];
+
+/// Sets a text property of a window's property store (PKEY_AppUserModel_* ids: 3 icon, 4 name, 5 app id).
+unsafe fn set_prop(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, pid: u32, text: &str) {
+    let key = windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid };
+    let pv = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(text);
+    let _ = unsafe { store.SetValue(&key, &pv) };
+}
+
+fn store(h: HWND) -> Option<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore> {
+    use windows::Win32::{Foundation::HWND as WHWND, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}};
+    unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(WHWND(h)).ok() }
+}
+
+/// The taskbar shows this window as its own app (AppUserModelID, name, icon), not as wintools.exe.
+fn set_identity(h: HWND) {
+    let id = ICON.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(&(tool, ru, en)) = TOOLS.get(id.wrapping_sub(1)) else { return };
+    let name = winrust_common::tables::extra(en, winrust_common::t!(ru, en));
+    if let Some(s) = store(h) {
+        unsafe {
+            set_prop(&s, 5, &format!("WinRust.{tool}"));
+            set_prop(&s, 4, name);
+            let _ = s.Commit();
+        }
+    }
+}
+
+/// PKEY_AppUserModel_RelaunchIconResource: the tool's own icon for the taskbar, also after a style change.
+fn set_relaunch_icon(h: HWND, id: u16) {
+    let Some(exe) = std::env::current_exe().ok() else { return };
+    if let Some(s) = store(h) {
+        unsafe {
+            set_prop(&s, 3, &format!("{},-{}", exe.display(), winrust_common::icons::resource(id)));
+            let _ = s.Commit();
+        }
+    }
+}
+
 /// The tool's icon in the current style (at creation and on a style change).
 pub fn apply_icon(h: HWND) {
-    winrust_common::icons::apply(h, ICON.load(std::sync::atomic::Ordering::Relaxed) as u16);
+    let id = ICON.load(std::sync::atomic::Ordering::Relaxed) as u16;
+    winrust_common::icons::apply(h, id);
+    set_relaunch_icon(h, id);
 }
 
 /// Shows the window and pumps messages. `keys`: (Ctrl held, virtual key, command id) sent to the window as WM_COMMAND.
 pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
+    set_identity(main);
     theme::attach(main);
     crate::anim::open(main);
     unsafe {
         ShowWindow(main, SW_SHOW);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0; // AltGr is Ctrl+Alt: it types letters
             if m.message == WM_KEYDOWN && GetAncestor(m.hwnd, GA_ROOT) == main {
                 if let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == m.wParam) {
                     send(main, WM_COMMAND, k.2, 0);
@@ -237,6 +289,8 @@ fn file_dialog(owner: HWND, save: bool, initial: &str, filter: &str) -> Option<s
     for (d, s) in buf.iter_mut().zip(initial.encode_utf16().take(32000)) {
         *d = s;
     }
+    // the first filter's extension, added when the typed name has none (else "notes" saves with no .txt)
+    let def_ext = filter.split('|').next().and_then(|p| p.strip_prefix("*.")).filter(|e| !e.is_empty() && *e != "*").map(w);
     let filter = w(&filter.replace('|', "\0"));
     let mut o: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -244,6 +298,7 @@ fn file_dialog(owner: HWND, save: bool, initial: &str, filter: &str) -> Option<s
     o.lpstrFilter = filter.as_ptr();
     o.lpstrFile = buf.as_mut_ptr();
     o.nMaxFile = buf.len() as u32;
+    o.lpstrDefExt = def_ext.as_ref().map_or(std::ptr::null(), |e| e.as_ptr());
     o.Flags = OFN_NOCHANGEDIR | OFN_HIDEREADONLY | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
     let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } } != 0;
     ok.then(|| from_w(&buf).into())
@@ -280,7 +335,7 @@ pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
     let edit = ctl(h, "EDIT", initial, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 100);
     send(edit, EM_SETLIMITTEXT, 0x10000, 0);
     let ok = ctl(h, "BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, IDOK as usize);
-    let no = ctl(h, "BUTTON", winrust_common::t!("Отмена", "Cancel"), WS_TABSTOP, 0, IDCANCEL as usize);
+    let no = ctl(h, "BUTTON", winrust_common::t!("Отмена", "Cancel", tw: "取消"), WS_TABSTOP, 0, IDCANCEL as usize);
     let (cx, cy) = client(h);
     place(edit, px(12), px(16), cx - px(24), px(24));
     place(ok, cx - px(196), cy - px(40), px(90), px(28));

@@ -106,12 +106,17 @@ pub fn auto_loop() {
         }
         let mut fg = 0u32;
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut fg) };
-        if let Some(c) = changed.remove(&fg) {
-            restore(fg, c); // brought to the front: full speed again
-        }
         let me = std::process::id();
         let procs = processes();
         let front = procs.iter().find(|p| p.0 == fg).map(|p| p.1.clone()).unwrap_or_default();
+        // brought to the front: full speed again, for all of its processes (a browser's tabs are many)
+        for (pid, name) in &procs {
+            if *name == front {
+                if let Some(c) = changed.remove(pid) {
+                    restore(*pid, c);
+                }
+            }
+        }
         let mut seen = HashMap::new();
         for (pid, name) in procs {
             if pid <= 4 || pid == me || pid == fg || exempt(&name, &front) {

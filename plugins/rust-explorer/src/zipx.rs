@@ -661,6 +661,9 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                     return Err(bad("stored block length"));
                 }
                 b.bytes(len, &mut out)?;
+                if out.len() >= FLUSH_AT {
+                    flush(&mut out, w, false)?;
+                }
             }
             t @ (1 | 2) => {
                 let dynamic;
@@ -1070,6 +1073,10 @@ fn read_at<F: Read + Seek>(f: &mut F, pos: u64, n: usize) -> io::Result<Vec<u8>>
 }
 
 fn central_directory<F: Read + Seek>(f: &mut F) -> io::Result<Vec<Entry>> {
+    #[cfg(windows)]
+    let code_page = unsafe { windows_sys::Win32::Globalization::GetACP() };
+    #[cfg(not(windows))]
+    let code_page = 0;
     let end = f.seek(SeekFrom::End(0))?;
     let tail_len = end.min(22 + 65535);
     let tail = read_at(f, end - tail_len, tail_len as usize)?;
@@ -1101,7 +1108,7 @@ fn central_directory<F: Read + Seek>(f: &mut F) -> io::Result<Vec<Entry>> {
             return Err(bad("broken central directory"));
         }
         let mut e = Entry {
-            name: decode_name(&cd[i + 46..i + 46 + nl], flags),
+            name: decode_name(&cd[i + 46..i + 46 + nl], flags, code_page),
             time: (u16_at(&cd, i + 12), u16_at(&cd, i + 14)),
             method,
             flags,
@@ -1135,12 +1142,29 @@ fn central_directory<F: Read + Seek>(f: &mut F) -> io::Result<Vec<Entry>> {
 
 const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
 
-/// UTF-8 when the flag says so or the bytes are valid UTF-8; otherwise the old DOS code page 437.
-fn decode_name(b: &[u8], flags: u16) -> String {
+/// Preserve UTF-8 first. Chinese Windows tools can write unflagged CP936 names;
+/// try it strictly only on a CP936 system, then retain the ZIP CP437 fallback.
+fn decode_name(b: &[u8], flags: u16, code_page: u32) -> String {
+    #[cfg(not(windows))]
+    let _ = code_page;
     match std::str::from_utf8(b) {
         Ok(s) => s.to_string(),
         Err(_) if flags & 0x800 != 0 => String::from_utf8_lossy(b).into_owned(),
         Err(_) => {
+            #[cfg(windows)]
+            if code_page == 936 {
+                use windows_sys::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+                // Each input byte contributes at most one UTF-16 unit in CP936.
+                let mut wide = vec![0u16; b.len()];
+                if let Ok(len) = i32::try_from(b.len()) {
+                    let written = unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, b.as_ptr(), len, wide.as_mut_ptr(), len) };
+                    if written > 0 {
+                        if let Ok(name) = String::from_utf16(&wide[..written as usize]) {
+                            return name;
+                        }
+                    }
+                }
+            }
             let high: Vec<char> = CP437_HIGH.chars().collect();
             b.iter().map(|&c| if c < 0x80 { c as char } else { high[c as usize - 0x80] }).collect()
         }
@@ -1258,23 +1282,26 @@ pub fn extract(archive: &Path, out: &Path, total: impl FnOnce(u64), step: impl F
 
 /// Where an entry lands when `names` (files or folders, '/' separated) are taken out: under its own name, with the path
 /// above the selected item cut off. None = not selected.
-fn pick_rel(names: &[String], n: &str) -> Option<String> {
-    let n = n.replace('\\', "/");
-    let n = n.trim_start_matches('/');
-    names.iter().find_map(|sel| {
-        let sel = sel.trim_matches('/');
-        let cut = sel.rfind('/').map_or(0, |i| i + 1);
-        (n.trim_end_matches('/') == sel || n.starts_with(&format!("{sel}/"))).then(|| n[cut..].to_string())
-    })
+fn picker(names: &[String]) -> impl Fn(&str) -> Option<String> + '_ {
+    let chosen: std::collections::HashSet<&str> = names.iter().map(|s| s.trim_matches('/')).collect();
+    move |n: &str| {
+        let n = n.replace('\\', "/");
+        let n = n.trim_start_matches('/');
+        let entry = n.trim_end_matches('/');
+        // the entry itself or a folder above it was chosen: look up each of its prefixes
+        let end = entry.match_indices('/').map(|(i, _)| i).chain([entry.len()]).find(|&end| chosen.contains(&entry[..end]))?;
+        Some(n[entry[..end].rfind('/').map_or(0, |i| i + 1)..].to_string())
+    }
 }
 
 /// Only the entries under the given archive paths (files or folders, '/' separated): each lands in `out` under its own name,
 /// with the path above it cut off. Used to take a few things out of an archive that is browsed like a folder.
-pub fn extract_some(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), step: impl FnMut(u64) -> bool) -> Result<(), String> {
-    extract_where(archive, out, |n| pick_rel(names, n), total, step)
+/// Progress: `total` gets the unpacked size once, `step` every chunk (false cancels).
+pub fn extract_some_with(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), step: impl FnMut(u64) -> bool) -> Result<(), String> {
+    extract_where(archive, out, picker(names), total, step)
 }
 
-/// One thing that `extract_some` would write, without writing it: `rel` is where it lands ('/' separated), `entry` the
+/// One thing that `extract_some_with` would write, without writing it: `rel` is where it lands ('/' separated), `entry` the
 /// archive entry holding a file's data (None for a folder).
 pub struct Picked {
     pub rel: String,
@@ -1288,8 +1315,9 @@ pub struct Picked {
 /// file's path are listed too, so a target can make them.
 pub fn pick_some(archive: &Path, names: &[String]) -> Result<Vec<Picked>, String> {
     let mut m: std::collections::BTreeMap<String, Picked> = Default::default();
+    let pick = picker(names);
     for e in directory(archive)?.iter() {
-        let Some(rel) = pick_rel(names, &e.name) else { continue };
+        let Some(rel) = pick(&e.name) else { continue };
         let Some(p) = safe_path(Path::new(""), &rel)? else { continue };
         let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
         for i in 1..parts.len() {
@@ -1390,6 +1418,11 @@ fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<Strin
         if let Some(d) = path.parent() {
             fs::create_dir_all(d).map_err(ctx)?;
         }
+        // entries that differ only in case (or repeat) must not overwrite each other
+        let path = match (path.parent(), path.file_name()) {
+            (Some(d), Some(n)) if path.is_file() => crate::jobs::free_name(d, &n.to_string_lossy(), false),
+            _ => path,
+        };
         let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&path).map_err(ctx)?);
         let file = decode(&mut f, &e, &mut w, &mut step).and_then(|_| w.into_inner().map_err(|x| ctx(x.into_error())));
         let file = file.inspect_err(|_| _ = fs::remove_file(&path))?;
@@ -1554,6 +1587,29 @@ mod tests {
     }
 
     #[test]
+    fn stored_blocks_flush_and_cancel_mid_stream() {
+        let n = noise(2_000_000);
+        let z = deflate(&n);
+        let (mut back, mut calls) = (Vec::new(), 0usize);
+        let (crc, total) = inflate(&z[..], &mut back, &mut |_| {
+            calls += 1;
+            true
+        }).unwrap();
+        assert_eq!(back, n);
+        assert_eq!(total, n.len() as u64);
+        assert_eq!(crc, crc32(0, &n));
+        assert!(calls >= 2, "expected mid-stream flushes for stored blocks, got {calls}");
+
+        let mut seen = 0u64;
+        let err = inflate(&z[..], &mut io::sink(), &mut |chunk| {
+            seen += chunk;
+            false
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(seen > 0 && seen < n.len() as u64, "expected early cancel, saw {seen} bytes");
+    }
+
+    #[test]
     fn zip64_fields_with_a_small_limit() {
         let d = tmp("z64");
         fs::write(d.join("a.txt"), sample(5000, 21)).unwrap();
@@ -1598,12 +1654,26 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+
+
+    #[cfg(windows)]
+    #[test]
+    fn unflagged_gbk_names_on_chinese_windows() {
+        let gbk = b"\xd7\xee\xd0\xc2\xb0\xe6.txt";
+        assert_eq!(decode_name(gbk, 0, 936), "\u{6700}\u{65b0}\u{7248}.txt");
+        assert_eq!(decode_name(gbk, 0, 1252), "\u{256b}\u{3b5}\u{2568}\u{252c}\u{2591}\u{b5}.txt");
+        assert_eq!(decode_name(b"caf\x82.txt", 0, 936), "caf\u{e9}.txt");
+        assert_eq!(decode_name("\u{6700}\u{65b0}\u{7248}.txt".as_bytes(), 0x800, 936), "\u{6700}\u{65b0}\u{7248}.txt");
+        assert_eq!(decode_name("\u{e9}.txt".as_bytes(), 0, 936), "\u{e9}.txt");
+        assert_eq!(decode_name(b"caf\x82.txt", 0x800, 936), "caf\u{fffd}.txt");
+    }
+
     #[test]
     fn old_dos_names_and_cancel() {
         assert_eq!(CP437_HIGH.chars().count(), 128);
-        assert_eq!(decode_name(&[0x82, b'a', 0x94], 0), "éaö");
-        assert_eq!(decode_name("é.txt".as_bytes(), 0), "é.txt");
-        assert_eq!(decode_name(&[b'a', 0xFF], 0x800), "a\u{FFFD}");
+        assert_eq!(decode_name(&[0x82, b'a', 0x94], 0, 0), "éaö");
+        assert_eq!(decode_name("é.txt".as_bytes(), 0, 0), "é.txt");
+        assert_eq!(decode_name(&[b'a', 0xFF], 0x800, 0), "a\u{FFFD}");
         let d = tmp("cancel");
         fs::write(d.join("a.txt"), sample(3_000_000, 31)).unwrap();
         let mut w = Writer::new(fs::File::create(d.join("o.zip")).unwrap());
@@ -1640,8 +1710,8 @@ mod tests {
         assert!(names("nope").is_empty());
         assert_eq!(list_dir(&z, "dir/sub").unwrap()[0].size, 1 + 1);
         // taking things out: a file, and (as another selection) a folder with what is in it, each under its own name
-        extract_some(&z, &["dir/sub/deep.txt".to_string()], &d.join("o1"), |_| {}, |_| true).unwrap();
-        extract_some(&z, &["dir".to_string(), "top.txt".to_string()], &d.join("o2"), |_| {}, |_| true).unwrap();
+        extract_some_with(&z, &["dir/sub/deep.txt".to_string()], &d.join("o1"), |_| {}, |_| true).unwrap();
+        extract_some_with(&z, &["dir".to_string(), "top.txt".to_string()], &d.join("o2"), |_| {}, |_| true).unwrap();
         assert_eq!(fs::read_to_string(d.join("o1/deep.txt")).unwrap(), "BB");
         assert_eq!(fs::read_to_string(d.join("o2/dir/sub/deep.txt")).unwrap(), "BB");
         assert!(d.join("o2/dir/mid.txt").is_file() && d.join("o2/top.txt").is_file() && !d.join("o2/empty").exists());
