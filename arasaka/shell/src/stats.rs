@@ -321,7 +321,7 @@ impl Stats {
         let due = (disks || net) && !self.disks_at.is_some_and(|t| t.elapsed().as_secs() < DISK_SECONDS.0) || disks && !whole;
         if due && std::sync::Arc::strong_count(&self.disks_next) == 1 {
             let now = std::time::Instant::now();
-            let spun = !whole || !self.spun_at.is_some_and(|t| (now - t).as_secs() < DISK_SECONDS.1);
+            let spun = !self.spun_at.is_some_and(|t| (now - t).as_secs() < DISK_SECONDS.1);
             self.disks_at = Some(now);
             if disks && spun {
                 self.spun_at = Some(now);
@@ -418,6 +418,17 @@ mod tests {
             assert!(since.elapsed().as_secs() < 10, "still listed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_volume_that_comes_does_not_wake_the_sleeping_drives() {
+        let mut s = Stats::new();
+        let read = std::time::Instant::now();
+        (s.drives, s.listed) = (vec![('?', "?: HDD".into(), true)], None);
+        (s.disks, s.disks_at, s.spun_at) = (read_disks(&s.drives, &[], true), Some(read), Some(read));
+        s.disks(true, false);
+        assert!(s.listed.is_some() && s.disks_at != Some(read), "the list is read again");
+        assert_eq!(s.spun_at, Some(read), "not the turn of the drives that spin");
     }
 
     #[test]
