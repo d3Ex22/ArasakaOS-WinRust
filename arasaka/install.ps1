@@ -239,6 +239,13 @@ function Stop-Ours {
     Stop-Exe ($exes | Where-Object { $_ -ne 'rust-explorer.exe' } | ForEach-Object { $_ -replace '\.exe$' }) $dir
 }
 
+# ShellAppRuntime stands in for Explorer: left running, it keeps the shell window and Explorer shows no desktop
+function Start-Explorer {
+    if (Get-Process explorer -ErrorAction SilentlyContinue) { return }
+    Get-Process ShellAppRuntime -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    Start-Process explorer.exe
+}
+
 if ($Remove) {
     Unregister-ScheduledTask rs-overlay -Confirm:$false -ErrorAction SilentlyContinue
     $restart = (Get-ItemProperty $switch -ErrorAction SilentlyContinue).AutoRestartShell
@@ -250,7 +257,7 @@ if ($Remove) {
     Stop-Ours
     # left behind, it would make WinRust's own reshell take this machine for ArasakaOS
     Remove-Item (Join-Path $dir 'arasaka-shell.exe') -Force -ErrorAction SilentlyContinue
-    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+    Start-Explorer
     "removed: Explorer is the shell again"
     exit
 }
@@ -283,7 +290,7 @@ try {
 } finally {
     # the shell was stopped above: whatever happened, the session gets one again, Explorer when ours is missing
     if (-not (Test-Path (Join-Path $dir 'rs-shell.exe'))) {
-        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+        Start-Explorer
     } else {
         # within a session, beside whatever runs: the shell mode would start the autostart programs a second time
         Start-Process (Join-Path $dir 'rs-shell.exe') '--overlay'

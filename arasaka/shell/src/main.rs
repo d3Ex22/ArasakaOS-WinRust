@@ -4210,6 +4210,29 @@ impl App {
         self.frames.module = self.module_on();
     }
 
+    /// Everything drawn once, as the shell starts, and its boot scene set going.
+    fn first_draw(&mut self) -> Result<()> {
+        self.refresh()?;
+        for w in &self.wins {
+            self.paint(w)?;
+        }
+        self.desk.paint(&self.gpu)?;
+        // the bars that hide are not part of the scene
+        let bars = if self.autohide { Vec::new() } else { self.bars() };
+        self.desk.boot(&self.gpu, &bars)?;
+        arm_motion(&self.desk);
+        if self.autohide {
+            for w in &self.wins {
+                unsafe {
+                    let _ = ShowWindow(w.hwnd, SW_HIDE);
+                }
+            }
+        } else if config::animation("boot") {
+            self.boot_bars()?;
+        }
+        Ok(())
+    }
+
     /// The watcher that died is started again, looked for now and then: not during a game.
     fn keep_watcher(&mut self) {
         if self.hub.as_mut().is_some_and(|h| h.due())
@@ -5147,13 +5170,14 @@ fn main() -> Result<()> {
     let read = status::start(host_hwnd);
     let st = if bench::on() { bench::STATUS } else { read };
     let kept = Kept { st, bin: sizes::first_bin(host_hwnd, WM_BIN), covers: Vec::new(), scanner: apps::Scanner::default(), order: Vec::new(), frames: frames::Frames::default(), stats: stats::Stats::new(), locked: session_locked(), dark: false };
-    let mut app = build(kept, shown).inspect_err(|e| {
-        // the card went again as the shell started, as during a driver's update: rs-shell would start it
-        // over and over with no desktop up
+    // the card went again as the shell started, as during a driver's update: rs-shell would start it over and over with no
+    // desktop up
+    let softer = |e: &windows::core::Error| {
         if live && device_lost(e) {
             restart_with(true);
         }
-    })?;
+    };
+    let mut app = build(kept, shown).inspect_err(softer)?;
     if let Some(dir) = snapshot_dir {
         snapshot(&mut app, &dir)?;
         // the thread's cached brushes would be the last to let go of the graphics device, as the process ends: Direct2D
@@ -5164,24 +5188,7 @@ fn main() -> Result<()> {
     if let Some((dir, slot)) = film {
         return bench::shoot(app, &dir, slot);
     }
-    app.refresh()?;
-    for w in &app.wins {
-        app.paint(w)?;
-    }
-    app.desk.paint(&app.gpu)?;
-    // the bars that hide are not part of the scene
-    let bars = if app.autohide { Vec::new() } else { app.bars() };
-    app.desk.boot(&app.gpu, &bars)?;
-    arm_motion(&app.desk);
-    if app.autohide {
-        for w in &app.wins {
-            unsafe {
-                let _ = ShowWindow(w.hwnd, SW_HIDE);
-            }
-        }
-    } else if config::animation("boot") {
-        app.boot_bars()?;
-    }
+    app.first_draw().inspect_err(softer)?;
     unsafe {
         SetTimer(Some(host_hwnd), desk::T_NEON, NEON_FIRST_MS, None);
         SetTimer(Some(host_hwnd), desk::T_SURGE, SURGE_FIRST_MS, None);
