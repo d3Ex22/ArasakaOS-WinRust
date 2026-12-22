@@ -15,10 +15,11 @@ fn rs_files(dir: &Path) -> Vec<PathBuf> {
 
 /// The modules that draw nothing: binary formats (zip, `$I`, SMBIOS, DXGI, ETW), system queries and units. Their
 /// numbers are offsets, sizes and API values, not design.
-const NOT_DRAWING: [&str; 30] = [
+const NOT_DRAWING: [&str; 31] = [
     "arasaka/shell/src/cpu_temp.rs",
     "arasaka/shell/src/nvidia.rs",
     "arasaka/shell/src/park.rs",
+    "arasaka/shell/src/winmenu.rs",
     "plugins/rust-explorer/src/zipx.rs",
     "plugins/rust-explorer/src/mount.rs",
     "plugins/rust-explorer/src/ns.rs",
@@ -237,7 +238,7 @@ fn every_token_has_a_reader() {
     let mut src = String::new();
     for d in ["common/src", "arasaka/shell/src", "arasaka/ui/src"] {
         for p in rs_files(&r.join(d)) {
-            let text = fs::read_to_string(&p).unwrap();
+            let text = fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
             // the table declares the tokens: a reader is anything else
             let text = match (text.find("tokens! {"), p.ends_with("theme.rs")) {
                 (Some(a), true) => format!("{}{}", &text[..a], &text[a + text[a..].find("\n}\n").unwrap()..]),

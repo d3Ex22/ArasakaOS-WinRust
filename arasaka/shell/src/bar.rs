@@ -752,6 +752,15 @@ impl Anchor {
         }
     }
 
+    /// Where the menu standing at `old` goes when rows make it `w` x `h`, those it had staying where they are: the new
+    /// ones above them, or under them (false) where the screen leaves no room above.
+    pub fn grown(old: RECT, (w, h): (i32, i32), screen: RECT, margin: i32) -> ((i32, i32), bool) {
+        let x = old.left.min(screen.right - margin - w).max(screen.left + margin);
+        let (up, top) = (old.bottom - h, screen.top + margin);
+        let above = up >= top || old.top + h > screen.bottom - margin;
+        ((x, if above { up.max(top) } else { old.top }), above)
+    }
+
     /// The point along the bar the popup belongs to.
     fn aim(&self) -> i32 {
         let (b0, b1) = ends(self.side, self.bar);
@@ -830,6 +839,12 @@ impl Menu {
         let mut m = Self { look, d, skin: k, title, rows, off: Vec::new(), hover: None, w: (inner + l.px(2.0 * d.inset)).max(l.px(d.width_min)), h: 0.0, at: (0.0, 0.0) };
         m.h = m.top() + m.rows.len() as f32 * (m.row_h() + l.px(d.row_gap)) - l.px(d.row_gap) + l.px(d.inset);
         Ok(m)
+    }
+
+    /// How many rows of its kind a menu `h` tall holds.
+    pub fn holds(&self, h: f32) -> usize {
+        let gap = self.look.px(self.d.row_gap);
+        ((h - self.top() - self.look.px(self.d.inset) + gap) / (self.row_h() + gap)).max(0.0) as usize
     }
 
     fn row_h(&self) -> f32 {
@@ -1012,6 +1027,16 @@ mod tests {
         assert_eq!(band(Side::Right, s, 70, RECT { left: 1790, right: 1910, ..dock }).left, 1790);
         assert_eq!(band(Side::Left, s, 0, dock).right, 0);
         assert_eq!(band(Side::Bottom, s, 70, RECT { left: 600, top: 900, right: 1300, bottom: 1070 }).top, 1010);
+    }
+
+    #[test]
+    fn a_growing_menu_keeps_its_rows_in_place() {
+        let s = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let at = |left, top| RECT { left, top, right: left + 200, bottom: top + 180 };
+        assert_eq!(Anchor::grown(at(600, 700), (240, 400), s, 8), ((600, 480), true));
+        assert_eq!(Anchor::grown(at(600, 20), (240, 400), s, 8), ((600, 20), false), "no room above");
+        assert_eq!(Anchor::grown(at(1712, 700), (240, 400), s, 8).0, (1672, 480), "kept inside the screen");
+        assert_eq!(Anchor::grown(at(600, 700), (240, 1064), s, 8), ((600, 8), true), "as tall as the screen");
     }
 
     #[test]

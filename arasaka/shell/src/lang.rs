@@ -22,7 +22,7 @@ fn french() -> bool {
 }
 
 /// Removes the menu accelerators Windows marks with `&`; `&&` is a real ampersand.
-fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
@@ -284,6 +284,8 @@ pub const NO_RESULTS: Tr = ("", "No results", "Aucun résultat");
 pub const WALLPAPER: Tr = ("", "Next wallpaper", "Fond d'écran suivant");
 pub const DISPLAY_SETTINGS: Tr = ("", "Display settings", "Paramètres d'affichage");
 pub const PERSONALIZE: Tr = ("", "Personalize", "Personnaliser");
+pub const PASTE: Tr = ("", "Paste", "Coller");
+pub const MORE: Tr = ("", "More", "Plus");
 pub const CONFIRM_SHORT: Tr = ("", "Confirm", "Confirmer");
 pub const PEAK: Tr = ("", "peak", "pic");
 pub const HIDE_ENTRY: Tr = ("", "Remove from menu", "Retirer du menu");

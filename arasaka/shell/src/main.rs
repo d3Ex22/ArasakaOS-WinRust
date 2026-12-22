@@ -46,6 +46,7 @@ mod tray;
 mod wall;
 mod widgets;
 mod wifi;
+mod winmenu;
 mod wipe;
 
 use pace::{KillTimer, SetTimer};
@@ -57,6 +58,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::PathBuf,
+    rc::Rc,
     sync::atomic::{AtomicBool, AtomicIsize, Ordering::{Relaxed, SeqCst}},
 };
 use windows::{
@@ -182,6 +184,8 @@ struct App {
     menu_win: HWND,
     menu_surface: Surface,
     menu: Option<OpenMenu>,
+    /// Windows' rows of the desktop's menu as last listed: the next one opens with them.
+    windows_rows: Rc<Vec<winmenu::Row>>,
     /// Start or Win+X is opening in place of the other: the bars they stand on stay out meanwhile.
     reopening: bool,
     hook: Option<HHOOK>,
@@ -477,6 +481,11 @@ enum Op {
     /// WinRust's settings window, in the style it sets.
     Look,
     NextWall,
+    /// A row of Windows' desktop menu, by its place in the open menu's list: its submenu, or what it does.
+    Windows(usize),
+    /// The rows of Windows' desktop menu under one of them that the menu before had no room for.
+    MoreWindows(Option<usize>, usize),
+    Paste,
 }
 
 /// The Win+X menu of Windows, with its shutdown submenu laid out flat at the end.
@@ -504,7 +513,7 @@ const START_MENU: &[(lang::Tr, bool, Op)] = &[
     (lang::SHUT_DOWN, true, Op::Run("shutdown.exe", "/s /hybrid /t 0")),
 ];
 
-/// A right click on the desktop itself, off the rail: Explorer, which offered one, never runs.
+/// A right click on the desktop itself, off the rail, after the rows Windows and the apps add to it.
 const DESK_MENU: &[(lang::Tr, bool, Op)] = &[
     (lang::WALLPAPER, false, Op::NextWall),
     (lang::DISPLAY_SETTINGS, false, Op::Launch("ms-settings:display")),
@@ -567,6 +576,16 @@ struct OpenMenu {
     /// The window it was opened over, and since when the pointer is off both.
     from: HWND,
     out: Option<Instant>,
+    windows: Option<WindowsRows>,
+}
+
+/// Windows' part of the desktop's menu.
+struct WindowsRows {
+    rows: Rc<Vec<winmenu::Row>>,
+    /// Ends with the menu that holds it.
+    helper: winmenu::Helper,
+    /// The desktop's menu itself, not one of its submenus.
+    first: bool,
 }
 
 const T_CLOCK: usize = 1;
@@ -2318,7 +2337,7 @@ impl App {
         let mut menu = bar::Menu::new(&self.gpu, look, title, &labels)?;
         menu.off = rows.iter().map(|r| matches!(r.2, Op::Off)).collect();
         let (mw, mh) = (menu.w.ceil() as i32, menu.h.ceil() as i32);
-        let (x, y) = anchor.place(mw, mh, look.px(8.0) as i32);
+        let (x, y) = anchor.place(mw, mh, menu_margin(look) as i32);
         menu.at = (x as f32, y as f32);
         self.gpu.resize(&mut self.menu_surface, mw as u32, mh as u32)?;
         // the clip before the drawing: a menu replacing one on screen would show whole for a frame first
@@ -2334,7 +2353,76 @@ impl App {
             SetTimer(Some(host()), T_MENU_LEAVE, 100, None);
         }
         let from = cursor().map(|at| unsafe { WindowFromPoint(at) }).unwrap_or_default();
-        self.menu = Some(OpenMenu { menu, ops: rows.into_iter().map(|r| r.2).collect(), entry, from, out: None });
+        self.menu = Some(OpenMenu { menu, ops: rows.into_iter().map(|r| r.2).collect(), entry, from, out: None, windows: None });
+        Ok(())
+    }
+
+    /// How many rows a menu titled `title` holds on the pointer's screen.
+    fn menu_room(&self, title: &str) -> Result<usize> {
+        let Some((screen, look)) = self.bar_here(true).map(|w| (w.screen, w.look)) else { return Ok(0) };
+        let margin = menu_margin(look);
+        Ok(bar::Menu::new(&self.gpu, look, title, &[(title, false)])?.holds((screen.bottom - screen.top) as f32 - margin - margin))
+    }
+
+    /// The desktop's own menu, with the rows Windows had the last time, while a helper lists them again.
+    fn open_desktop_menu(&mut self) -> Result<()> {
+        let rows = self.windows_rows.clone();
+        let title = lang::tr(lang::DESKTOP);
+        let shown = desktop_rows(&rows, self.menu_room(title)?, true);
+        self.menu_at_pointer(title, shown, String::new())?;
+        if let Some(m) = &mut self.menu {
+            m.windows = winmenu::Helper::start(host()).map(|helper| WindowsRows { rows, helper, first: true });
+        }
+        Ok(())
+    }
+
+    /// The helper has listed Windows' rows: the desktop's menu takes those it does not show yet, its own staying in place.
+    fn take_windows_rows(&mut self) -> Result<()> {
+        let Some(rows) = winmenu::take().filter(|r| *r != *self.windows_rows).map(Rc::new) else { return Ok(()) };
+        self.windows_rows = rows.clone();
+        if !self.menu.as_ref().is_some_and(|m| m.windows.as_ref().is_some_and(|w| w.first)) {
+            return Ok(());
+        }
+        let title = lang::tr(lang::DESKTOP);
+        let room = self.menu_room(title)?;
+        let Some((screen, look)) = self.bar_here(true).map(|w| (w.screen, w.look)) else { return Ok(()) };
+        let build = |above| {
+            let shown = desktop_rows(&rows, room, above);
+            bar::Menu::new(&self.gpu, look, title, &shown.iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>()).map(|m| (m, shown))
+        };
+        let (mut menu, mut shown) = build(true)?;
+        let (mw, mh) = (menu.w.ceil() as i32, menu.h.ceil() as i32);
+        let ((x, y), above) = bar::Anchor::grown(window_rect(self.menu_win), (mw, mh), screen, menu_margin(look) as i32);
+        if !above {
+            (menu, shown) = build(false)?;
+        }
+        menu.off = shown.iter().map(|r| matches!(r.2, Op::Off)).collect();
+        menu.at = (x as f32, y as f32);
+        menu.hover = cursor().and_then(|at| menu.hit((at.x - x) as f32, (at.y - y) as f32));
+        self.gpu.whole(&self.menu_surface)?;
+        if let Some((_, way, scale)) = self.menu_surface.opened.get() {
+            self.menu_surface.opened.set(Some((rect(0.0, 0.0, menu.w, menu.h), way, scale)));
+        }
+        self.gpu.resize(&mut self.menu_surface, mw as u32, mh as u32)?;
+        self.gpu.frame(&self.menu_surface, |dc| menu.paint(&self.gpu, dc))?;
+        unsafe { SetWindowPos(self.menu_win, None, x, y, mw, mh, SWP_NOACTIVATE | SWP_NOZORDER)? };
+        if let Some(m) = &mut self.menu {
+            (m.menu, m.ops) = (menu, shown.into_iter().map(|r| r.2).collect());
+            if let Some(w) = &mut m.windows {
+                w.rows = rows;
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows' rows under `parent` from the one at `from`, in place of the menu they were asked from.
+    fn open_windows_rows(&mut self, windows: WindowsRows, parent: Option<usize>, from: usize) -> Result<()> {
+        let title = parent.map_or(lang::tr(lang::DESKTOP), |p| windows.rows[p].label.as_str()).to_string();
+        let shown = windows_page(&windows.rows, parent, from, self.menu_room(&title)?);
+        self.menu_at_pointer(&title, shown, String::new())?;
+        if let Some(m) = &mut self.menu {
+            m.windows = Some(WindowsRows { first: false, ..windows });
+        }
         Ok(())
     }
 
@@ -2425,8 +2513,18 @@ impl App {
             return Ok(());
         }
         let key = self.menu.as_ref().map(|m| m.entry.clone()).unwrap_or_default();
+        let windows = self.menu.as_mut().and_then(|m| m.windows.take());
         self.close_menu();
         match op {
+            Op::Windows(i) => {
+                let Some(w) = windows else { return Ok(()) };
+                if winmenu::under(&w.rows, Some(i)).is_empty() {
+                    return Ok(w.helper.run(&w.rows, i));
+                }
+                return self.open_windows_rows(w, Some(i), 0);
+            }
+            Op::MoreWindows(parent, from) => return windows.map_or(Ok(()), |w| self.open_windows_rows(w, parent, from)),
+            Op::Paste => return Ok(winmenu::paste()),
             Op::Launch(t) => return Ok(apps::open(t)),
             Op::LaunchAdmin(t) => return Ok(apps::run_as_admin(t)),
             Op::Run(exe, args) => return Ok(apps::run(exe, args)),
@@ -3648,6 +3746,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             with_app(App::marks);
         }
         WM_TOAST => with_app(App::next_toast),
+        winmenu::WM_WINROWS => with_app(App::take_windows_rows),
         WM_HOTKEY if hwnd == host() => with_app(|a| {
             snap::tile(&a.scanner.scan(unsafe { GetCurrentProcessId() }).iter().map(|w| w.hwnd).collect::<Vec<_>>());
             Ok(())
@@ -3969,7 +4068,7 @@ impl App {
         } else if let Some((title, rows, entry)) = self.desk.group_menu(hwnd, x, y) {
             (title, rail_rows(rows), entry)
         } else {
-            (lang::tr(lang::DESKTOP).to_string(), rows_of(DESK_MENU), String::new())
+            return self.open_desktop_menu();
         };
         self.menu_at_pointer(&title, rows, entry)
     }
@@ -4352,6 +4451,28 @@ fn watches(c: Calm) -> u32 {
     let on = |id: usize, run: bool| if run { 1u32 << id } else { 0 };
     let quiet = c.asleep || c.idle;
     on(T_EDGE, !quiet && c.edges) | on(desk::T_GLITCH, !quiet && !c.covered && c.glitch) | on(T_STATS, !c.asleep && !c.covered && c.gauges)
+}
+
+/// The least a menu keeps from the edges of its screen.
+fn menu_margin(look: bar::Look) -> f32 {
+    look.px(8.0)
+}
+
+/// The desktop's menu in `room` rows: Windows' rows above ours, or under them.
+fn desktop_rows(windows: &[winmenu::Row], room: usize, above: bool) -> Vec<(String, bool, Op)> {
+    let mut ours = vec![(lang::tr(lang::PASTE).to_string(), false, if winmenu::can_paste() { Op::Paste } else { Op::Off })];
+    ours.extend(rows_of(DESK_MENU));
+    let theirs = windows_page(windows, None, 0, room.saturating_sub(ours.len()));
+    let (first, last) = if above { (theirs, ours) } else { (ours, theirs) };
+    first.into_iter().chain(last).collect()
+}
+
+/// What `room` rows show of Windows' rows under `parent`, from the one at `from`.
+fn windows_page(rows: &[winmenu::Row], parent: Option<usize>, from: usize, room: usize) -> Vec<(String, bool, Op)> {
+    let under = winmenu::under(rows, parent);
+    let (shown, rest) = winmenu::page(&under, from, room);
+    let shown = shown.iter().map(|&i| (rows[i].label.clone(), false, if rows[i].off { Op::Off } else { Op::Windows(i) }));
+    shown.chain(rest.map(|r| (lang::tr(lang::MORE).to_string(), false, Op::MoreWindows(parent, r)))).collect()
 }
 
 fn rail_rows(rows: Vec<arrange::Row>) -> Vec<(String, bool, Op)> {
@@ -4828,6 +4949,7 @@ fn build(kept: Kept, shown: bool) -> Result<App> {
         menu_win,
         menu_surface,
         menu: None,
+        windows_rows: Rc::default(),
         reopening: false,
         hook: None,
         press: None,
@@ -4887,6 +5009,9 @@ fn main() -> Result<()> {
     }
     if std::env::args().any(|a| a == keys::HELPER_ARG) {
         return keys::helper();
+    }
+    if std::env::args().any(|a| a == winmenu::HELPER_ARG) {
+        return winmenu::helper();
     }
     // a panic aborts the process: the programs it was starting are resumed first
     let report = std::panic::take_hook();
