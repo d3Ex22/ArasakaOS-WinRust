@@ -319,7 +319,7 @@ fn set_wallpaper() {
 
 fn run_shell() {
     log("start");
-    start_app_runtime();
+    winrust_common::settings::ensure_app_runtime();
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
     // without explorer a minimized window is drawn as a little caption stub on the desktop (apps started with
     // --minimized left grey rectangles over the icons): hide them, the bar lists the windows anyway
@@ -627,18 +627,6 @@ fn last_start(seen: &mut Vec<u32>, kids: Vec<u32>, last: Instant, now: Instant) 
     if new { now } else { last }
 }
 
-/// Store apps (Calculator) need the immersive shell services Explorer hosted: without them activation fails with "Class not
-/// registered" or a hidden window (#242). ShellAppRuntime provides them without an Explorer shell.
-fn start_app_runtime() {
-    if unsafe { !GetShellWindow().is_null() } { return; }
-    let Some(root) = std::env::var_os("SystemRoot") else { return };
-    let runtime = PathBuf::from(root).join(r"System32\ShellAppRuntime.exe");
-    if !runtime.exists() || winrust_common::proc::list().iter().any(|(_, n)| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) { return; }
-    // without the marker ShellAppRuntime runs the Run keys itself, including the entries turned off in Task Manager
-    winrust_common::settings::mark_autostart_done(); // whoever calls this has run the autostart
-    log(&format!("ShellAppRuntime spawn -> {:?}", quiet(runtime).spawn().map(|p| p.id())));
-}
-
 /// Use the same desktop-session launcher as other WinRust programs: inheriting
 /// an elevated overlay's token can break packaged shell experiences.
 fn start_native_explorer() {
@@ -732,7 +720,7 @@ fn overlay_watch(policy: DesktopPolicy) {
         // Explorer has not made its desktop yet, ShellAppRuntime runs the autostart itself and ignores the Startup apps the
         // user turned off.
         if replace && killed && runtime_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) && unsafe { GetShellWindow().is_null() } {
-            start_app_runtime();
+            winrust_common::settings::ensure_app_runtime();
             runtime_check = Some(Instant::now());
         }
         // a shell Explorer back after we ended it (an app, a restart) is ended again, unless Settings lent it. Looked for every

@@ -3,7 +3,11 @@
 //! in `themes\arasaka\theme.toml`, and in `settings.toml` every switch that would update it, keep it running, catch
 //! Explorer windows or write the registry turned off (ArasakaOS-maquettes\RUSTYFILES-AUDIT.md, sections 4 and 5).
 use crate::theme::{self, Element, Family, Look};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
+    time::Duration,
+};
 
 const EXE: &str = "rustyfiles.exe";
 /// The bar setting that picks rust-explorer over RustyFiles, as topbar's settings window writes it: 1 = rust-explorer.
@@ -20,8 +24,16 @@ pub fn chosen() -> Option<PathBuf> {
         return None;
     }
     let exe = installed()?;
-    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    READY.get_or_init(|| write_settings(&theme::of(Element::Apps)).is_ok()).then_some(exe)
+    static READY: AtomicBool = AtomicBool::new(false);
+    until_done(&READY, || write_settings(&theme::of(Element::Apps)).is_ok()).then_some(exe)
+}
+
+/// Runs `act` at each call until it succeeds once.
+fn until_done(done: &AtomicBool, act: impl FnOnce() -> bool) -> bool {
+    if !done.load(Relaxed) && act() {
+        done.store(true, Relaxed);
+    }
+    done.load(Relaxed)
 }
 
 pub fn installed() -> Option<PathBuf> {
@@ -131,6 +143,8 @@ fn merge(text: &str, keys: &toml::Table) -> Result<Option<String>, toml::de::Err
 /// Writes `settings.toml` with our keys set; true when it changed. A file that does not parse is left as it is, and the
 /// new one replaces it whole: RustyFiles would set an invalid file aside and start over from its first start.
 fn write_settings(look: &Look) -> std::io::Result<bool> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
     let invalid = |e: toml::de::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
     let Some(dir) = config_dir() else { return Err(std::io::ErrorKind::NotFound.into()) };
     std::fs::create_dir_all(&dir)?;
@@ -140,7 +154,7 @@ fn write_settings(look: &Look) -> std::io::Result<bool> {
         r => r?,
     };
     let Some(new) = merge(&old, &settings_keys(look)).map_err(invalid)? else { return Ok(false) };
-    let temp = dir.join("settings.toml.arasaka");
+    let temp = dir.join(format!("settings.toml.arasaka.{}", std::process::id()));
     std::fs::write(&temp, &new)?;
     if let Err(e) = std::fs::read_to_string(&temp)?.parse::<toml::Table>() {
         let _ = std::fs::remove_file(&temp);
@@ -186,14 +200,22 @@ pub fn sync(fonts: Option<&Path>) -> bool {
     (fresh || themed) && set.is_ok()
 }
 
-/// Closes a running RustyFiles and starts it again; nothing when none runs or it does not close.
+/// Closes the windows of a running RustyFiles and opens it again; nothing when it shows none.
 fn restart() {
     let Some(exe) = installed() else { return };
-    let pids: Vec<u32> = crate::proc::pids(EXE).into_iter().filter(|&p| crate::proc::exe_path(p).is_some_and(|e| Path::new(&e) == exe)).collect();
-    if pids.is_empty() || !crate::proc::close_windows(&pids, std::time::Duration::from_secs(5)) {
+    let running = || -> Vec<u32> { crate::proc::pids(EXE).into_iter().filter(|&p| crate::proc::exe_path(p).is_some_and(|e| Path::new(&e) == exe)).collect() };
+    if !crate::proc::close_windows(&running(), Duration::from_secs(5)) {
         return;
     }
+    // a copy under way keeps the process: it takes this start and opens its window again, in the new look from its next run
     start(&exe, None);
+    // a look chosen right after this one needs a window to close
+    for _ in 0..50 {
+        if !crate::proc::windows_of(&running()).is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Points the folder bindings ArasakaOS made at the file manager now chosen; another program's binding stays.
@@ -229,6 +251,14 @@ mod tests {
             assert_eq!(top.get("font").and_then(toml::Value::as_str), Some(look.tokens.body.family), "{f}: the theme's own font, at the top");
             assert!(t.contains("[arasaka.dark]\nok = \"#") && t.contains("[arasaka.light]\nok = \"#"));
         }
+    }
+
+    #[test]
+    fn a_failure_is_tried_again_and_a_success_is_not() {
+        let done = AtomicBool::new(false);
+        assert!(!until_done(&done, || false));
+        assert!(until_done(&done, || true));
+        assert!(until_done(&done, || panic!("done already")));
     }
 
     #[test]

@@ -488,7 +488,7 @@ pub(super) fn pages() -> Vec<Page> {
                     Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
                 ]);
                 // WinRust's updater would put its own copies over ArasakaOS's apps
-                if !arasaka() {
+                if !winrust_common::arasaka::installed() {
                     rows.extend([
                         head("WinRust"),
                         Row::Info(t!("Версия", "Version", fr: "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
@@ -500,11 +500,6 @@ pub(super) fn pages() -> Vec<Page> {
             },
         },
     ]
-}
-
-/// ArasakaOS is installed: its shell sits in its Program Files folder.
-fn arasaka() -> bool {
-    std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(r"ArasakaOS\arasaka-shell.exe").is_file()
 }
 
 /// The topbar is installed: only it reads the list of displays without a taskbar.

@@ -768,6 +768,11 @@ pub fn run(exe: &str, args: &str) {
     begin(move || _ = shell_run("open", &exe, &args, "", SW_SHOWNORMAL.0));
 }
 
+/// Signs out, restarts or shuts down as Windows does; not for sleep, which blocks until the PC wakes up.
+pub fn power(action: winrust_common::power::Action) {
+    begin(move || _ = action.run());
+}
+
 /// What takes a screen, in rising order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Cover {
