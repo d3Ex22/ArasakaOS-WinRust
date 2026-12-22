@@ -7,7 +7,7 @@ use std::sync::{
 use windows::Devices::{
     Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice},
     Enumeration::DeviceInformation,
-    Radios::{Radio, RadioAccessStatus, RadioKind, RadioState},
+    Radios::{Radio, RadioKind, RadioState},
 };
 
 /// -1: no such radio or not read yet, 0 off, 1 on.
@@ -84,14 +84,21 @@ fn audio_link(name: &str, connect: bool) -> bool {
     let id = if connect { KSPROPERTY_ONESHOT_RECONNECT } else { KSPROPERTY_ONESHOT_DISCONNECT };
     let prop = KSIDENTIFIER { Anonymous: KSIDENTIFIER_0 { Anonymous: KSIDENTIFIER_0_0 { Set: KSPROPSETID_BtAudio, Id: id.0 as u32, Flags: KSPROPERTY_TYPE_GET } } };
     let mut done = false;
+    let paired: Vec<String> = DEVICES.lock().unwrap().iter().flatten().map(|d| d.name.clone()).collect();
     for i in 0..unsafe { all.GetCount() }.unwrap_or(0) {
         let Some(f) = unsafe { all.Item(i) }.ok().and_then(|ep| filter(&en, &ep)) else { continue };
-        let named = unsafe { f.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(&PKEY_Device_FriendlyName)) }.is_ok_and(|v| v.to_string().contains(name));
+        let named = unsafe { f.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(&PKEY_Device_FriendlyName)) }.is_ok_and(|v| is_of(&v.to_string(), name, &paired));
         let Some(ks) = named.then(|| unsafe { f.Activate::<IKsControl>(CLSCTX_ALL, None) }.ok()).flatten() else { continue };
         let mut got = 0u32;
         done |= unsafe { ks.KsProperty(&prop, size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut got) }.is_ok();
     }
     done
+}
+
+/// Whether the audio filter called `filter` is the device `name`'s: Windows adds words around the name, which another
+/// of the `paired` ones may begin with.
+fn is_of(filter: &str, name: &str, paired: &[String]) -> bool {
+    filter.contains(name) && !paired.iter().any(|p| p.len() > name.len() && p.contains(name) && filter.contains(p.as_str()))
 }
 
 fn mta() {
@@ -179,10 +186,7 @@ pub fn set(wifi: bool, on: bool) {
     std::thread::spawn(move || {
         mta();
         let state = if on { RadioState::On } else { RadioState::Off };
-        let done = radios()
-            .iter()
-            .filter(|r| r.Kind().is_ok_and(|k| k == kind))
-            .fold(None, |acc: Option<bool>, r| Some(acc.unwrap_or(true) && r.SetStateAsync(state).and_then(|a| a.join()).is_ok_and(|s| s == RadioAccessStatus::Allowed)));
+        let done = winrust_common::radios::switch(radios().iter().filter(|r| r.Kind().is_ok_and(|k| k == kind)), state);
         if wifi && done != Some(true) {
             crate::wifi::radio_wlan(on);
         }
@@ -191,4 +195,18 @@ pub fn set(wifi: bool, on: bool) {
             crate::wifi::refresh(on);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_not_taken_for_one_with_a_longer_name() {
+        let paired = ["Buds", "Buds Pro", "Speaker"].map(String::from);
+        assert!(is_of("Buds Stereo", "Buds", &paired) && is_of("Headset (Buds Hands-Free AG Audio)", "Buds", &paired));
+        assert!(!is_of("Buds Pro Stereo", "Buds", &paired));
+        assert!(is_of("Buds Pro Stereo", "Buds Pro", &paired));
+        assert!(!is_of("Speaker Stereo", "Buds", &paired));
+    }
 }

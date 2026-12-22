@@ -163,14 +163,15 @@ impl Run {
     pub fn new(gpu: &Gpu, style: &'static str, fulls: Vec<Option<ID2D1Bitmap1>>, dice: &mut Dice) -> Result<Self> {
         let unit = |d: &mut Dice, n: usize| d.below(n + 1) as f32 / n as f32;
         let noise = match style {
-            // slices of 2 to 12 % of the height down the screen: top, bottom, sway, and the phase that also says when
+            // slices down the screen: top, bottom, sway, and the phase that also says when
             // the slice first shows
             "tear" => {
-                let mut out = Vec::with_capacity(40);
+                let (m, mut out) = (more(), Vec::new());
+                let ((least, chance), (fine, finer)) = (m.slice, m.grains);
                 let mut y = 0.0;
                 while y < 1.0 {
-                    let h = 0.02 + 0.1 * unit(dice, 100);
-                    out.push([y, (y + h).min(1.0), 2.0 * unit(dice, 200) - 1.0, std::f32::consts::TAU * unit(dice, 100)]);
+                    let h = least + chance * unit(dice, fine);
+                    out.push([y, (y + h).min(1.0), 2.0 * unit(dice, finer) - 1.0, std::f32::consts::TAU * unit(dice, fine)]);
                     y += h;
                 }
                 out
@@ -226,7 +227,8 @@ impl Run {
                     let (cols, rows) = ((w / shot.cell).ceil() as i32, (h / shot.cell).ceil() as i32);
                     let (ox, oy) = (dice.below(cols as usize) as i32, dice.below(rows as usize) as i32);
                     let far = (cols - 1 - ox).max(ox).max(rows - 1 - oy).max(oy).max(1) as f32;
-                    shot.cells = (0..rows * cols).map(|k| ((k % cols - ox).abs().max((k / cols - oy).abs()) as f32 / far) * 0.55 + 0.1 * unit(dice, 100)).collect();
+                    let ((late, chance), fine) = (more().spread, more().grains.0);
+                    shot.cells = (0..rows * cols).map(|k| ((k % cols - ox).abs().max((k / cols - oy).abs()) as f32 / far) * late + chance * unit(dice, fine)).collect();
                     // a few hold out
                     let (one_in, until) = more().holds;
                     shot.cells.iter_mut().skip(dice.below(one_in)).step_by(one_in).for_each(|c| *c = until);
@@ -283,7 +285,7 @@ impl Run {
     /// Draws the frame at `p` on each screen's layer, `pics` in the screens' order.
     pub fn frame<'a>(&mut self, gpu: &Gpu, pics: impl Iterator<Item = Option<&'a Surface>>, p: f32) -> Result<()> {
         if self.style == "pixel" {
-            let step = ((p / 0.9) * BLOCKS.len() as f32) as usize;
+            let step = block_step(p);
             if std::mem::replace(&mut self.shown, step) == step {
                 return Ok(());
             }
@@ -317,25 +319,26 @@ impl Run {
     /// The new picture rolls in torn into slices swaying sideways, its red and cyan apart, calmer as it goes.
     fn tear(&self, dc: &Dc, s: &Shot, p: f32) {
         let (w, h, i) = (s.w, s.h, (1.0 - p).powi(2));
-        let split = (w * 0.014 * i).round();
-        let line = (h / 1080.0).max(1.0);
         let m = more();
+        let split = (w * m.parted * i).round();
+        let line = (h / theme::LINES).max(1.0);
+        let (wide, fast) = m.sway;
         let (stubborn, until, off) = m.stubborn;
         let held = (self.noise.len() as f32 * stubborn) as usize;
         for (n, &[y0, y1, sway, phase]) in self.noise.iter().enumerate() {
-            if p < phase / std::f32::consts::TAU * 0.15 {
+            if p < phase / std::f32::consts::TAU * m.slices_in {
                 continue;
             }
             let (y, sh) = ((y0 * h).round(), (y1 * h).round() - (y0 * h).round());
             // one slice stays off until it snaps into place, under a flash
             let (late, snaps) = (n == held && p < until, n == held && (until..until + m.snap).contains(&p));
-            let dx = if late { w * off } else { w * 0.07 * i * sway * (phase + p * 14.0).sin() }.round();
-            let split = if late { w * off / 2.0 } else { split }.min(w * 0.014).round();
+            let dx = if late { w * off } else { w * wide * i * sway * (phase + p * fast).sin() }.round();
+            let split = if late { w * off / 2.0 } else { split }.min(w * m.parted).round();
             let part = rect(0.0, y, w, sh);
             unsafe {
                 dc.DrawImage(&s.out[0], Some(&v(dx + split, y)), Some(&part), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 dc.DrawImage(&s.out[1], Some(&v(dx - split, y)), Some(&part), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_PLUS);
-                if sway.abs() > 0.6 {
+                if sway.abs() > m.lit_from {
                     dc.FillRectangle(&rect(0.0, y, w, line), self.red(i));
                     dc.FillRectangle(&rect(0.0, y + sh - line, w, line), self.cyan(i));
                 }
@@ -346,14 +349,15 @@ impl Run {
                 }
             }
         }
-        unsafe { dc.FillRectangle(&rect(0.0, (p * 2.3).fract() * h, w, h * 0.04), at(&self.black, 0.35 * i)) };
+        let (turns, tall, dark) = m.roll;
+        unsafe { dc.FillRectangle(&rect(0.0, (p * turns).fract() * h, w, h * tall), at(&self.black, dark * i)) };
     }
 
     /// A CRT switched off, the old picture squeezed to a bright line then a dot, and on again: a line opening into
     /// the new picture, which overshoots and settles under fading scanlines.
     fn crt(&self, dc: &Dc, s: &Shot, p: f32) {
         let (w, h) = (s.w, s.h);
-        let (cx, cy, k) = (w / 2.0, h / 2.0, (h / 1080.0).max(1.0));
+        let (cx, cy, k) = (w / 2.0, h / 2.0, (h / theme::LINES).max(1.0));
         let m = more();
         let gap = m.apart * k;
         // the tube's colours meet as the line does
@@ -361,52 +365,54 @@ impl Run {
             dc.FillRectangle(&rect(cx - lw / 2.0, cy - off, lw, m.spark_h * k), self.red(m.beams));
             dc.FillRectangle(&rect(cx - lw / 2.0, cy + off, lw, m.spark_h * k), self.cyan(m.beams));
         };
+        let (tall, light) = m.glow;
         let lit = |lw: f32| unsafe {
-            dc.FillRectangle(&rect(cx - lw / 2.0, cy - 8.0 * k, lw, 16.0 * k), self.red(0.45));
-            dc.FillRectangle(&rect(cx - lw / 2.0, cy - 1.5 * k, lw, 3.0 * k), at(&self.white, 1.0));
+            dc.FillRectangle(&rect(cx - lw / 2.0, cy - tall / 2.0 * k, lw, tall * k), self.red(light));
+            dc.FillRectangle(&rect(cx - lw / 2.0, cy - m.core / 2.0 * k, lw, m.core * k), at(&self.white, 1.0));
         };
+        let ((off, squeeze, line), (dot, dot_time), (on, opening, open)) = (m.tube_off, m.tube_dot, m.tube_on);
         unsafe {
-            if p < 0.4 {
-                let a = p / 0.4;
-                if a < 0.75 {
-                    let q = a / 0.75;
-                    let band = (h * (1.0 - q * q)).max(3.0 * k);
+            if p < off {
+                let a = p / off;
+                if a < squeeze {
+                    let q = a / squeeze;
+                    let band = (h * (1.0 - q * q)).max(m.core * k);
                     let (top, bottom) = (cy - band / 2.0, cy + band / 2.0);
                     dc.FillRectangle(&rect(0.0, 0.0, w, top), at(&self.black, 1.0));
                     dc.FillRectangle(&rect(0.0, bottom, w, h - bottom), &self.black);
-                    dc.FillRectangle(&rect(0.0, top, w, band), at(&self.white, 0.8 * q));
+                    dc.FillRectangle(&rect(0.0, top, w, band), at(&self.white, m.squeezed * q));
                     if let Some(l) = &self.scanlines {
                         dc.FillRectangle(&rect(0.0, top, w, band), at(l, q));
                     }
                 } else {
-                    let q = (a - 0.75) / 0.25;
+                    let q = (a - squeeze) / line;
                     dc.Clear(Some(&rgba(0, 1.0)));
                     beams(w * (1.0 - q), gap * (1.0 + q));
-                    lit((w * (1.0 - q * q)).max(4.0 * k));
+                    lit((w * (1.0 - q * q)).max(m.dot * k));
                 }
-            } else if p < 0.48 {
+            } else if p < dot {
                 dc.Clear(Some(&rgba(0, 1.0)));
-                let d = 4.0 * k;
-                let left = 1.0 - (p - 0.4) / 0.08;
+                let d = m.dot * k;
+                let left = 1.0 - (p - off) / dot_time;
                 let arm = m.flare * k * left;
                 for r in [rect(cx - arm, cy - k / 2.0, 2.0 * arm, k), rect(cx - k / 2.0, cy - arm / 2.0, k, arm), rect(cx - d / 2.0, cy - d / 2.0, d, d)] {
                     dc.FillRectangle(&r, at(&self.white, left));
                 }
             } else {
-                let c = (p - 0.48) / 0.52;
+                let c = (p - dot) / on;
                 dc.Clear(Some(&rgba(0, 1.0)));
-                if c < 0.15 {
-                    let q = c / 0.15;
+                if c < opening {
+                    let q = c / opening;
                     beams(w * q, gap * (2.0 - q));
                     lit(w * (1.0 - (1.0 - q).powi(3)));
                 } else {
-                    let q = (c - 0.15) / 0.85;
+                    let q = (c - opening) / open;
                     // back-out: past the full height, then back
-                    let (b1, b3) = (1.70158, 2.70158);
+                    let ((b1, b3), (white, red)) = (m.back_out, m.flash);
                     let band = h * (1.0 + b3 * (q - 1.0).powi(3) + b1 * (q - 1.0).powi(2));
                     dc.DrawBitmap(s.full(), Some(&rect(0.0, cy - band / 2.0, w, band)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                    dc.FillRectangle(&rect(0.0, 0.0, w, h), at(&self.white, 0.85 * (1.0 - q).powi(3)));
-                    dc.FillRectangle(&rect(0.0, 0.0, w, h), self.red(0.25 * (1.0 - q).powi(2)));
+                    dc.FillRectangle(&rect(0.0, 0.0, w, h), at(&self.white, white * (1.0 - q).powi(3)));
+                    dc.FillRectangle(&rect(0.0, 0.0, w, h), self.red(red * (1.0 - q).powi(2)));
                     if let Some(l) = &self.scanlines {
                         dc.FillRectangle(&rect(0.0, 0.0, w, h), at(l, 1.0 - q));
                     }
@@ -422,25 +428,25 @@ impl Run {
 
     /// The new picture cuts in as big red blocks that sharpen step by step into the picture in its colours.
     fn pixel(&self, dc: &Dc, s: &Shot, p: f32) -> Result<()> {
-        let step = ((p / 0.9) * BLOCKS.len() as f32) as usize;
+        let step = block_step(p);
         let Some(&block) = BLOCKS.get(step) else {
             unsafe { dc.DrawBitmap(s.full(), None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) };
             return Ok(());
         };
-        let block = (block * s.h / 1080.0).round().max(2.0);
+        let block = (block * s.h / theme::LINES).round().max(2.0);
         scale(&s.fx[0], 1.0 / block)?;
         scale(&s.fx[1], block)?;
         let a = step as f32 / (BLOCKS.len() - 1) as f32;
         let c = rgba(accent(), 1.0);
+        let d = more();
         let mut m = IDENTITY;
         for (row, luma) in LUMA.into_iter().enumerate() {
             for (col, ink) in [c.r, c.g, c.b].into_iter().enumerate() {
-                m[row * 4 + col] = (1.0 - a) * 1.6 * luma * ink + a * IDENTITY[row * 4 + col];
+                m[row * 4 + col] = (1.0 - a) * d.block_gain * luma * ink + a * IDENTITY[row * 4 + col];
             }
         }
         matrix(&s.fx[2], &m)?;
         unsafe { dc.DrawImage(&s.out[0], None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
-        let d = more();
         let (cols, rows) = ((s.w / block).ceil(), (s.h / block).ceil());
         if step < d.slip_steps {
             // rows a block off, cells that burn
@@ -454,8 +460,9 @@ impl Run {
                 unsafe { dc.FillRectangle(&cell, at(ink, d.hot_light * (1.0 - a))) };
             }
         }
-        if block >= 16.0 {
-            let grid = self.red(0.3 * (1.0 - a));
+        let (least, light) = d.grid;
+        if block >= least {
+            let grid = self.red(light * (1.0 - a));
             let mut x = 0.0;
             while x < s.w {
                 unsafe { dc.FillRectangle(&rect(x, 0.0, 1.0, s.h), grid) };
@@ -536,9 +543,10 @@ impl Run {
     /// A breach spreads from one cell of a grid: each cell is traced in red, filled red, then opens on the new
     /// picture.
     fn breach(&self, dc: &Dc, s: &Shot, p: f32) {
-        let (cell, cell_time, (off, light)) = (s.cell, fx().cell_time, more().shadow);
+        let (m, cell, cell_time) = (more(), s.cell, fx().cell_time);
+        let ((off, light), (traced, trace), (blinks, blink), (filled, fill, leaving)) = (m.shadow, m.traced, m.blink, m.filled);
         let cols = (s.w / cell).ceil() as usize;
-        let line = 2.0 * (s.h / 1080.0).max(1.0);
+        let line = 2.0 * (s.h / theme::LINES).max(1.0);
         for (k, &start) in s.cells.iter().enumerate() {
             let q = (p - start) / cell_time;
             if q <= 0.0 {
@@ -547,20 +555,20 @@ impl Run {
             let (x, y) = ((k % cols) as f32 * cell, (k / cols) as f32 * cell);
             let r = rect(x, y, cell.min(s.w - x), cell.min(s.h - y));
             unsafe {
-                if q < 0.3 {
+                if q < traced {
                     let off = off * line / 2.0;
-                    dc.DrawRectangle(&inset(rect(x + off, y + off, r.right - r.left, r.bottom - r.top), line), self.cyan(light * (1.0 - q / 0.3)), line, None);
-                    dc.DrawRectangle(&inset(r, line), self.red(0.95), line, None);
-                    if (q * 20.0) as i32 % 2 == 0 {
-                        dc.FillRectangle(&inset(r, line), self.red(0.2));
+                    dc.DrawRectangle(&inset(rect(x + off, y + off, r.right - r.left, r.bottom - r.top), line), self.cyan(light * (1.0 - q / traced)), line, None);
+                    dc.DrawRectangle(&inset(r, line), self.red(trace), line, None);
+                    if (q * blinks) as i32 % 2 == 0 {
+                        dc.FillRectangle(&inset(r, line), self.red(blink));
                     }
-                } else if q < 0.6 {
-                    dc.FillRectangle(&inset(r, 1.0), self.red(0.85));
-                    dc.FillRectangle(&rect(x + 2.0 * line, y + 2.0 * line, 3.0 * line, 3.0 * line), at(&self.white, 1.0));
+                } else if q < filled {
+                    dc.FillRectangle(&inset(r, 1.0), self.red(fill));
+                    dc.FillRectangle(&rect(x + 2.0 * line, y + 2.0 * line, m.mark * line, m.mark * line), at(&self.white, 1.0));
                 } else {
                     dc.DrawBitmap(s.full(), Some(&r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r), None);
                     if q < 1.0 {
-                        dc.FillRectangle(&r, self.red(0.85 * (1.0 - (q - 0.6) / 0.4)));
+                        dc.FillRectangle(&r, self.red(fill * (1.0 - (q - filled) / leaving)));
                     }
                 }
             }
@@ -575,14 +583,18 @@ fn door(p: f32, w: f32, after: f32) -> f32 {
     w * arasaka_ui::motion::ease(arasaka_ui::SMOOTH, ((p - after * follow) / (1.0 - 2.0 * follow)).clamp(0.0, 1.0))
 }
 
-/// Dark lines one in three across the screen, thicker on a taller one.
+/// Which of `BLOCKS` shows at `p`, past the last once the picture is whole.
+fn block_step(p: f32) -> usize {
+    ((p / more().sharp) * BLOCKS.len() as f32) as usize
+}
+
+/// Dark lines at even gaps across the screen, thicker on a taller one.
 fn scanlines(gpu: &Gpu, tall: f32) -> Result<ID2D1Brush> {
-    let k = (tall / 1080.0).round().max(1.0) as u32;
-    let mut px = vec![0u8; (3 * k * 4) as usize];
-    for row in 0..k as usize {
-        px[row * 4 + 3] = 150;
-    }
-    let bmp = gpu.bitmap(1, 3 * k, &px)?;
+    let k = (tall / theme::LINES).round().max(1.0) as u32;
+    let (one_in, dark) = more().tube_lines;
+    let mut px = vec![[0u8; size_of::<u32>()]; (one_in * k) as usize];
+    px[..k as usize].fill([0, 0, 0, dark]);
+    let bmp = gpu.bitmap(1, one_in * k, px.as_flattened())?;
     unsafe {
         let brush = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_WRAP, extendModeY: D2D1_EXTEND_MODE_WRAP, interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
         Ok(gpu.dc.CreateBitmapBrush(&bmp, Some(&brush), None)?.into())

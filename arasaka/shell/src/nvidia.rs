@@ -8,6 +8,9 @@ use windows::{
     core::{s, w},
 };
 
+/// How long before a driver that gave no card is asked again: one being installed or updated.
+pub const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// NvAPI's structures, each led by its size and version: the loads by engine, the graphics one first, and the memory in KB.
 #[repr(C)]
 struct NvLoads {
@@ -102,20 +105,23 @@ impl Nvidia {
         }
     }
 
-    pub fn read(&self) -> Gauge {
+    /// The card's figures now, none when its driver does not answer.
+    pub fn read(&self) -> Option<Gauge> {
         let version = |size: usize, v: u32| size as u32 | v << 16;
         let mut l = NvLoads { version: version(size_of::<NvLoads>(), 1), flags: 0, engines: Default::default() };
         let mut m = NvMemory { version: version(size_of::<NvMemory>(), 3), dedicated: 0, available: 0, system: 0, shared: 0, free: 0, evictions: [0; 2] };
         let mut p = PerfData::default();
-        unsafe {
-            (self.loads)(self.card, &mut l);
-            (self.memory)(self.card, &mut m);
+        let known = unsafe {
+            if (self.loads)(self.card, &mut l) != 0 || (self.memory)(self.card, &mut m) != 0 {
+                return None;
+            }
             // KMTQAITYPE_ADAPTERPERFDATA
-            D3DKMTQueryAdapterInfo(&mut AdapterQuery { adapter: self.adapter, kind: 62, data: &mut p, size: size_of::<PerfData>() as u32 });
-        }
+            D3DKMTQueryAdapterInfo(&mut AdapterQuery { adapter: self.adapter, kind: 62, data: &mut p, size: size_of::<PerfData>() as u32 }) >= 0
+        };
+        let heat = if known { format!(" · {} °C", (p.temperature + 5) / 10) } else { String::new() };
         let pct = l.engines[0][1];
         let bytes = |kb: u32| kb as u64 * 1024;
-        Gauge { pct: pct as f32, text: format!("{} · {} °C · VRAM {}", self.name, (p.temperature + 5) / 10, of(bytes(m.dedicated.saturating_sub(m.free)), bytes(m.dedicated))), value: format!("{pct}%") }
+        Some(Gauge { pct: pct as f32, text: format!("{}{heat} · VRAM {}", self.name, of(bytes(m.dedicated.saturating_sub(m.free)), bytes(m.dedicated))), value: format!("{pct}%") })
     }
 }
 
@@ -124,10 +130,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_driver_that_does_not_answer_gives_no_figures() {
+        unsafe extern "C" fn gone<T>(_: usize, _: *mut T) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn fine<T>(_: usize, _: *mut T) -> i32 {
+            0
+        }
+        let card = |loads, memory| Nvidia { card: 0, adapter: 0, name: "RTX".into(), loads, memory };
+        assert!(card(gone, fine).read().is_none() && card(fine, gone).read().is_none());
+        let g = card(fine, fine).read().expect("both answer");
+        assert!(!g.text.contains("°C"), "no adapter to ask the temperature of: {}", g.text);
+    }
+
+    #[test]
     fn the_driver_knows_its_structures_by_size() {
         assert_eq!((size_of::<NvLoads>(), size_of::<NvMemory>(), size_of::<PerfData>()), (72, 32, 64));
         if let Some(card) = Nvidia::load() {
-            let g = card.read();
+            let g = card.read().expect("a card that loads answers");
             assert!(g.pct <= 100.0 && !card.name.is_empty() && !g.text.contains("· 0 °C"), "{}", g.text);
         }
     }

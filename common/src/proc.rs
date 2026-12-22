@@ -197,6 +197,20 @@ pub fn shell_explorers() -> Vec<u32> {
     pids("explorer.exe").into_iter().filter(|&p| cmdline(p).is_some_and(|c| is_shell_cmdline(&c))).collect()
 }
 
+/// How long the process behind `h` has run, zero when Windows does not tell.
+pub fn age(h: windows_sys::Win32::Foundation::HANDLE) -> std::time::Duration {
+    use windows_sys::Win32::{Foundation::FILETIME, System::{SystemInformation::GetSystemTimeAsFileTime, Threading::GetProcessTimes}};
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    let [mut born, mut ended, mut kernel, mut user, mut now] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 5];
+    unsafe {
+        if GetProcessTimes(h, &mut born, &mut ended, &mut kernel, &mut user) == 0 {
+            return std::time::Duration::ZERO;
+        }
+        GetSystemTimeAsFileTime(&mut now);
+    }
+    std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(born)) * 100)
+}
+
 /// How many shell Explorers were ended.
 pub fn kill_shell_explorers() -> usize {
     let v = shell_explorers();
@@ -227,8 +241,12 @@ pub(crate) fn token_elevated(t: windows_sys::Win32::Foundation::HANDLE) -> bool 
 
 /// Starts Explorer as the shell with the user's normal token. From an elevated caller (the installer's uninstall, the bar)
 /// that is the session's own token (`launch`): under the old `runas /trustlevel` one Explorer was a shell that never showed
-/// a Store app, so after uninstalling WinRust Start and Settings did not open until a restart.
+/// a Store app, so after uninstalling WinRust Start and Settings did not open until a restart. Refused under ArasakaOS,
+/// which never gives the session back to Explorer.
 pub fn start_shell_explorer() -> std::io::Result<()> {
+    if crate::arasaka::installed() {
+        return Err(std::io::Error::other("ArasakaOS is the shell"));
+    }
     // rs-shell's stand-in shell (#242) would keep the shell window and stop Explorer from taking the desktop (#498)
     pids("ShellAppRuntime.exe").into_iter().for_each(kill);
     crate::launch::executable_args(std::path::Path::new(r"C:\Windows\explorer.exe"), &[]).then_some(()).ok_or_else(|| std::io::Error::other("explorer.exe was not started"))
@@ -268,6 +286,8 @@ mod tests {
     fn lists_own_process() {
         let me = std::process::id();
         assert!(super::list().iter().any(|(p, _)| *p == me));
+        let age = super::age(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() });
+        assert!(!age.is_zero() && age.as_secs() < 3600, "{age:?}");
         assert!(super::cmdline(me).is_some_and(|c| !c.is_empty()));
         let name = super::exe_name(me).unwrap();
         assert!(name.to_lowercase().ends_with(".exe") && !name.contains('\\'), "{name}");

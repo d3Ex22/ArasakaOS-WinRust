@@ -18,6 +18,24 @@ pub fn installed() -> bool {
     crate::program_files().join(r"ArasakaOS\arasaka-shell.exe").is_file()
 }
 
+/// The argument that tells arasaka-shell it was started again by itself.
+pub const RESTART_ARG: &str = "--again";
+/// With it, the card went again while the shell started: the processor draws.
+pub const SOFT_ARG: &str = "--soft";
+/// Leads the seconds before the card is tried again.
+pub const WAIT_ARG: &str = "--card-wait=";
+
+/// Whether arasaka-shell started with `args` is the desktop itself, not one of its helpers or tools.
+pub fn is_desktop(args: &str) -> bool {
+    args.split_whitespace().all(|a| a == RESTART_ARG || a == SOFT_ARG || a.starts_with(WAIT_ARG))
+}
+
+/// How long after its last start a part of the desktop that died is started again, after `count` starts in a row: three
+/// at once, then 10 s, 20, 40, and every minute from there. It never ends: nothing else would bring the desktop back.
+pub fn restart_wait(count: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(if count < 3 { 0 } else { (10 << (count - 3).min(3)).min(60) })
+}
+
 fn data_dir() -> PathBuf {
     crate::env_dir("LOCALAPPDATA").unwrap_or_default().join("ArasakaOS-Data")
 }

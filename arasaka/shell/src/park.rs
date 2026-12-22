@@ -3,6 +3,7 @@
 //! of and built again for the first message that needs it.
 use crate::*;
 use std::sync::atomic::AtomicU32;
+use winrust_common::arasaka::WAIT_ARG;
 
 /// How long every screen has to stay covered, with nothing of ours in view, before the device goes: a game starting
 /// leaves its screen again and again, and an Alt+Tab is soon over.
@@ -26,8 +27,6 @@ const LAST_TIMER: usize = 64;
 pub const CARD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The seconds between two looks for that card, while the processor draws: at first, and at most once it kept failing.
 const CARD_LOOK_S: (u32, u32) = (60, 3600);
-/// The argument that hands those seconds to the next shell.
-const WAIT_ARG: &str = "--card-wait=";
 /// Those seconds, 0 while no card failed.
 static CARD_LOOK: AtomicU32 = AtomicU32::new(0);
 

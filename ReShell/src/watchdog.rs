@@ -110,15 +110,17 @@ impl Guard {
     }
 }
 
-/// Whether rs-shell is started again after it ended so, having run for `lived`: after a crash only, and `MAX_RESTARTS`
-/// times in a row at most.
-fn again(end: End, lived: Duration, restarts: &mut u32) -> bool {
+/// How long before rs-shell is started again after it ended so, having run for `lived`: after a crash only, and for ever,
+/// as it is what brings the desktop back. `restarts`: how often in a row.
+fn again(end: End, lived: Duration, restarts: &mut u32) -> Option<Duration> {
+    if !matches!(end, End::Crashed(_)) {
+        return None;
+    }
     if lived >= STABLE_SHELL {
         *restarts = 0;
     }
-    let again = matches!(end, End::Crashed(_)) && *restarts < MAX_RESTARTS;
-    *restarts += u32::from(again);
-    again
+    *restarts += 1;
+    Some(winrust_common::arasaka::restart_wait(*restarts - 1))
 }
 
 /// The process that runs `exe`, to wait on.
@@ -130,20 +132,29 @@ fn running(exe: &Path) -> Option<BarProcess> {
 
 /// Waits on the logon shell `p`, of `exe`, at no cost, and starts it again when it crashes: Windows does not, and without it
 /// nothing brings the bar back. Beside what runs (`--overlay`), as the shell mode would start the autostart programs a
-/// second time. Returns once it ended on purpose or is given up.
-fn keep_shell(exe: &Path, p: BarProcess) {
-    let mut shell = Some(p);
+/// second time. Returns once it ended on purpose.
+fn keep_shell(exe: &Path, mut shell: BarProcess) {
     let mut restarts = 0;
-    while let Some(p) = shell {
-        let since = Instant::now();
-        unsafe { WaitForSingleObject(p.handle, INFINITE) };
-        let end = end_of(p.exit_code());
-        if !again(end, since.elapsed(), &mut restarts) {
-            return log(&format!("rs-shell gone ({}), left so", how(end)));
-        }
-        let started = Command::new(exe).arg("--overlay").creation_flags(NO_WINDOW).spawn();
-        log(&format!("rs-shell gone ({}), started again: {}", how(end), started.as_ref().map_or_else(|e| e.to_string(), |_| "yes".into())));
-        shell = started.ok().and_then(|c| BarProcess::open(c.id(), PROCESS_SYNCHRONIZE));
+    let mut since = Instant::now();
+    loop {
+        unsafe { WaitForSingleObject(shell.handle, INFINITE) };
+        let end = end_of(shell.exit_code());
+        shell = loop {
+            let Some(wait) = again(end, since.elapsed(), &mut restarts) else {
+                return log(&format!("rs-shell gone ({}), left so", how(end)));
+            };
+            thread::sleep(wait);
+            since = Instant::now();
+            // the user or the installer may have started one meanwhile
+            if let Some(p) = running(exe) {
+                break p;
+            }
+            let started = Command::new(exe).arg("--overlay").creation_flags(NO_WINDOW).spawn();
+            log(&format!("rs-shell gone ({}), started again: {}", how(end), started.as_ref().map_or_else(|e| e.to_string(), |_| "yes".into())));
+            if let Some(p) = started.ok().and_then(|c| BarProcess::open(c.id(), PROCESS_SYNCHRONIZE)) {
+                break p;
+            }
+        };
     }
 }
 
@@ -344,14 +355,14 @@ mod tests {
     }
 
     #[test]
-    fn the_logon_shell_comes_back_from_a_crash_and_never_in_a_loop() {
+    fn the_logon_shell_comes_back_from_every_crash_and_ever_later() {
         let crash = End::Crashed(0xC000_0409);
         let mut n = 0;
-        let brought = (0..10).filter(|_| again(crash, Duration::from_secs(5), &mut n)).count();
-        assert_eq!(brought, MAX_RESTARTS as usize);
-        assert!(again(crash, STABLE_SHELL, &mut n), "it had run for long");
+        let waits: Vec<u64> = (0..8).map(|_| again(crash, Duration::from_secs(5), &mut n).expect("never given up").as_secs()).collect();
+        assert_eq!(waits, [0, 0, 0, 10, 20, 40, 60, 60]);
+        assert_eq!(again(crash, STABLE_SHELL, &mut n), Some(Duration::ZERO), "it had run for long");
         for end in [End::Stopped(0), End::Stopped(1), End::Stopped(u32::MAX), End::Unknown] {
-            assert!(!again(end, STABLE_SHELL, &mut 0), "{end:?}: the session's end, Explorer back, the installer, the user");
+            assert!(again(end, STABLE_SHELL, &mut 0).is_none(), "{end:?}: the session's end, Explorer back, the installer, the user");
         }
     }
 

@@ -163,6 +163,8 @@ enum CloseOutcome {
 }
 
 trait CloseEnv {
+    /// ArasakaOS is the shell here: Explorer gets nothing back.
+    fn arasaka(&mut self) -> bool;
     fn explorer_ready(&mut self) -> bool;
     fn stop_overlay(&mut self) -> Vec<SavedProc>;
     fn release_host(&mut self);
@@ -176,6 +178,10 @@ trait CloseEnv {
 }
 
 fn close_bar_with(env: &mut impl CloseEnv, wait_ticks: usize) -> CloseOutcome {
+    if env.arasaka() {
+        env.close_window();
+        return CloseOutcome::Closed;
+    }
     if env.explorer_ready() {
         let _ = env.stop_overlay();
         env.close_window();
@@ -253,6 +259,9 @@ struct RealCloseEnv {
 }
 
 impl CloseEnv for RealCloseEnv {
+    fn arasaka(&mut self) -> bool {
+        winrust_common::arasaka::installed()
+    }
     fn explorer_ready(&mut self) -> bool {
         winrust_common::settings::explorer_ready()
     }
@@ -492,6 +501,7 @@ mod tests {
         ready_seq: Vec<bool>,
         ready_i: usize,
         start_ok: bool,
+        arasaka: bool,
         overlay: Vec<SavedProc>,
         desktop: Vec<SavedProc>,
         log: Vec<String>,
@@ -503,6 +513,7 @@ mod tests {
                 ready_seq,
                 ready_i: 0,
                 start_ok,
+                arasaka: false,
                 overlay: vec![SavedProc { exe: PathBuf::from(r"C:\Program Files\rust-explorer\rs-shell.exe"), arg: "--overlay" }],
                 desktop: vec![SavedProc { exe: PathBuf::from(r"C:\Program Files\rust-explorer\rust-explorer.exe"), arg: "--desktop" }],
                 log: vec![],
@@ -511,6 +522,9 @@ mod tests {
     }
 
     impl CloseEnv for FakeCloseEnv {
+        fn arasaka(&mut self) -> bool {
+            self.arasaka
+        }
         fn explorer_ready(&mut self) -> bool {
             let v = self.ready_seq.get(self.ready_i).copied().unwrap_or_else(|| self.ready_seq.last().copied().unwrap_or(false));
             self.ready_i += 1;
@@ -557,6 +571,14 @@ mod tests {
         for (i, a) in qs.iter().enumerate() {
             assert!(qs.iter().skip(i + 1).all(|b| a != b), "two actions share a question: {qs:?}");
         }
+    }
+
+    #[test]
+    fn under_arasaka_os_the_bar_closes_and_nothing_else_moves() {
+        let mut env = FakeCloseEnv::new(vec![false], true);
+        env.arasaka = true;
+        assert_eq!(close_bar_with(&mut env, 5), CloseOutcome::Closed);
+        assert_eq!(env.log, ["close_window"]);
     }
 
     #[test]
