@@ -14,14 +14,17 @@ pub const MSG_EVENT: &str = "ArasakaOS.WinFx.Event";
 pub const MSG_CONTROL: &str = "ArasakaOS.WinFx.Control";
 /// The shell's message-only window the modules post to.
 pub const SHELL_CLASS: &str = "ArasakaOS.WinFx.Shell";
-/// Written by the shell, read by the modules: the frame every window gets (`Style`).
+/// Written by the shell, read by the modules: the frame every window gets (`Style`). It outlives the shell in the programs
+/// that hold the module, and a later shell writes on in it: another layout of `Style` takes another name.
 pub const STYLE_MAP: &str = "Local\\ArasakaOS.WinFx.Style";
-/// Written by the shell, read by the modules: the caption buttons' pictures (`buttons`).
+/// Written by the shell, read by the modules: the caption buttons' pictures (`buttons`). As lasting as `STYLE_MAP`.
 pub const BUTTONS_MAP: &str = "Local\\ArasakaOS.WinFx.Buttons";
 /// Room for the buttons' pictures: every set at the scales of a few screens. Committed, only the pages drawn take memory.
 pub const BUTTONS_BYTES: usize = 16 << 20;
 /// Set by the shell: the elevated watcher ends.
 pub const STOP_EVENT: &str = "Local\\ArasakaOS.WinFx.Stop";
+/// Held by the elevated watcher while it runs.
+pub const WATCHER: &str = "Local\\ArasakaOS.WinFx.Watcher";
 /// Made by the module once loaded, with the process id after it: a process is never loaded twice.
 pub const LOADED_PREFIX: &str = "Local\\ArasakaOS.WinFx.Loaded.";
 /// Held by the module while it acts, with the process id after it: gone once it quit or never started, the shell plays
@@ -41,13 +44,13 @@ pub mod event {
     pub const RESTORE: usize = 6;
     /// The deferred maximize or restore ran: the window stands cloaked at its new place, then `REVEAL`.
     pub const PLACED: usize = 7;
-    /// Uncloaked: the shell drops what it showed in its place.
+    /// Uncloaked, by `REVEAL` or past its time: told only, as `READY`, `KEPT` and `LEFT`.
     pub const SHOWN: usize = 8;
     /// The close was refused, by the app or a "save changes?" dialog: the window is back.
     pub const KEPT: usize = 9;
     /// The window went borderless or fullscreen: the module left it for good.
     pub const LEFT: usize = 10;
-    /// A captioned window that showed before the module came: it gets its frame, its opening was missed.
+    /// A captioned window that showed before the module came, or uncloaked: it gets its frame, its opening was missed.
     pub const LATE: usize = 11;
 }
 
@@ -281,7 +284,8 @@ pub fn readable(p: *const std::ffi::c_void, len: usize) -> usize {
 }
 
 /// A read view of the session's section `name`, its first `len` bytes or all of it for 0, with how many bytes from its
-/// start can be read: none when it is absent or fewer than `need` can be.
+/// start can be read: none when it is absent or fewer than `need` can be. The section stays open for good: its name goes
+/// with its last handle, and a shell started again would write in another one.
 pub fn open_view(name: &str, len: usize, need: usize) -> Option<(*mut u8, usize)> {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
@@ -293,15 +297,15 @@ pub fn open_view(name: &str, len: usize, need: usize) -> Option<(*mut u8, usize)
             return None;
         }
         let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, len);
-        // the view keeps the section
-        CloseHandle(map);
         let p = view.Value.cast::<u8>();
         if p.is_null() {
+            CloseHandle(map);
             return None;
         }
         let n = readable(p.cast(), if len == 0 { usize::MAX } else { len });
         if n < need.max(1) {
             UnmapViewOfFile(view);
+            CloseHandle(map);
             return None;
         }
         Some((p, n))

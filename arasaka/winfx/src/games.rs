@@ -14,9 +14,12 @@ use std::{
 use windows_sys::Win32::{
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::{
+        Com::CoTaskMemFree,
         Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW},
+        SystemInformation::GetSystemWindowsDirectoryW,
         WindowsProgramming::DRIVE_FIXED,
     },
+    UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
 };
 
 /// Anti-cheat vendors' components, by the start of a file or folder name.
@@ -121,7 +124,7 @@ fn libraries() -> Vec<PathBuf> {
             }
         }
     }
-    let epic = std::env::var_os("ProgramData").map(|p| Path::new(&p).join(r"Epic\EpicGamesLauncher\Data\Manifests"));
+    let epic = program_data().map(|p| p.join(r"Epic\EpicGamesLauncher\Data\Manifests"));
     for f in epic.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
         let text = std::fs::read_to_string(f.path()).unwrap_or_default();
         if let Some(p) = text.split("\"InstallLocation\"").nth(1).and_then(|r| r.split('"').nth(1)) {
@@ -241,9 +244,22 @@ pub fn shared_host(exe: &Path, windir: &Path) -> bool {
     SHARED_HOSTS.contains(&name.as_str()) && exe.to_string_lossy().eq_ignore_ascii_case(&windir.join("System32").join(&name).to_string_lossy())
 }
 
-/// Windows' folder.
+/// Windows' folder, as Windows tells it: the elevated watcher takes none from the environment, the user's to write.
 pub fn windir() -> PathBuf {
-    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() { PathBuf::from(r"C:\Windows") } else { PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
+}
+
+/// The programs' shared data folder, as Windows tells it.
+fn program_data() -> Option<PathBuf> {
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        let found = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) == 0;
+        let dir = found.then(|| PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&i| *p.add(i) != 0).count()))));
+        CoTaskMemFree(p.cast());
+        dir
+    }
 }
 
 /// A game store, or a launcher by its name.

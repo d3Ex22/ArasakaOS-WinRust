@@ -1,5 +1,5 @@
 //! The shell's end: the window the modules post to, the style they read, the stop of the elevated watcher.
-use crate::{BUTTONS_BYTES, BUTTONS_MAP, HELD_PREFIX, MSG_CONTROL, MSG_EVENT, SHELL_CLASS, STOP_EVENT, STYLE_MAP, Style, buttons, control, flag, wide};
+use crate::{BUTTONS_BYTES, BUTTONS_MAP, HELD_PREFIX, MSG_CONTROL, MSG_EVENT, SHELL_CLASS, STOP_EVENT, STYLE_MAP, Style, WATCHER, buttons, control, flag, wide};
 use std::{
     ptr::{null, null_mut},
     sync::atomic::{
@@ -9,7 +9,7 @@ use std::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, TRUE, WPARAM},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, TRUE, WPARAM},
     Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HDC, SelectObject},
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -51,6 +51,12 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 pub fn held(pid: u32) -> bool {
     let m = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(&format!("{HELD_PREFIX}{pid}")).as_ptr()) };
     !m.is_null() && unsafe { CloseHandle(m) } != 0
+}
+
+/// Whether the mutex `name` exists, one this process may not open included.
+fn exists(name: &str) -> bool {
+    let m = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(name).as_ptr()) };
+    if m.is_null() { unsafe { GetLastError() != ERROR_FILE_NOT_FOUND } } else { unsafe { CloseHandle(m) != 0 } }
 }
 
 pub fn pid_of(h: isize) -> u32 {
@@ -128,8 +134,8 @@ impl Hub {
         self.style
     }
 
-    /// The style the modules take. Turned off, every module lets go and the watcher ends; true when it turned on, for
-    /// the shell to start the watcher.
+    /// The style the modules take. Turned off, every module lets go and the watcher ends; true for the shell to start the
+    /// watcher: it turned on, or the watcher it started is gone.
     pub fn set(&mut self, style: Style) -> bool {
         let on = style.flags & flag::ON != 0;
         unsafe {
@@ -139,7 +145,7 @@ impl Hub {
                 SetEvent(self.stop);
             }
         }
-        let started = on && !self.watched;
+        let started = on && !(self.watched && exists(WATCHER));
         self.watched = on;
         let was = self.style;
         if (Style { version: was.version, ..style }) != was {
@@ -324,6 +330,38 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(map);
         }
+    }
+
+    #[test]
+    fn a_section_keeps_its_name_once_a_module_reads_it() {
+        let name = format!("Local\\ArasakaOS.WinFx.Test.Lasting.{}", std::process::id());
+        let (map, view) = create_view(&name, 64).expect("a section of its own");
+        let (read, _) = crate::open_view(&name, 64, 64).expect("read by a module");
+        unsafe {
+            view.write_volatile(7);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            CloseHandle(map);
+        }
+        // the shell started again
+        let (map, view) = create_view(&name, 64).expect("opened again");
+        unsafe {
+            assert_eq!(view.read_volatile(), 7, "the same section");
+            view.write_volatile(8);
+            assert_eq!(read.read_volatile(), 8, "the module reads what the new shell writes");
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            CloseHandle(map);
+        }
+    }
+
+    #[test]
+    fn a_mutex_exists_as_long_as_it_is_held() {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = format!("Local\\ArasakaOS.WinFx.Test.Watcher.{}", std::process::id());
+        assert!(!exists(&name));
+        let m = unsafe { CreateMutexW(null(), 0, wide(&name).as_ptr()) };
+        assert!(exists(&name));
+        unsafe { CloseHandle(m) };
+        assert!(!exists(&name));
     }
 
     #[test]
