@@ -1,15 +1,20 @@
-//! Each captioned window the module holds: cloaked from its creation until the shell played its opening, its commands
-//! held back until the shell played them, and its frame.
-use crate::{appsdk, band, caption, contour, control_msg, frame, guard, notify, quitting, shell_listens, style};
+//! Each captioned window the module holds: cloaked as it shows until the shell played its opening, its commands held back
+//! until the shell played them, and its frame. A hidden window is never cloaked: the ones it owns would be too. What waits
+//! for the shell or for the program itself waits for a time only: past it the module's own thread lets the window go
+//! (`expire`), whether or not the program still answers.
+use crate::{appsdk, band, caption, contour, control_msg, frame, guard, notify, quitting, shell_listens, style, wake};
 use arasaka_winfx::{control, event, flag};
 use std::sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+        Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     },
-    System::Threading::GetCurrentThreadId,
+    System::{
+        SystemInformation::GetTickCount64,
+        Threading::{GetCurrentThreadId, INFINITE},
+    },
     UI::{
         Accessibility::HWINEVENTHOOK,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -18,7 +23,6 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS_ID: usize = 0xA7A5_0F00;
-const TIMER_ID: usize = 0xA7A5_0F01;
 /// Waited for the shell when the style names no time, and the bounds of the time it names: a window never stays
 /// hidden long behind a shell that does not answer.
 const FALLBACK_WAIT_MS: u32 = 800;
@@ -44,14 +48,18 @@ enum Kind {
 
 struct Win {
     hwnd: usize,
+    /// Cloaked by us.
     cloaked: bool,
-    /// Created cloaked, not shown yet.
+    /// Cloaked by its program: what our cloak gives back.
+    hidden: bool,
+    /// When the window is let go, in ms since the system started: 0 while nothing waits.
+    until: u64,
+    /// Not shown yet: its opening is to be played.
     opening: bool,
     /// A command held back, with the message that carried it.
     held: Option<(Kind, WPARAM, LPARAM)>,
     /// The command runs: its messages pass.
     running: bool,
-    closing: bool,
 }
 
 fn with<R>(h: HWND, f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -94,18 +102,90 @@ pub(crate) fn adoptable(h: HWND) -> bool {
     }
 }
 
+/// Cloaks `h` for a time (`arm`), or gives it back as its program has it. Called from any thread of the process.
 fn cloak(h: HWND, on: bool) {
-    let v: i32 = on.into();
-    unsafe { DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, (&raw const v).cast(), 4) };
-    with(h, |w| w.cloaked = on);
+    let set = |on: bool| {
+        let v = i32::from(on);
+        unsafe { DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, (&raw const v).cast(), 4) >= 0 }
+    };
+    if on {
+        let until = with(h, |w| {
+            w.cloaked = true;
+            w.until
+        });
+        if until == Some(0) {
+            arm(h);
+        }
+        set(true);
+        // let go meanwhile
+        if with(h, |w| w.cloaked) == Some(true) {
+            return;
+        }
+    }
+    let back = with(h, |w| {
+        w.cloaked = false;
+        if w.held.is_none() {
+            w.until = 0;
+        }
+        w.hidden
+    })
+    .unwrap_or(false);
+    let mut done = set(back);
+    // the program asked on its own thread meanwhile: it has the last word
+    if let Some(now) = with(h, |w| w.hidden).filter(|&now| now != back) {
+        done = set(now);
+    }
+    if !done {
+        // docked into another window, which DWM does not take: once it stands alone again (`settle`)
+        with(h, |w| w.cloaked = true);
+    }
 }
 
-fn arm_timeout(h: HWND) {
+/// `h` waits, from now, no longer than the style says.
+fn arm(h: HWND) {
     let ms = match style().timeout_ms {
         0 => FALLBACK_WAIT_MS,
         ms => ms.clamp(WAIT_MS.0, WAIT_MS.1),
     };
-    unsafe { SetTimer(h, TIMER_ID, ms, None) };
+    with(h, |w| w.until = unsafe { GetTickCount64() } + u64::from(ms));
+    wake();
+}
+
+/// Lets go of every window that waited its time: shown, and its command run on its own thread. How long until the next
+/// one's, in ms, `INFINITE` when none waits.
+pub(crate) fn expire() -> u32 {
+    let now = unsafe { GetTickCount64() };
+    let (mut due, mut next) = (Vec::new(), None);
+    for w in WINS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|w| w.until != 0) {
+        if w.until <= now {
+            w.until = 0;
+            due.push((w.hwnd, w.held.is_some()));
+        } else {
+            next = Some(next.map_or(w.until, |n: u64| n.min(w.until)));
+        }
+    }
+    for (h, held) in due {
+        reveal(h as HWND);
+        if held {
+            unsafe { PostMessageW(h as HWND, control_msg(), control::PROCEED, 0) };
+        }
+    }
+    next.map_or(INFINITE, |n| (n - now) as u32)
+}
+
+/// Uncloaks `h` when DWM refused it before, once it is a window of the desktop.
+fn settle(h: HWND) {
+    if with(h, |w| w.cloaked && w.until == 0) == Some(true) && unsafe { GetAncestor(h, GA_PARENT) == GetDesktopWindow() } {
+        cloak(h, false);
+    }
+}
+
+/// The program cloaks `h` or uncloaks it: kept for when ours ends, true while it lasts.
+pub(crate) fn asked_cloak(h: HWND, on: bool) -> bool {
+    with(h, |w| {
+        w.hidden = on;
+        w.cloaked
+    }) == Some(true)
 }
 
 /// A window without a caption over its whole monitor: a game, a video, a browser in fullscreen.
@@ -124,27 +204,32 @@ fn borderless_fullscreen(h: HWND) -> bool {
     }
 }
 
+/// Whether its program cloaked `h` before we held it: an owned window tells its owner's cloak as its own.
+fn cloaked_before(h: HWND) -> bool {
+    let mut v = 0u32;
+    unsafe { GetWindow(h, GW_OWNER).is_null() && DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&raw mut v).cast(), 4) >= 0 && v & DWM_CLOAKED_APP != 0 }
+}
+
 fn hosted(h: HWND) -> bool {
     HOSTED.contains(&class_of(h).as_str())
 }
 
-/// Takes `h` on its own thread: cloaked when `opening`, its frame painted.
-fn take(h: HWND, opening: bool) {
-    let motion = opening && style().has(flag::MOTION) && !hosted(h);
+/// Takes `h` on its own thread: its opening played once it shows when `opening`, its frame painted.
+pub(crate) fn take(h: HWND, opening: bool) {
+    let opening = opening && style().has(flag::MOTION) && !hosted(h);
     {
         let mut wins = WINS.lock().unwrap_or_else(|e| e.into_inner());
         if wins.iter().any(|w| w.hwnd == h as usize) {
             return;
         }
-        wins.push(Win { hwnd: h as usize, cloaked: false, opening: motion, held: None, running: false, closing: false });
+        wins.push(Win { hwnd: h as usize, cloaked: false, hidden: cloaked_before(h), until: 0, opening, held: None, running: false });
     }
     unsafe {
-        SetWindowSubclass(h, Some(subclass), SUBCLASS_ID, 0);
+        if SetWindowSubclass(h, Some(subclass), SUBCLASS_ID, 0) == 0 {
+            return drop_win(h);
+        }
         // a shell without elevation drives an elevated app
         ChangeWindowMessageFilterEx(h, control_msg(), MSGFLT_ALLOW, std::ptr::null_mut());
-    }
-    if motion {
-        cloak(h, true);
     }
     settle_adoptions();
     // the libraries a program loads for its windows are there once it makes one
@@ -155,10 +240,7 @@ fn take(h: HWND, opening: bool) {
 
 /// Lets go of `h` on its own thread: shown, its frame the system's, its messages its own.
 fn release(h: HWND, why: usize) {
-    unsafe {
-        KillTimer(h, TIMER_ID);
-        RemoveWindowSubclass(h, Some(subclass), SUBCLASS_ID);
-    }
+    unsafe { RemoveWindowSubclass(h, Some(subclass), SUBCLASS_ID) };
     let cloaked = with(h, |w| w.cloaked).unwrap_or(false);
     if cloaked {
         cloak(h, false);
@@ -168,18 +250,25 @@ fn release(h: HWND, why: usize) {
     frame::clear(h);
     caption::give_back(h);
     appsdk::give_back(h);
-    WINS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.hwnd != h as usize);
+    drop_win(h);
     notify(why, h as isize);
 }
 
-/// The module quits: each window lets go on its own thread, and the windows still waiting to be adopted stay as they
-/// are.
+fn drop_win(h: HWND) {
+    WINS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.hwnd != h as usize);
+}
+
+/// The module quits: each window shows now and lets go on its own thread, and the windows still waiting to be adopted
+/// stay as they are.
 pub(crate) fn release_all() {
     for (_, hook, _) in ADOPTING.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         unsafe { UnhookWindowsHookEx(hook as HHOOK) };
     }
-    let all: Vec<usize> = WINS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|w| w.hwnd).collect();
-    for h in all {
+    let all: Vec<(usize, bool)> = WINS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|w| (w.hwnd, w.cloaked)).collect();
+    for (h, cloaked) in all {
+        if cloaked {
+            cloak(h as HWND, false);
+        }
         unsafe { PostMessageW(h as HWND, control_msg(), control::QUIT, 0) };
     }
 }
@@ -250,7 +339,14 @@ pub(crate) unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND
     }
 }
 
-/// `h` shows: left alone in fullscreen, else dressed, and played in if it was made cloaked.
+/// `h` is about to show for the first time: cloaked, to be played in.
+fn showing(h: HWND) {
+    if with(h, |w| w.opening && !w.cloaked && !w.hidden) == Some(true) && style().has(flag::MOTION) && shell_listens() {
+        cloak(h, true);
+    }
+}
+
+/// `h` shows: left alone in fullscreen, else dressed, and played in if it shows cloaked.
 fn shown(h: HWND) {
     if borderless_fullscreen(h) {
         if with(h, |_| ()).is_some() {
@@ -264,13 +360,20 @@ fn shown(h: HWND) {
         }
         dress(h);
     }
-    if with(h, |w| std::mem::replace(&mut w.opening, false)) == Some(true) {
-        if notify(event::OPEN, h as isize) { arm_timeout(h) } else { cloak(h, false) }
+    match with(h, |w| (std::mem::replace(&mut w.opening, false), w.cloaked)) {
+        Some((true, true)) => await_shell(h, event::OPEN),
+        // it shows already, or its program cloaked it: its opening is missed
+        Some((true, false)) => _ = notify(event::LATE, h as isize),
+        _ => settle(h),
     }
 }
 
+/// `h` stands cloaked until the shell played `ev`: shown at once when no shell listens.
+fn await_shell(h: HWND, ev: usize) {
+    if notify(ev, h as isize) { arm(h) } else { cloak(h, false) }
+}
+
 fn reveal(h: HWND) {
-    unsafe { KillTimer(h, TIMER_ID) };
     if with(h, |w| w.cloaked) == Some(true) {
         cloak(h, false);
         notify(event::SHOWN, h as isize);
@@ -279,42 +382,44 @@ fn reveal(h: HWND) {
 
 /// Runs the held command, the window cloaked by the shell meanwhile.
 fn proceed(h: HWND) {
-    unsafe { KillTimer(h, TIMER_ID) };
-    let Some(Some((kind, wp, lp))) = with(h, |w| {
-        w.running = true;
-        w.closing = w.held.is_some_and(|c| c.0 == Kind::Close);
-        w.held.take()
-    }) else {
-        return;
-    };
-    unsafe { DefSubclassProc(h, WM_SYSCOMMAND, wp, lp) };
-    if unsafe { IsWindow(h) } == 0 {
+    let Some((kind, wp, lp)) = with(h, |w| w.held.take()).flatten() else { return };
+    // a window that shows again meanwhile, for a dialog or past its time, has nothing left to play
+    if !run(h, wp, lp).1 {
         return;
     }
-    with(h, |w| (w.running, w.closing) = (false, false));
     match kind {
         Kind::Minimize => cloak(h, false),
-        Kind::Zoom => {
-            notify(event::PLACED, h as isize);
-            arm_timeout(h);
-        }
-        // a dialog during the close brought it back already
-        Kind::Close if with(h, |w| w.cloaked) == Some(true) => {
+        Kind::Zoom => await_shell(h, event::PLACED),
+        Kind::Close => {
             cloak(h, false);
             notify(event::KEPT, h as isize);
         }
-        Kind::Close => {}
     }
+}
+
+/// The program runs system command `wp` on `h`, which waits a time of its own for it: what it answered, and whether `h`
+/// is still there and cloaked.
+fn run(h: HWND, wp: WPARAM, lp: LPARAM) -> (LRESULT, bool) {
+    with(h, |w| w.running = true);
+    if with(h, |w| w.cloaked) == Some(true) {
+        arm(h);
+    }
+    let r = unsafe { DefSubclassProc(h, WM_SYSCOMMAND, wp, lp) };
+    let cloaked = with(h, |w| {
+        w.running = false;
+        w.cloaked
+    });
+    (r, cloaked == Some(true))
 }
 
 /// Holds command `kind` back until the shell played it: false when it runs now.
 fn hold(h: HWND, kind: Kind, ev: usize, wp: WPARAM, lp: LPARAM) -> bool {
-    let free = with(h, |w| !w.running && w.held.is_none() && !w.opening).unwrap_or(false);
+    let free = with(h, |w| !w.running && w.held.is_none() && !w.opening && !w.hidden).unwrap_or(false);
     if !free || hosted(h) || ENDING.load(Relaxed) || !style().has(flag::MOTION) || unsafe { IsWindowVisible(h) } == 0 || !notify(ev, h as isize) {
         return false;
     }
     with(h, |w| w.held = Some((kind, wp, lp)));
-    arm_timeout(h);
+    arm(h);
     true
 }
 
@@ -328,14 +433,13 @@ unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _:
 unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
-            KillTimer(h, TIMER_ID);
             RemoveWindowSubclass(h, Some(subclass), SUBCLASS_ID);
             caption::forget(h);
             band::forget(h);
             contour::forget(h);
             frame::forget(h);
             appsdk::forget(h);
-            WINS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.hwnd != h as usize);
+            drop_win(h);
             return DefSubclassProc(h, msg, wp, lp);
         }
         if quitting() {
@@ -359,6 +463,19 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             return 0;
         }
+        let shows = match msg {
+            WM_SHOWWINDOW | WM_SETREDRAW => wp != 0,
+            WM_WINDOWPOSCHANGING => (*(lp as *const WINDOWPOS)).flags & SWP_SHOWWINDOW != 0,
+            WM_STYLECHANGING => wp as i32 == GWL_STYLE && (*(lp as *const STYLESTRUCT)).styleNew & WS_VISIBLE != 0,
+            _ => false,
+        };
+        if shows && IsWindowVisible(h) == 0 {
+            showing(h);
+        }
+        // about to be docked into another window, where DWM no longer takes its cloak back
+        if msg == WM_STYLECHANGING && wp as i32 == GWL_STYLE && (*(lp as *const STYLESTRUCT)).styleNew & WS_CHILD != 0 {
+            reveal(h);
+        }
         if msg == WM_NCACTIVATE {
             let r = caption::message(h, msg, wp, lp).or_else(|| frame::message(h, msg, wp, lp)).unwrap_or_else(|| DefSubclassProc(h, msg, wp, lp));
             contour::activate(h, wp != 0);
@@ -374,20 +491,14 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return r;
         }
         match msg {
-            WM_TIMER if wp == TIMER_ID => {
-                // the shell did not answer in time: the window acts alone
-                if with(h, |w| w.held.is_some()) == Some(true) {
-                    proceed(h);
-                }
-                reveal(h);
-                return 0;
-            }
             WM_SYSCOMMAND => {
                 let cmd = (wp & 0xFFF0) as u32;
-                if cmd == SC_RESTORE && IsIconic(h) != 0 && style().has(flag::MOTION) && with(h, |w| !w.running) == Some(true) && shell_listens() && !hosted(h) {
+                if cmd == SC_RESTORE && IsIconic(h) != 0 && style().has(flag::MOTION) && with(h, |w| !w.running && !w.hidden) == Some(true) && shell_listens() && !hosted(h) {
                     cloak(h, true);
-                    let r = DefSubclassProc(h, msg, wp, lp);
-                    if notify(event::RESTORE, h as isize) { arm_timeout(h) } else { cloak(h, false) }
+                    let (r, cloaked) = run(h, wp, lp);
+                    if cloaked {
+                        await_shell(h, event::RESTORE);
+                    }
                     return r;
                 }
                 let kind = match cmd {
@@ -403,8 +514,8 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return 0;
                 }
             }
-            // a "save changes?" dialog during the close: the window comes back at once
-            WM_ENABLE if wp == 0 && with(h, |w| w.closing && w.cloaked) == Some(true) => {
+            // a dialog during the command, "save changes?" for one: the window comes back at once
+            WM_ENABLE if wp == 0 && with(h, |w| w.running && w.cloaked) == Some(true) => {
                 cloak(h, false);
                 notify(event::KEPT, h as isize);
             }
@@ -420,8 +531,13 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         let r = DefSubclassProc(h, msg, wp, lp);
         if msg == WM_WINDOWPOSCHANGED {
+            // its frame laid again, the caption the system draws may have come or gone
+            if (*(lp as *const WINDOWPOS)).flags & SWP_FRAMECHANGED != 0 && caption::changed(h) {
+                dress(h);
+            }
             caption::square(h);
             contour::follow(h);
+            settle(h);
         }
         // redrawing turned back on shows a hidden window without the event of one that shows
         if matches!(msg, WM_SETREDRAW | WM_STYLECHANGED | WM_WINDOWPOSCHANGED | WM_ACTIVATE | WM_PAINT) && IsWindowVisible(h) != 0 && with(h, |w| w.opening) == Some(true) {
@@ -434,27 +550,170 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::{null, null_mut};
+    use crate::stand_in::{PAST, cloaked, ignore, pump, show, told, window};
+    use std::ptr::null_mut;
+
+    /// A window the module holds from its creation.
+    fn held(owner: HWND) -> HWND {
+        let h = window(owner, None);
+        take(h, true);
+        h
+    }
+
+    /// As `held`, the shell answering nothing about it.
+    fn unanswered() -> HWND {
+        let h = held(null_mut());
+        ignore(h);
+        h
+    }
+
+    fn command(h: HWND, cmd: u32) {
+        unsafe { PostMessageW(h, WM_SYSCOMMAND, cmd as WPARAM, 0) };
+    }
 
     #[test]
-    fn a_window_shown_by_its_redrawing_is_not_left_cloaked() {
+    fn a_window_shows_cloaked_then_plays_in() {
+        let h = held(null_mut());
+        assert!(!cloaked(h), "hidden");
+        show(h);
+        assert!(cloaked(h));
+        assert!(pump(|| !cloaked(h)));
+        assert_eq!((told(h, event::OPEN), told(h, event::LATE)), (1, 0));
+        assert_eq!(with(h, |w| w.until), Some(0), "nothing waits any more");
+        unsafe { DestroyWindow(h) };
+    }
+
+    #[test]
+    fn a_dialog_shows_before_the_window_that_owns_it() {
+        let main = held(null_mut());
+        let dialog = held(main);
+        show(dialog);
+        assert!(pump(|| !cloaked(dialog)));
+        unsafe { DestroyWindow(main) };
+    }
+
+    #[test]
+    fn a_window_whose_thread_works_shows_all_the_same() {
+        let h = unanswered();
+        show(h);
+        assert!(cloaked(h));
+        std::thread::sleep(PAST);
+        assert!(!cloaked(h));
+        unsafe { DestroyWindow(h) };
+    }
+
+    #[test]
+    fn a_window_whose_program_takes_its_messages_shows_all_the_same() {
+        let h = held(null_mut());
+        show(h);
+        assert!(cloaked(h));
+        unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, DefWindowProcW as *const () as _) };
+        assert!(pump(|| !cloaked(h)));
+        unsafe { DestroyWindow(h) };
+        drop_win(h);
+    }
+
+    /// Asks whether to save when it closes, in a loop of its own, its window left enabled.
+    unsafe extern "system" fn asking(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe {
-            let class = arasaka_winfx::wide("Static");
-            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_CAPTION, -9000, -9000, 50, 50, null_mut(), null_mut(), null_mut(), null());
-            take(h, false);
-            with(h, |w| w.opening = true);
-            cloak(h, true);
+            if msg == WM_CLOSE {
+                SetPropA(h, c"asked".as_ptr().cast(), 1 as _);
+                if cloaked(h) && pump(|| !cloaked(h)) {
+                    SetPropA(h, c"shown".as_ptr().cast(), 1 as _);
+                }
+                return 0;
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+    }
+
+    #[test]
+    fn a_window_asking_before_it_closes_shows_again() {
+        let h = window(null_mut(), Some(asking));
+        let has = |name: &std::ffi::CStr| unsafe { !GetPropA(h, name.as_ptr().cast()).is_null() };
+        take(h, true);
+        show(h);
+        assert!(pump(|| !cloaked(h)));
+        command(h, SC_CLOSE);
+        assert!(pump(|| has(c"asked")));
+        assert!(has(c"shown"), "while it asks");
+        assert!(!cloaked(h));
+        unsafe { DestroyWindow(h) };
+    }
+
+    #[test]
+    fn a_command_the_shell_does_not_answer_runs_alone() {
+        let h = held(null_mut());
+        show(h);
+        assert!(pump(|| !cloaked(h)));
+        ignore(h);
+        command(h, SC_CLOSE);
+        assert!(pump(|| unsafe { IsWindow(h) } == 0));
+        assert_eq!(told(h, event::CLOSE), 1);
+    }
+
+    #[test]
+    fn a_late_answer_leaves_the_next_command_to_play() {
+        let h = window(null_mut(), Some(asking));
+        take(h, true);
+        show(h);
+        assert!(pump(|| !cloaked(h)));
+        unsafe { SendMessageW(h, control_msg(), control::PROCEED, 0) };
+        command(h, SC_CLOSE);
+        assert!(pump(|| told(h, event::CLOSE) == 1));
+        unsafe { DestroyWindow(h) };
+    }
+
+    #[test]
+    fn a_window_docked_while_cloaked_shows_once_it_stands_alone() {
+        unsafe {
+            let host = window(null_mut(), None);
+            show(host);
+            let (h, abrupt) = (unanswered(), unanswered());
+            show(h);
+            SetWindowLongPtrW(h, GWL_STYLE, (WS_CHILD | WS_VISIBLE) as _);
+            assert!(!cloaked(h), "before it is docked");
+            SetParent(h, host);
+            show(abrupt);
+            SetParent(abrupt, host);
+            std::thread::sleep(PAST);
+            SetParent(abrupt, null_mut());
+            assert!(pump(|| !cloaked(abrupt)), "docked with its style as it was");
+            DestroyWindow(abrupt);
+            DestroyWindow(host);
+        }
+    }
+
+    #[test]
+    fn a_programs_own_cloak_stays() {
+        let ask = |h: HWND, on: i32| assert_eq!(unsafe { guard::set_attribute(h, DWMWA_CLOAK as u32, (&raw const on).cast(), 4) }, 0);
+        let h = held(null_mut());
+        ask(h, 1);
+        show(h);
+        assert!(!pump(|| !cloaked(h)), "cloaked before it shows");
+        assert_eq!(told(h, event::OPEN), 0, "no opening for what does not show");
+        ask(h, 0);
+        assert!(!cloaked(h));
+        let g = unanswered();
+        show(g);
+        ask(g, 1);
+        std::thread::sleep(PAST);
+        assert_eq!(with(g, |w| w.cloaked), Some(false));
+        assert!(cloaked(g), "asked under ours, kept once ours ends");
+        ask(g, 0);
+        assert!(!cloaked(g));
+        unsafe { (DestroyWindow(h), DestroyWindow(g)) };
+    }
+
+    #[test]
+    fn a_window_shown_by_its_redrawing_plays_in() {
+        unsafe {
+            let h = held(null_mut());
             SendMessageW(h, WM_SETREDRAW, 0, 0);
             assert_eq!(with(h, |w| w.opening), Some(true), "still hidden");
             SendMessageW(h, WM_SETREDRAW, 1, 0);
             assert_ne!(IsWindowVisible(h), 0);
-            assert_eq!(with(h, |w| w.opening), Some(false));
-            // a running shell may have been told, and does not answer for a program it does not hold: the timer does
-            let mut msg = std::mem::zeroed();
-            while with(h, |w| w.cloaked) == Some(true) && GetMessageW(&mut msg, h, 0, 0) > 0 {
-                DispatchMessageW(&msg);
-            }
-            assert_eq!(with(h, |w| w.cloaked), Some(false));
+            assert!(pump(|| told(h, event::OPEN) == 1 && !cloaked(h)));
             DestroyWindow(h);
         }
     }

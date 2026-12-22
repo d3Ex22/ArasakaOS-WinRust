@@ -7,7 +7,7 @@
 //! Both run from ArasakaOS's folder in Program Files and refuse any other.
 #![windows_subsystem = "windows"]
 use arasaka_winfx::{
-    LOADED_PREFIX, STOP_EVENT,
+    LOADED_PREFIX, STOP_EVENT, WATCHER,
     games::{self, Ancestor, Filter, Leave},
     inject, trust, wide,
 };
@@ -21,7 +21,7 @@ use std::{
 use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
     Win32::{
-        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE, STILL_ACTIVE, HWND, INVALID_HANDLE_VALUE, LPARAM, UNICODE_STRING},
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE, STILL_ACTIVE, HWND, INVALID_HANDLE_VALUE, LPARAM, UNICODE_STRING, WAIT_OBJECT_0},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             WindowsAndMessaging::{
@@ -41,7 +41,7 @@ use windows_sys::{
         System::{
             Diagnostics::{Etw::*, ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS}},
             Threading::{
-                GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenEventW, OpenMutexW, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenEventW, OpenMutexW, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
                 PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW,
             },
         },
@@ -701,6 +701,30 @@ unsafe extern "system" fn on_shown(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, 
     }
 }
 
+/// The trace of the processes started from now on: none when Windows has no session left for it, or refuses it.
+fn follow_starts() -> Option<PROCESSTRACE_HANDLE> {
+    unsafe {
+        // a session left by a watcher that was killed
+        stop_session();
+        let mut pr = properties();
+        let mut control = CONTROLTRACE_HANDLE::default();
+        if StartTraceW(&mut control, wide(SESSION).as_ptr(), &mut pr.p) != 0 {
+            return None;
+        }
+        let mut name = wide(SESSION);
+        let mut log: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
+        log.LoggerName = name.as_mut_ptr();
+        log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.Anonymous2.EventRecordCallback = Some(on_record);
+        let enabled = EnableTraceEx2(control, &KERNEL_PROCESS, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION as u8, KEYWORD_PROCESS, 0, 0, null()) == 0;
+        let trace = enabled.then(|| OpenTraceW(&mut log)).filter(|t| t.Value != u64::MAX);
+        if trace.is_none() {
+            stop_session();
+        }
+        trace
+    }
+}
+
 fn watch(dir: PathBuf) -> i32 {
     unsafe {
         let stop = OpenEventW(SYNCHRONIZE, 0, wide(STOP_EVENT).as_ptr());
@@ -708,34 +732,17 @@ fn watch(dir: PathBuf) -> i32 {
         if stop.is_null() {
             return 1;
         }
+        // held until this process ends: the shell starts a watcher again when none runs
+        CreateMutexW(null(), 0, wide(WATCHER).as_ptr());
         let mut session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
         SESSION_ID.store(session, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         let _ = STARTS.set(tx);
         std::thread::spawn(move || judge_all(&dir, &me, &rx));
-        // a session left by a watcher that was killed
-        stop_session();
-        let mut pr = properties();
-        let mut control = CONTROLTRACE_HANDLE::default();
-        if StartTraceW(&mut control, wide(SESSION).as_ptr(), &mut pr.p) != 0 {
-            return 1;
-        }
-        if EnableTraceEx2(control, &KERNEL_PROCESS, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION as u8, KEYWORD_PROCESS, 0, 0, null()) != 0 {
-            stop_session();
-            return 1;
-        }
-        let mut name = wide(SESSION);
-        let mut log: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
-        log.LoggerName = name.as_mut_ptr();
-        log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        log.Anonymous2.EventRecordCallback = Some(on_record);
-        let trace = OpenTraceW(&mut log);
-        if trace.Value == u64::MAX {
-            stop_session();
-            return 1;
-        }
-        let reader = std::thread::spawn(move || ProcessTrace(&trace, 1, null(), null()));
+        // without the starts, the windows shown are enough: a program whose starter is gone unjudged is then refused
+        let trace = follow_starts();
+        let reader = trace.map(|t| std::thread::spawn(move || ProcessTrace(&t, 1, null(), null())));
         // the windows shown, heard on this thread's messages
         let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(on_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         // the programs already showing a window get it too, once no window shown from now on can be missed: their
@@ -745,16 +752,18 @@ fn watch(dir: PathBuf) -> i32 {
                 let _ = tx.send((pid, Seen::Window));
             }
         }
-        while MsgWaitForMultipleObjects(1, &stop, 0, INFINITE, QS_ALLINPUT) != 0 {
+        while MsgWaitForMultipleObjects(1, &stop, 0, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1 {
             let mut m: MSG = std::mem::zeroed();
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&m);
             }
         }
         UnhookWinEvent(hook);
-        stop_session();
-        CloseTrace(trace);
-        let _ = reader.join();
+        if let (Some(trace), Some(reader)) = (trace, reader) {
+            stop_session();
+            CloseTrace(trace);
+            let _ = reader.join();
+        }
         CloseHandle(stop);
         0
     }
@@ -766,6 +775,16 @@ mod tests {
 
     fn known(born: u64, parent: u32, name: &str, refused: bool) -> Known {
         Known { born, parent, name: name.into(), refused }
+    }
+
+    #[test]
+    fn without_the_starts_a_starter_gone_refuses() {
+        let shell = |id: u32| (id == 1).then(|| (PathBuf::from(r"C:\ArasakaOS\arasaka-shell.exe"), 10, false, false));
+        let none = Verdicts::default();
+        let direct = ancestors(3, 30, &HashMap::from([(3, 1), (1, 0)]), &none, shell, GENERATIONS);
+        assert!(direct.iter().all(|a| !a.refused), "started by the shell that runs");
+        let orphan = ancestors(3, 30, &HashMap::from([(3, 2), (2, 1), (1, 0)]), &none, shell, GENERATIONS);
+        assert!(orphan.last().is_some_and(|a| a.refused), "by one gone that nothing tells of");
     }
 
     #[test]

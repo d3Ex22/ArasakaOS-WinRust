@@ -51,6 +51,13 @@ fn map() -> Option<*mut u8> {
     }
 }
 
+/// The pictures at `p`, `len` bytes, in place of the shell's map.
+#[cfg(test)]
+pub(crate) fn stand_in(p: *mut u8, len: usize) {
+    LEN.store(len, Relaxed);
+    VIEW.store(p, Release);
+}
+
 /// The pictures of the map at `base`, `len` bytes, when drawn for style `version` and laid out whole within it.
 ///
 /// # Safety

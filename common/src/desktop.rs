@@ -27,15 +27,27 @@ pub fn toggle_report() -> (usize, usize) {
         let untouched = !st.0.is_empty() && st.0.iter().all(|&h| IsWindow(h as HWND) == 0 || IsIconic(h as HWND) != 0) && v.iter().all(|h| st.1.contains(h));
         if untouched || v.is_empty() {
             // back in the order they lay in: the lowest first, so the one that was in front ends in front
-            st.0.iter().rev().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
+            st.0.iter().rev().for_each(|&h| { if IsWindow(h as HWND) != 0 { show(h as HWND, SW_RESTORE); } });
             let n = st.0.len();
             *st = (Vec::new(), Vec::new());
             (0, n)
         } else {
-            v.iter().for_each(|&h| { ShowWindow(h as HWND, SW_MINIMIZE); });
+            v.iter().for_each(|&h| show(h as HWND, SW_MINIMIZE));
             let stayed = open_windows();
             *st = (v.into_iter().filter(|h| !stayed.contains(h)).collect(), stayed);
             (st.0.len(), 0)
+        }
+    }
+}
+
+/// How long a window may take to answer before the toggles leave it as it is.
+const ANSWER_MS: u32 = 200;
+
+/// `ShowWindow` on a window that answers: on one that hangs it would not return, and the keys would stop with it.
+fn show(h: HWND, cmd: SHOW_WINDOW_CMD) {
+    unsafe {
+        if SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, ANSWER_MS, std::ptr::null_mut()) != 0 {
+            ShowWindow(h, cmd);
         }
     }
 }
@@ -139,11 +151,11 @@ impl Desk for Live {
     }
 
     fn minimize(&mut self, h: isize) {
-        unsafe { ShowWindow(h as HWND, SW_MINIMIZE) };
+        show(h as HWND, SW_MINIMIZE);
     }
 
     fn restore(&mut self, h: isize) {
-        unsafe { ShowWindow(h as HWND, SW_RESTORE) };
+        show(h as HWND, SW_RESTORE);
     }
 }
 
@@ -233,6 +245,28 @@ fn is_desktop_class(c: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_that_hangs_does_not_hold_the_toggles() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (free, wait) = std::sync::mpsc::channel::<()>();
+        let busy = std::thread::spawn(move || unsafe {
+            let class: Vec<u16> = "Static\0".encode_utf16().collect();
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), std::ptr::null(), WS_POPUP, -9000, -9000, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            tx.send(h as isize).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(20));
+            DestroyWindow(h);
+        });
+        let h = rx.recv().unwrap();
+        let since = std::time::Instant::now();
+        super::show(h as _, SW_SHOWNOACTIVATE);
+        let took = since.elapsed();
+        assert_eq!(unsafe { IsWindowVisible(h as _) }, 0, "left as it is");
+        free.send(()).unwrap();
+        busy.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
     use super::{Desk, Place, Shown, primary_press};
 
     #[test]

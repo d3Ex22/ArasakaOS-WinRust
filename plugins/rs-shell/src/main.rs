@@ -253,7 +253,8 @@ unsafe fn keep_inside(h: HWND) {
         let x = r.left.min(a.right - (r.right - r.left)).max(a.left);
         let y = r.top.min(a.bottom - (r.bottom - r.top)).max(a.top);
         if (x, y) != (r.left, r.top) {
-            SetWindowPos(h, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // not waited for: a window that hangs would stop this thread
+            SetWindowPos(h, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
 }
@@ -279,7 +280,7 @@ unsafe extern "system" fn park(h: HWND, _: LPARAM) -> BOOL {
         if IsWindowVisible(h) != 0 && IsIconic(h) != 0 {
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(h, &mut r);
-            if r.left > -30000 { SetWindowPos(h, ptr::null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            if r.left > -30000 { SetWindowPos(h, ptr::null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
         }
         1
     }

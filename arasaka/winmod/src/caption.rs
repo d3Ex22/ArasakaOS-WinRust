@@ -144,20 +144,30 @@ fn wants(s: &Style) -> bool {
     s.has(flag::BUTTONS) && (!s.has(flag::GLASS) || band::outside(s))
 }
 
-/// Takes `h`'s caption when the style wants it (`wants`), its pictures are drawn and the system draws the caption, or
-/// gives it back.
+/// Takes `h`'s caption when it is ours to draw (`due`), or gives it back.
 pub(crate) fn own(h: HWND) {
-    let want = wants(&style()) && atlas::pictures().is_some_and(|p| p.has(CLASSIC));
-    let has = owned(h);
-    if want && !has && classic(h) {
+    let (due, has) = (due(h), owned(h));
+    if due && !has {
         CAPS.lock().unwrap_or_else(|e| e.into_inner()).push(Cap { hwnd: h as usize, active: unsafe { GetForegroundWindow() } == h, hot: None, down: None, region: false, fades: [Fade::default(); 3], font: 0, font_dpi: 0 });
         policy(h, DWMNCRP_DISABLED);
         square(h);
-    } else if !want && has {
+    } else if !due && has {
         give_back(h);
     } else if has {
         redraw(h);
     }
+}
+
+/// Whether `h`'s caption is ours to draw: the style wants it (`wants`), its pictures are drawn and the system draws the
+/// caption. A hidden or minimized window, whose frame tells nothing, keeps what it has.
+fn due(h: HWND) -> bool {
+    let kept = || owned(h) && unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 };
+    wants(&style()) && atlas::pictures().is_some_and(|p| p.has(CLASSIC)) && (classic(h) || kept())
+}
+
+/// Whether `h`'s caption is to be taken or given back: its program hides its title bar, draws its own or no longer does.
+pub(crate) fn changed(h: HWND) -> bool {
+    due(h) != owned(h)
 }
 
 /// Takes `h`'s entry out, its font deleted.
@@ -388,6 +398,15 @@ fn button_at(h: HWND, lp: LPARAM) -> Option<usize> {
 
 const HITS: [u32; 3] = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
 
+/// Whether `h`'s program lets its user close it: a system menu whose Close is greyed or gone does nothing, as the system's
+/// own button.
+fn closes(h: HWND) -> bool {
+    unsafe {
+        let state = GetMenuState(GetSystemMenu(h, 0), SC_CLOSE, MF_BYCOMMAND);
+        state != u32::MAX && state & (MF_GRAYED | MF_DISABLED) == 0 && GetClassLongW(h, GCL_STYLE) & CS_NOCLOSE == 0
+    }
+}
+
 fn command(h: HWND, i: usize) -> u32 {
     match i {
         MIN => SC_MINIMIZE,
@@ -469,7 +488,7 @@ pub(crate) fn message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 let here = HITS.iter().position(|&x| x as usize == wp);
                 paint(h);
                 match (was, here) {
-                    (Some(a), Some(b)) if a == b => {
+                    (Some(a), Some(b)) if a == b && (a != CLOSE || closes(h)) => {
                         PostMessageW(h, WM_SYSCOMMAND, command(h, a) as WPARAM, lp);
                         Some(0)
                     }
@@ -512,6 +531,7 @@ pub(crate) fn message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{stand_in, win};
     use arasaka_winfx::contour::{BRACKETS, OUTER_BRACKETS};
 
     #[test]
@@ -521,5 +541,59 @@ mod tests {
         assert!(!at(flag::BUTTONS | flag::GLASS, BRACKETS), "glass shows through the system's caption");
         assert!(at(flag::BUTTONS | flag::GLASS, OUTER_BRACKETS), "the band needs our caption");
         assert!(!at(flag::GLASS, OUTER_BRACKETS), "no buttons asked");
+    }
+
+    /// Lays its client area over its caption once its window has the property.
+    unsafe extern "system" fn undressing(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            if msg == WM_NCCALCSIZE && !GetPropA(h, c"bare".as_ptr().cast()).is_null() { 0 } else { DefWindowProcW(h, msg, wp, lp) }
+        }
+    }
+
+    fn reframe(h: HWND) {
+        unsafe { SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    #[test]
+    fn a_title_bar_given_up_takes_our_caption_with_it() {
+        unsafe {
+            let h = stand_in::window(null_mut(), Some(undressing));
+            win::take(h, true);
+            stand_in::show(h);
+            assert!(owned(h));
+            SetPropA(h, c"bare".as_ptr().cast(), 1 as _);
+            reframe(h);
+            assert!(!owned(h), "its own frame");
+            RemovePropA(h, c"bare".as_ptr().cast());
+            reframe(h);
+            assert!(owned(h), "the system's again");
+            SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as _);
+            reframe(h);
+            assert!(!owned(h), "no frame at all");
+            DestroyWindow(h);
+        }
+    }
+
+    #[test]
+    fn a_close_its_program_turned_off_does_nothing() {
+        unsafe {
+            let h = stand_in::window(null_mut(), None);
+            win::take(h, true);
+            stand_in::show(h);
+            assert!(owned(h) && stand_in::pump(|| !stand_in::cloaked(h)));
+            let click = || {
+                SendMessageW(h, WM_NCLBUTTONDOWN, HTCLOSE as WPARAM, 0);
+                SendMessageW(h, WM_NCLBUTTONUP, HTCLOSE as WPARAM, 0);
+                stand_in::pump(|| IsWindow(h) == 0)
+            };
+            EnableMenuItem(GetSystemMenu(h, 0), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+            assert!(!click(), "greyed");
+            EnableMenuItem(GetSystemMenu(h, 0), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+            assert!(closes(h));
+            DeleteMenu(GetSystemMenu(h, 0), SC_CLOSE, MF_BYCOMMAND);
+            assert!(!closes(h), "gone from the menu");
+            GetSystemMenu(h, 1);
+            assert!(click(), "back");
+        }
     }
 }

@@ -1,12 +1,12 @@
 //! The frame stays ours: a held window's own program asking DWM for another edge colour, caption colour, title colour,
 //! corner or, with glass on, another backdrop, while the frame sets it (`frame`), or for its frame drawn or extended
 //! while it paints its band (`band`), is told yes and nothing changes; what it asked is kept for when we let go. A blur
-//! asked through `SetWindowCompositionAttribute` is kept too, and a scroll bar a program moves itself has the band's
-//! frame made opaque again. Every module of the process that imports these functions, from their library or through
+//! asked through `SetWindowCompositionAttribute` is kept too, as is a program's own cloak while ours hides its window,
+//! and a scroll bar a program moves itself has the band's frame made opaque again. Every module of the process that imports these functions, from their library or through
 //! an API set, is pointed here, those loaded later as the windows they make are taken; one that looks DWM's up with
 //! `GetProcAddress` gets ours as well, Windows' own modules aside. An import another hooker already points elsewhere
 //! stays his.
-use crate::{band, frame, hook};
+use crate::{band, frame, hook, win};
 use arasaka_winfx::wide;
 use std::{
     ffi::{CStr, c_void},
@@ -21,6 +21,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{FARPROC, GetLastError, HMODULE, HWND, S_OK, SetLastError},
+        Graphics::Dwm::DWMWA_CLOAK,
         System::{
             LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress},
             ProcessStatus::EnumProcessModules,
@@ -60,11 +61,12 @@ static REAL_PROC_KERNEL32: AtomicUsize = AtomicUsize::new(0);
 /// The modules pointed here, as long as they stay loaded: base, size and entry point, sorted.
 static SEEN: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
 
-unsafe extern "system" fn set_attribute(h: HWND, attr: u32, value: *const c_void, size: u32) -> HRESULT {
+pub(crate) unsafe extern "system" fn set_attribute(h: HWND, attr: u32, value: *const c_void, size: u32) -> HRESULT {
     let mut kept = false;
     if size == 4 && !value.is_null() {
         frame::asked(h, attr, value.cast());
-        kept = band::asked(h, attr, unsafe { value.cast::<u32>().read_unaligned() });
+        let v = unsafe { value.cast::<u32>().read_unaligned() };
+        kept = if attr == DWMWA_CLOAK as u32 { win::asked_cloak(h, v != 0) } else { band::asked(h, attr, v) };
     }
     if !crate::quitting() && (kept || frame::ours(h, attr)) {
         return S_OK;

@@ -1,8 +1,9 @@
 //! The window module, loaded into app processes by arasaka-shell and its elevated watcher. It holds a captioned window
-//! cloaked from its creation and its minimize, maximize, restore and close commands back while the shell animates its
+//! cloaked as it first shows and its minimize, maximize, restore and close commands back while the shell animates its
 //! real pixels, paints its frame in the theme, keeps the program from changing it, draws its contour, and shows our
 //! caption buttons where the system or the Windows App SDK draws them. A window
-//! that goes borderless or fullscreen is left for good; the module never runs a timer or a thread loop at rest.
+//! that goes borderless or fullscreen is left for good; the module never runs a timer or a thread loop at rest, and its
+//! thread wakes only for a window that waits (`win::expire`).
 mod appsdk;
 mod atlas;
 mod band;
@@ -11,20 +12,22 @@ mod contour;
 mod frame;
 mod guard;
 mod hook;
+#[cfg(test)]
+mod stand_in;
 mod win;
 
-use arasaka_winfx::{HELD_PREFIX, LOADED_PREFIX, MSG_CONTROL, MSG_EVENT, SHELL_CLASS, STYLE_MAP, Style, event, flag, wide};
+use arasaka_winfx::{HELD_PREFIX, LOADED_PREFIX, MSG_CONTROL, MSG_EVENT, STYLE_MAP, Style, event, flag, wide};
 use std::{
     ffi::c_void,
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, TRUE},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, TRUE, WAIT_FAILED, WAIT_OBJECT_0},
     System::{
         LibraryLoader::{DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW},
         SystemServices::DLL_PROCESS_ATTACH,
-        Threading::{CreateEventW, CreateMutexW, CreateThread, GetCurrentProcessId, INFINITE, SetEvent, WaitForSingleObject},
+        Threading::{CreateEventW, CreateMutexW, CreateThread, GetCurrentProcessId, SetEvent, WaitForMultipleObjects},
     },
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent},
@@ -32,10 +35,17 @@ use windows_sys::Win32::{
     },
 };
 
+/// Tests stand in for the shell: they never reach the one that runs.
+#[cfg(not(test))]
+use arasaka_winfx::SHELL_CLASS;
+#[cfg(test)]
+const SHELL_CLASS: &str = "ArasakaOS.WinFx.Test.Shell";
+
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static STYLE: AtomicPtr<Style> = AtomicPtr::new(null_mut());
 static SHELL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static QUIT_EVENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static WAKE_EVENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static QUIT: AtomicBool = AtomicBool::new(false);
 static MSG_EVENT_ID: AtomicU32 = AtomicU32::new(0);
 static MSG_CONTROL_ID: AtomicU32 = AtomicU32::new(0);
@@ -103,7 +113,18 @@ pub(crate) fn quit() {
     }
 }
 
-/// Holds the event hook, which dies with the thread that set it: waits at no cost until the module quits.
+/// The keeper looks at the windows that wait again.
+pub(crate) fn wake() {
+    unsafe { SetEvent(WAKE_EVENT.load(Relaxed) as HANDLE) };
+}
+
+/// Waits until the module quits, at no cost while no window waits, letting go of those that waited their time.
+fn keep() {
+    let events = [QUIT_EVENT.load(Relaxed) as HANDLE, WAKE_EVENT.load(Relaxed) as HANDLE];
+    while !matches!(unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, win::expire()) }, WAIT_OBJECT_0 | WAIT_FAILED) {}
+}
+
+/// Holds the event hook, which dies with the thread that set it, and keeps the windows' time.
 unsafe extern "system" fn keeper(_: *mut c_void) -> u32 {
     unsafe {
         let pid = GetCurrentProcessId();
@@ -120,6 +141,7 @@ unsafe extern "system" fn keeper(_: *mut c_void) -> u32 {
             return 0;
         }
         QUIT_EVENT.store(CreateEventW(null_mut(), TRUE, 0, null_mut()), Relaxed);
+        WAKE_EVENT.store(CreateEventW(null_mut(), 0, 0, null_mut()), Relaxed);
         // `Loaded` stays for good, since the module never comes back; this one tells the shell the module still acts,
         // made before the hook so that the shell believes the first events
         let held = CreateMutexW(null_mut(), 0, wide(&format!("{HELD_PREFIX}{pid}")).as_ptr());
@@ -139,7 +161,8 @@ unsafe extern "system" fn keeper(_: *mut c_void) -> u32 {
         contour::prepare();
         // windows made before the module came get their frame on their own thread
         EnumWindows(Some(adopt_each), pid as LPARAM);
-        WaitForSingleObject(QUIT_EVENT.load(Relaxed), INFINITE);
+        keep();
+        QUIT.store(true, Relaxed);
         UnhookWinEvent(hook);
         win::release_all();
         CloseHandle(held);
