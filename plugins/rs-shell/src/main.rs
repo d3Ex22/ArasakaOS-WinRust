@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
-// rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, arasaka-shell (restarted when it
-//                       dies), explorer.exe as the fallback shell if arasaka-shell keeps dying
+// rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, arasaka-shell (started again each time
+//                       it dies, never given up for explorer.exe)
 // rs-shell --enable     make it THIS user's shell (HKCU Winlogon\Shell; other users and the system are untouched)
 // rs-shell --disable    back to the normal shell (deletes that one value)
 // rs-shell --dry-run    print what it would start, change nothing
@@ -210,24 +210,46 @@ fn end_hung_bar() {
     }
 }
 
-/// Starts a new bar in place of a dead or hung one.
-fn restart_bar() -> bool {
-    end_hung_bar();
-    quiet(find_exe(BAR)).spawn().is_ok()
+/// The starts of a bar that died or hangs, for both watchdogs. They never stop: without the bar there is no desktop, and
+/// Explorer is not the shell to fall back on.
+struct Restarts {
+    /// In a row: a bar that stayed up 2 minutes since its last start begins a new count.
+    count: u32,
+    last: Instant,
 }
 
-/// Restart bookkeeping shared by both watchdogs: a bar that stayed up 2 minutes since its last start resets the count.
-/// True when it has been restarted more than 3 times in a row: it will not stay up.
-fn too_many_starts(starts: &mut u32, last: &mut Instant, now: Instant) -> bool {
-    if now.duration_since(*last) > Duration::from_secs(120) { *starts = 0; }
-    *starts += 1;
-    *last = now;
-    *starts > 3
-}
+impl Restarts {
+    fn new() -> Self {
+        Self { count: 0, last: Instant::now() }
+    }
 
-/// Whether the session goes back to Explorer: the bar will not stay up, and none answers at this moment.
-fn hand_over(too_many: bool, restart: impl FnOnce() -> bool, up: impl FnOnce() -> bool) -> bool {
-    (too_many || !restart()) && !up()
+    /// Three at once, then 10 s after the last start, 20, 40, and every minute from there.
+    fn due(&self, now: Instant) -> bool {
+        let wait = if self.count < 3 { 0 } else { (10 << (self.count - 3).min(3)).min(60) };
+        now.duration_since(self.last) >= Duration::from_secs(wait)
+    }
+
+    /// No start since the bar has been up for good.
+    fn settled(&self, now: Instant) -> bool {
+        self.count == 0 || now.duration_since(self.last) > Duration::from_secs(120)
+    }
+
+    fn count(&mut self, now: Instant) {
+        if self.settled(now) { self.count = 0; }
+        self.count += 1;
+        self.last = now;
+    }
+
+    /// Starts a new bar in place of a dead or hung one, unless it is too soon: true when it was tried.
+    fn retry(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.due(now) { return false; }
+        self.count(now);
+        end_hung_bar();
+        let started = quiet(find_exe(BAR)).spawn().map(|_| ());
+        log(&format!("bar down, start {} in a row -> {started:?}", self.count));
+        true
+    }
 }
 
 fn desk_up() -> bool { !window_of("ArasakaDesk", &find_exe(BAR)).is_null() }
@@ -373,21 +395,14 @@ fn open_files() {
     }
 }
 
-/// Keeps the bar alive; if it will not stay up, hands the session to explorer.exe and ends the shell.
+/// Keeps the bar alive.
 fn supervise() {
-    let (mut starts, mut since, mut misses, mut hung_since) = (0, Instant::now(), 0, None);
+    let (mut restarts, mut misses, mut hung_since) = (Restarts::new(), 0, None);
     loop {
         unsafe { EnumWindows(Some(park), 0) };
         let (h, hung) = bar_window();
         if bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses += 1; } else { misses = 0; }
-        if misses >= 6 { // ~6 s: the loop ticks every second now
-            if hand_over(too_many_starts(&mut starts, &mut since, Instant::now()), restart_bar, bar_up) {
-                // the bar will not stay up: hand the session to explorer so the user is never left with nothing
-                if start_shell_explorer() { std::process::exit(0); }
-                starts = 0;
-            }
-            misses = 0;
-        }
+        if misses >= 6 && restarts.retry() { misses = 0; } // ~6 s: the loop ticks every second
         thread::sleep(Duration::from_secs(1));
     }
 }
@@ -624,13 +639,6 @@ fn start_app_runtime() {
     log(&format!("ShellAppRuntime spawn -> {:?}", quiet(runtime).spawn().map(|p| p.id())));
 }
 
-/// Gives the user Explorer back (with a normal, not elevated, token: the shell must never run elevated).
-fn start_shell_explorer() -> bool {
-    let r = winrust_common::proc::start_shell_explorer();
-    log(&format!("explorer shell started -> {:?}", r.as_ref().map(|_| ())));
-    r.is_ok()
-}
-
 /// Use the same desktop-session launcher as other WinRust programs: inheriting
 /// an elevated overlay's token can break packaged shell experiences.
 fn start_native_explorer() {
@@ -668,12 +676,11 @@ fn overlay() {
     }
 }
 
-/// Keeps the bar alive. With `replace` it also ends the shell Explorer once the bar and the desktop are up, and gives it
-/// back (so the user is never left without a shell) if the bar will not stay up.
+/// Keeps the bar alive. With `replace` it also ends the shell Explorer once the bar and the desktop are up.
 fn overlay_watch(policy: DesktopPolicy) {
     let replace = policy.replace;
     let mut native_retry = Instant::now();
-    let (mut starts, mut since, mut misses, mut stable, mut killed, mut hung_since) = (0, Instant::now(), 0, 0, false, None);
+    let (mut restarts, mut misses, mut stable, mut killed, mut hung_since) = (Restarts::new(), 0, 0, false, None);
     let (mut runtime_check, mut stray_check): (Option<Instant>, Option<Instant>) = (None, None);
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
@@ -729,8 +736,9 @@ fn overlay_watch(policy: DesktopPolicy) {
             runtime_check = Some(Instant::now());
         }
         // a shell Explorer back after we ended it (an app, a restart) is ended again, unless Settings lent it. Looked for every
-        // 30 s at most: each look is a process snapshot and a PEB read per explorer.exe
-        if replace && killed && stray_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) && !winrust_common::settings::explorer_lent() {
+        // 30 s at most: each look is a process snapshot and a PEB read per explorer.exe. While the bar keeps dying it is
+        // the user's way out
+        if replace && killed && misses == 0 && restarts.settled(Instant::now()) && stray_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) && !winrust_common::settings::explorer_lent() {
             stray_check = Some(Instant::now());
             let explorers = winrust_common::proc::shell_explorers();
             if !explorers.is_empty() {
@@ -741,18 +749,7 @@ fn overlay_watch(policy: DesktopPolicy) {
         let (h, hung) = bar_window();
         if !bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses = 0; continue; }
         misses += 1;
-        if misses < 2 { continue; }
-        // a crash now and then over the days is no reason to give up: only a bar that keeps dying is
-        if hand_over(too_many_starts(&mut starts, &mut since, Instant::now()), restart_bar, bar_up) {
-            // the bar will not stay up: give Explorer back if we ended it, and stop
-            if !replace || start_shell_explorer() {
-                log("overlay: bar keeps dying, system shell restored");
-                return;
-            }
-            // no Explorer either: the bar is the only shell left to try
-            starts = 0;
-        }
-        misses = 0;
+        if misses >= 2 && restarts.retry() { misses = 0; }
     }
 }
 
@@ -870,27 +867,21 @@ mod tests {
         assert!(!super::same_exe(r"C:\Bench\arasaka-shell.exe", exe));
     }
     #[test]
-    fn explorer_comes_back_only_with_no_bar_answering() {
-        use super::hand_over;
-        assert!(hand_over(true, || panic!("no restart past the limit"), || false));
-        assert!(hand_over(false, || false, || false));
-        assert!(!hand_over(true, || false, || true));
-        assert!(!hand_over(false, || false, || true));
-        assert!(!hand_over(false, || true, || false));
-    }
-    #[test]
-    fn gives_up_on_a_bar_that_keeps_failing() {
+    fn a_bar_that_keeps_dying_is_started_again_for_ever() {
         let t0 = std::time::Instant::now();
-        let at = |s| t0 + Duration::from_secs(s);
-        let (mut starts, mut last) = (0, t0);
-        // a hung bar ended every ~40 s: the 4th restart in a row gives up
-        assert!(!super::too_many_starts(&mut starts, &mut last, at(40)));
-        assert!(!super::too_many_starts(&mut starts, &mut last, at(80)));
-        assert!(!super::too_many_starts(&mut starts, &mut last, at(120)));
-        assert!(super::too_many_starts(&mut starts, &mut last, at(160)));
-        // a bar that stayed up more than 2 minutes starts a new count
-        let (mut starts, mut last) = (3, t0);
-        assert!(!super::too_many_starts(&mut starts, &mut last, at(121)));
+        let (mut r, mut now) = (super::Restarts { count: 0, last: t0 }, t0);
+        let mut waits = vec![];
+        for _ in 0..8 {
+            let from = now;
+            while !r.due(now) { now += Duration::from_secs(1); }
+            waits.push((now - from).as_secs());
+            r.count(now);
+        }
+        assert_eq!(waits, [0, 0, 0, 10, 20, 40, 60, 60]);
+        // one that stayed up more than 2 minutes begins a new count
+        assert!(!r.settled(now + Duration::from_secs(119)));
+        r.count(now + Duration::from_secs(121));
+        assert_eq!(r.count, 1);
     }
 
     #[test]
