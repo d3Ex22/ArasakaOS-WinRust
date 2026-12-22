@@ -312,11 +312,21 @@ impl Rest {
     }
 }
 
+/// The bars in front shown or not, at once.
+fn hold(lit: &IDCompositionEffectGroup, on: bool) -> Result<()> {
+    let of = |on: bool| if on { 1.0 } else { 0.0 };
+    // the value it was last given is not taken again, even with an animation set since: the animation stays
+    unsafe {
+        lit.SetOpacity2(of(!on))?;
+        lit.SetOpacity2(of(on))
+    }
+}
+
 /// The bars at rest of `d`, made again in the style's colours.
 fn dress(dev: &mut Device, d: &mut Drawn, s: &Style, bars: &mut Vec<Bar>) -> Result<()> {
     d.off.dress(dev, s, d.at, d.scale, bars)?;
     d.on.dress(dev, s, d.at, d.scale, bars)?;
-    unsafe { d.lit.SetOpacity2(if d.active { 1.0 } else { 0.0 })? };
+    hold(&d.lit, d.active)?;
     d.version = s.version;
     Ok(())
 }
@@ -461,7 +471,7 @@ pub(crate) fn activate(h: HWND, active: bool) {
             d.active = active;
             // the ring lights them as it plays
             if !(active && plays(&s)) {
-                let _ = unsafe { d.lit.SetOpacity2(if active { 1.0 } else { 0.0 }) };
+                let _ = hold(&d.lit, active);
                 let _ = unsafe { dev.dcomp.Commit() };
             }
         }

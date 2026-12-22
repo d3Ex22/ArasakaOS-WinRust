@@ -171,7 +171,11 @@ impl Effect {
 
     pub unsafe fn SetOpacity2(&self, v: f32) -> Result<()> {
         tell(&self.opacity, |o| *o = Value::Still(v));
-        unsafe { self.raw.SetOpacity2(v) }
+        unsafe {
+            // the value it was last given is not taken again, even with an animation set since: the animation stays
+            self.raw.SetOpacity2(if v == 0.0 { 1.0 } else { 0.0 })?;
+            self.raw.SetOpacity2(v)
+        }
     }
 }
 

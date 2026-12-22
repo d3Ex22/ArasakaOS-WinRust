@@ -2265,6 +2265,50 @@ mod tests {
         assert!(first_device(D3D_DRIVER_TYPE_HARDWARE, None, gone).is_err(), "a bench never measures the processor unasked");
     }
 
+    /// How many pixels of window `h` are red, as the compositor shows them.
+    fn reds(h: HWND, w: i32) -> usize {
+        use windows::Win32::{Graphics::Gdi::*, Storage::Xps::*};
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -w, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            // 2: what the compositor shows, PW_RENDERFULLCONTENT
+            assert!(PrintWindow(h, dc, PRINT_WINDOW_FLAGS(2)).as_bool());
+            let n = std::slice::from_raw_parts(bits as *const u32, (w * w) as usize).iter().filter(|p| **p >> 16 & 255 > (**p >> 8 & 255) + 40).count();
+            SelectObject(dc, old);
+            let _ = (DeleteObject(bmp.into()), DeleteDC(dc), ReleaseDC(None, screen));
+            n
+        }
+    }
+
+    #[test]
+    fn a_menu_cut_short_leaves_none_of_its_lines() {
+        use windows::{Win32::{Graphics::Dwm::*, UI::WindowsAndMessaging::*}, core::w};
+        const W: i32 = 300;
+        let gpu = Gpu::new(None, 0xE00000, 0.0).unwrap();
+        unsafe {
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, W, W, None, None, None, None).unwrap();
+            // composed, never shown
+            DwmSetWindowAttribute(h, DWMWA_CLOAK, &1i32 as *const i32 as _, size_of::<i32>() as u32).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let root = gpu.surface(h, W as u32, W as u32).unwrap();
+            let menu = gpu.layer(&root, W as u32, W as u32, true, None).unwrap();
+            let seen = [(); 3].map(|_| {
+                gpu.unfold(&menu, rect(20.0, 20.0, 280.0, 280.0), 300.0, Unfold::Right { from: 100.0 }, Opening::Split).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                let opening = reds(h, W);
+                gpu.whole(&menu).unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+                (opening > 0, reds(h, W))
+            });
+            let _ = DestroyWindow(h);
+            assert_eq!(seen, [(true, 0); 3], "(lines seen opening, their pixels left once cut) each time");
+        }
+    }
+
     #[test]
     fn around_leaves_the_holes_out_and_nothing_else() {
         let all = rect(0.0, 0.0, 100.0, 60.0);
