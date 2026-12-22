@@ -35,11 +35,16 @@ use windows_sys::Win32::{
     },
 };
 
-/// Tests stand in for the shell: they never reach the one that runs.
 #[cfg(not(test))]
-use arasaka_winfx::SHELL_CLASS;
+fn shell_class() -> String {
+    arasaka_winfx::SHELL_CLASS.into()
+}
+
+/// Tests stand in for the shell: they never reach the one that runs, nor that of other tests.
 #[cfg(test)]
-const SHELL_CLASS: &str = "ArasakaOS.WinFx.Test.Shell";
+fn shell_class() -> String {
+    format!("ArasakaOS.WinFx.Test.Shell.{}", std::process::id())
+}
 
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static STYLE: AtomicPtr<Style> = AtomicPtr::new(null_mut());
@@ -91,7 +96,7 @@ fn shell() -> HWND {
     if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
         return cached;
     }
-    let found = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), wide(SHELL_CLASS).as_ptr(), null_mut()) };
+    let found = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), wide(&shell_class()).as_ptr(), null_mut()) };
     SHELL.store(found, Relaxed);
     found
 }

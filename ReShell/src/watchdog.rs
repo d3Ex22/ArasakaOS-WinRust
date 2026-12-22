@@ -5,7 +5,7 @@
 //! dying is given up after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar
 //! then stays. What each try did goes to `%LOCALAPPDATA%\reshell\log.txt`.
 //! Under ArasakaOS the bar is arasaka-shell, started again from its own exe. Its logon shell rs-shell keeps it, and is kept
-//! here (`keep_shell`): this watch over a taskbar starts once rs-shell is gone for good.
+//! here (`keep_shell`): this watch over a taskbar runs only while there is no rs-shell.
 use std::{io::{self, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, ExitStatus}, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, STILL_ACTIVE}, System::{SystemInformation::GetLocalTime, Threading::{GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject}}, UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible}};
 
@@ -121,13 +121,18 @@ fn again(end: End, lived: Duration, restarts: &mut u32) -> bool {
     again
 }
 
-/// Waits on the logon shell at `exe`, at no cost, and starts it again when it crashes: Windows does not, and without it
+/// The process that runs `exe`, to wait on.
+fn running(exe: &Path) -> Option<BarProcess> {
+    let (name, path) = (exe.file_name()?.to_str()?, exe.to_str()?);
+    let pid = winrust_common::proc::pids(name).into_iter().find(|&p| winrust_common::proc::exe_path(p).is_some_and(|e| e.eq_ignore_ascii_case(path)))?;
+    BarProcess::open(pid, PROCESS_SYNCHRONIZE)
+}
+
+/// Waits on the logon shell `p`, of `exe`, at no cost, and starts it again when it crashes: Windows does not, and without it
 /// nothing brings the bar back. Beside what runs (`--overlay`), as the shell mode would start the autostart programs a
-/// second time. Returns once it is not running, ended on purpose or given up.
-fn keep_shell(exe: &Path) {
-    let path = exe.to_string_lossy();
-    let running = winrust_common::proc::pids(SHELL).into_iter().find(|&p| winrust_common::proc::exe_path(p).is_some_and(|e| e.eq_ignore_ascii_case(&path)));
-    let mut shell = running.and_then(|p| BarProcess::open(p, PROCESS_SYNCHRONIZE));
+/// second time. Returns once it ended on purpose or is given up.
+fn keep_shell(exe: &Path, p: BarProcess) {
+    let mut shell = Some(p);
     let mut restarts = 0;
     while let Some(p) = shell {
         let since = Instant::now();
@@ -143,12 +148,15 @@ fn keep_shell(exe: &Path) {
 }
 
 pub fn run() {
-    if let Some(bar) = arasaka_shell() {
-        keep_shell(&bar.with_file_name(SHELL));
-    }
     let mut g = Guard::default();
     let mut seen: Option<BarProcess> = None;
     loop {
+        // again each time: the installer starts another, and one of us may start before it at logon
+        let shell = arasaka_shell().map(|bar| bar.with_file_name(SHELL));
+        if let Some((exe, p)) = shell.and_then(|exe| running(&exe).map(|p| (exe, p))) {
+            keep_shell(&exe, p);
+            (g, seen) = (Guard::default(), None);
+        }
         thread::sleep(Duration::from_secs(5));
         // arasaka-shell's dock is the bar too: without it, ArasakaOS would get topbar started under its own dock
         let bar = unsafe { [wide("topbar"), wide("ArasakaBar")].iter().map(|c| FindWindowW(c.as_ptr(), std::ptr::null())).find(|h| !h.is_null()).unwrap_or(std::ptr::null_mut()) };
@@ -345,6 +353,14 @@ mod tests {
         for end in [End::Stopped(0), End::Stopped(1), End::Stopped(u32::MAX), End::Unknown] {
             assert!(!again(end, STABLE_SHELL, &mut 0), "{end:?}: the session's end, Explorer back, the installer, the user");
         }
+    }
+
+    #[test]
+    fn the_logon_shell_is_found_by_its_whole_path() {
+        let me = std::env::current_exe().unwrap();
+        let p = running(&me).expect("this test runs");
+        assert_eq!(end_of(p.exit_code()), End::Unknown, "still there");
+        assert!(running(&Path::new(r"C:\elsewhere").join(me.file_name().unwrap())).is_none(), "another folder's");
     }
 
     #[test]

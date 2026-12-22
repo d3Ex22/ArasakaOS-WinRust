@@ -27,6 +27,8 @@ const SUBCLASS_ID: usize = 0xA7A5_0F00;
 /// hidden long behind a shell that does not answer.
 const FALLBACK_WAIT_MS: u32 = 800;
 const WAIT_MS: (u32, u32) = (200, 10_000);
+/// The longest a window that goes, closing or minimizing, stays cloaked while its program works on it.
+const WORK_MS: u64 = 5000;
 /// Windows' classes that are no app window of their own.
 const LEFT_ALONE: [&str; 2] = ["Windows.UI.Core.CoreWindow", "PseudoConsoleWindow"];
 /// The frames Windows' shared hosts show for other programs, the old Store apps' and the classic consoles': framed,
@@ -54,6 +56,8 @@ struct Win {
     hidden: bool,
     /// When the window is let go, in ms since the system started: 0 while nothing waits.
     until: u64,
+    /// The command that runs makes the window go: until when it may stay cloaked past its time, 0 for not at all.
+    patience: u64,
     /// Not shown yet: its opening is to be played.
     opening: bool,
     /// A command held back, with the message that carried it.
@@ -151,23 +155,33 @@ fn arm(h: HWND) {
     wake();
 }
 
-/// Lets go of every window that waited its time: shown, and its command run on its own thread. How long until the next
-/// one's, in ms, `INFINITE` when none waits.
+/// Lets go of every window that waited its time: shown, and its command run on its own thread. One that goes is asked
+/// first whether its program still answers, and waits on while it does not (`patience`). How long until the next one's,
+/// in ms, `INFINITE` when none waits.
 pub(crate) fn expire() -> u32 {
     let now = unsafe { GetTickCount64() };
-    let (mut due, mut next) = (Vec::new(), None);
+    let (mut due, mut asked, mut next) = (Vec::new(), Vec::new(), None);
     for w in WINS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|w| w.until != 0) {
-        if w.until <= now {
+        if w.until > now {
+            next = Some(next.map_or(w.until, |n: u64| n.min(w.until)));
+        } else if w.patience > now {
+            // shown now, a window about to go would only flash
+            (w.until, w.patience) = (w.patience, 0);
+            next = Some(next.map_or(w.until, |n: u64| n.min(w.until)));
+            asked.push(w.hwnd);
+        } else {
             w.until = 0;
             due.push((w.hwnd, w.held.is_some()));
-        } else {
-            next = Some(next.map_or(w.until, |n: u64| n.min(w.until)));
         }
+    }
+    let post = |h: usize, what: usize| unsafe { PostMessageW(h as HWND, control_msg(), what, 0) };
+    for h in asked {
+        post(h, control::ANSWERS);
     }
     for (h, held) in due {
         reveal(h as HWND);
         if held {
-            unsafe { PostMessageW(h as HWND, control_msg(), control::PROCEED, 0) };
+            post(h, control::PROCEED);
         }
     }
     next.map_or(INFINITE, |n| (n - now) as u32)
@@ -222,7 +236,7 @@ pub(crate) fn take(h: HWND, opening: bool) {
         if wins.iter().any(|w| w.hwnd == h as usize) {
             return;
         }
-        wins.push(Win { hwnd: h as usize, cloaked: false, hidden: cloaked_before(h), until: 0, opening, held: None, running: false });
+        wins.push(Win { hwnd: h as usize, cloaked: false, hidden: cloaked_before(h), until: 0, patience: 0, opening, held: None, running: false });
     }
     unsafe {
         if SetWindowSubclass(h, Some(subclass), SUBCLASS_ID, 0) == 0 {
@@ -384,7 +398,7 @@ fn reveal(h: HWND) {
 fn proceed(h: HWND) {
     let Some((kind, wp, lp)) = with(h, |w| w.held.take()).flatten() else { return };
     // a window that shows again meanwhile, for a dialog or past its time, has nothing left to play
-    if !run(h, wp, lp).1 {
+    if !run(h, wp, lp, kind != Kind::Zoom).1 {
         return;
     }
     match kind {
@@ -398,15 +412,17 @@ fn proceed(h: HWND) {
 }
 
 /// The program runs system command `wp` on `h`, which waits a time of its own for it: what it answered, and whether `h`
-/// is still there and cloaked.
-fn run(h: HWND, wp: WPARAM, lp: LPARAM) -> (LRESULT, bool) {
-    with(h, |w| w.running = true);
+/// is still there and cloaked. One that `goes` stays cloaked while its program works; one that comes, restored or
+/// maximized, shows past its time: late, it is better seen than missing.
+fn run(h: HWND, wp: WPARAM, lp: LPARAM, goes: bool) -> (LRESULT, bool) {
+    let now = unsafe { GetTickCount64() };
+    with(h, |w| (w.running, w.patience) = (true, if goes { now + WORK_MS } else { 0 }));
     if with(h, |w| w.cloaked) == Some(true) {
         arm(h);
     }
     let r = unsafe { DefSubclassProc(h, WM_SYSCOMMAND, wp, lp) };
     let cloaked = with(h, |w| {
-        w.running = false;
+        (w.running, w.patience) = (false, 0);
         w.cloaked
     });
     (r, cloaked == Some(true))
@@ -451,6 +467,7 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 control::HIDE if with(h, |w| w.held.is_some()) == Some(true) => cloak(h, true),
                 control::PROCEED => proceed(h),
                 control::REVEAL => reveal(h),
+                control::ANSWERS if with(h, |w| w.running) == Some(true) => reveal(h),
                 control::RESTYLE if draws_own(h) => release(h, event::LEFT),
                 control::RESTYLE => {
                     frame::paint(h);
@@ -495,7 +512,7 @@ unsafe fn route(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let cmd = (wp & 0xFFF0) as u32;
                 if cmd == SC_RESTORE && IsIconic(h) != 0 && style().has(flag::MOTION) && with(h, |w| !w.running && !w.hidden) == Some(true) && shell_listens() && !hosted(h) {
                     cloak(h, true);
-                    let (r, cloaked) = run(h, wp, lp);
+                    let (r, cloaked) = run(h, wp, lp, false);
                     if cloaked {
                         await_shell(h, event::RESTORE);
                     }
@@ -638,6 +655,74 @@ mod tests {
         assert!(pump(|| has(c"asked")));
         assert!(has(c"shown"), "while it asks");
         assert!(!cloaked(h));
+        unsafe { DestroyWindow(h) };
+    }
+
+    /// Works on each command for as long as its property says, in ms, answering nothing, and notes when its window shows
+    /// meanwhile; a close ends it, the other commands change nothing.
+    unsafe extern "system" fn working(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            if !matches!(msg, WM_SYSCOMMAND | WM_CLOSE) || msg == WM_SYSCOMMAND && wp == SC_CLOSE as usize {
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            let (since, ms) = (std::time::Instant::now(), GetPropA(h, c"works".as_ptr().cast()) as u128);
+            let mut shown = 0;
+            while since.elapsed().as_millis() < ms {
+                if shown == 0 && !cloaked(h) {
+                    shown = since.elapsed().as_millis().max(1);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            SHOWN_AT.lock().unwrap().push((h as usize, shown));
+            if msg == WM_CLOSE { DestroyWindow(h) as LRESULT } else { 0 }
+        }
+    }
+
+    static SHOWN_AT: Mutex<Vec<(usize, u128)>> = Mutex::new(Vec::new());
+
+    /// When a window whose program works `ms` on command `cmd` showed meanwhile, in ms, 0 for never.
+    fn shown_while_working(cmd: u32, ms: usize) -> u128 {
+        let h = window(null_mut(), Some(working));
+        take(h, true);
+        show(h);
+        assert!(pump(|| !cloaked(h)));
+        unsafe { SetPropA(h, c"works".as_ptr().cast(), ms as _) };
+        command(h, cmd);
+        let at = || SHOWN_AT.lock().unwrap().iter().find(|s| s.0 == h as usize).map(|s| s.1);
+        assert!(pump(|| at().is_some()));
+        if cmd != SC_CLOSE {
+            assert!(pump(|| !cloaked(h)), "once it is done");
+            unsafe { DestroyWindow(h) };
+        }
+        at().unwrap()
+    }
+
+    #[test]
+    fn a_window_that_goes_stays_away_while_its_program_works() {
+        assert_eq!(shown_while_working(SC_CLOSE, 900), 0);
+        assert_eq!(shown_while_working(SC_MINIMIZE, 900), 0);
+    }
+
+    #[test]
+    fn a_window_whose_close_never_ends_shows_again() {
+        let at = shown_while_working(SC_CLOSE, WORK_MS as usize + 1500);
+        assert!(at >= u128::from(WORK_MS) - 100, "{at} ms");
+    }
+
+    #[test]
+    fn a_window_that_comes_late_shows() {
+        let at = shown_while_working(SC_MAXIMIZE, 1200);
+        assert!(at >= u128::from(crate::stand_in::WAIT) - 100, "{at} ms: cloaked at first");
+    }
+
+    #[test]
+    fn a_control_it_does_not_know_changes_nothing() {
+        let h = unanswered();
+        show(h);
+        for what in [control::ANSWERS, 99] {
+            unsafe { SendMessageW(h, control_msg(), what, 0) };
+            assert!(cloaked(h), "{what}");
+        }
         unsafe { DestroyWindow(h) };
     }
 

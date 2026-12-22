@@ -3569,6 +3569,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     a.pointer_moved();
                 }
                 let pins = if config::pins_stale() { a.reload_pins() } else { Ok(()) };
+                a.keep_watcher();
                 let done = [desk, a.read_stats(), a.idle_tick(), pins, a.tick()].into_iter().collect();
                 a.rest_gpu();
                 done
@@ -4207,6 +4208,17 @@ impl App {
             }
         }
         self.frames.module = self.module_on();
+    }
+
+    /// The watcher that died is started again, looked for now and then: not during a game.
+    fn keep_watcher(&mut self) {
+        if self.hub.as_mut().is_some_and(|h| h.due())
+            && !self.gaming()
+            && !self.covers.iter().any(|c| c.state == apps::Cover::Full)
+            && self.hub.as_mut().is_some_and(|h| h.lost())
+        {
+            keys::run_task(arasaka_winfx::hub::TASK);
+        }
     }
 
     fn module_on(&self) -> bool {

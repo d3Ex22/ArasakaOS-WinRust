@@ -11,6 +11,8 @@ static PREV: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static MODS: AtomicU32 = AtomicU32::new(0); // Win held, from the hook's own events (see `mods`)
 static KEYS: AtomicU32 = AtomicU32::new(0); // our keys still down, each for the app or for us (see `take`)
+/// When each of `TAKEN` was last heard, in ms since the system started.
+static HEARD: [AtomicU32; TAKEN.len()] = [const { AtomicU32::new(0) }; TAKEN.len()];
 
 /// (current index, desktop count) from the registry.
 fn desktops() -> Option<(usize, usize)> {
@@ -69,11 +71,17 @@ fn win_action(vk: u32) -> Option<fn()> {
 /// The keys taken with Win: E, D, I, 1 to 3, `.
 const TAKEN: [u32; 7] = [0x45, 0x44, 0x49, 0x31, 0x32, 0x33, 0xC0];
 
+/// A key held repeats sooner than this, at the slowest Windows lets it: past it, one that goes down went up unheard, on
+/// the lock screen or a UAC prompt.
+const REPEAT_MS: u32 = 2500;
+
 /// What becomes of an event of `TAKEN` key `i`: swallowed or not, and whether it sets its action off. `keys` holds a bit
 /// per key down for the app, and one (from the 8th) per key down for us: a key goes up for whoever saw it go down, a
-/// repeat sets nothing off, and one the app holds as Win comes down repeats for nobody.
-fn take(keys: u32, i: usize, down: bool, win: bool) -> (u32, bool, bool) {
+/// repeat sets nothing off, and one the app holds as Win comes down repeats for nobody. `since`: how long ago the key was
+/// last heard, in ms.
+fn take(keys: u32, i: usize, down: bool, win: bool, since: u32) -> (u32, bool, bool) {
     let (app, ours) = (1 << i, 1 << (i + 8));
+    let keys = if down && since > REPEAT_MS { keys & !(app | ours) } else { keys };
     match (down, win) {
         (true, true) if keys & app != 0 => (keys, true, false),
         (true, true) => (keys | ours, true, keys & ours == 0),
@@ -140,7 +148,8 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let m = mods(MODS.load(Relaxed), k.vkCode, w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize);
         MODS.store(m, Relaxed);
         if let (Some(i), true) = (TAKEN.iter().position(|&v| v == k.vkCode), k.flags & LLKHF_INJECTED == 0) {
-            let (keys, swallow, act) = take(KEYS.load(Relaxed), i, w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize, m & 3 != 0);
+            let since = k.time.wrapping_sub(HEARD[i].swap(k.time, Relaxed));
+            let (keys, swallow, act) = take(KEYS.load(Relaxed), i, w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize, m & 3 != 0, since);
             KEYS.store(keys, Relaxed);
             // with Alt it is no key of ours
             if act && w == WM_KEYDOWN as usize {
@@ -203,8 +212,8 @@ mod tests {
 
     #[test]
     fn a_key_goes_up_for_whoever_saw_it_go_down() {
-        use super::take;
         const D: usize = 1;
+        let take = |keys, i, down, win| super::take(keys, i, down, win, 30);
         // held in a game as Win comes down: neither acted on nor stuck in the game
         let (k, swallowed, _) = take(0, D, true, false);
         assert!(!swallowed);
@@ -220,6 +229,22 @@ mod tests {
         let (k, swallowed, _) = take(k, D, true, false);
         assert!(!swallowed);
         assert_eq!(take(k, D, false, false), (0, false, false));
+    }
+
+    #[test]
+    fn a_release_never_heard_leaves_the_next_win_key_alone() {
+        use super::{REPEAT_MS, take};
+        const E: usize = 0;
+        for win in [false, true] {
+            // down as the lock screen comes, let go there
+            let (k, ..) = take(0, E, true, win, u32::MAX);
+            let (k, swallowed, act) = take(k, E, true, true, REPEAT_MS + 1);
+            assert!(swallowed && act);
+            assert_eq!(take(k, E, false, true, 80), (0, true, false));
+        }
+        // held long under another key's repeats: its release is still the app's
+        let (k, ..) = take(0, E, true, false, u32::MAX);
+        assert_eq!(take(k, E, false, false, 60_000), (0, false, false));
     }
 
     #[test]
