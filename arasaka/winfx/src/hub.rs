@@ -74,6 +74,33 @@ pub fn caption_height(dpi: u32) -> u32 {
     (m(SM_CYFIXEDFRAME) + m(SM_CXPADDEDBORDER) + m(SM_CYCAPTION)).saturating_sub(2 * line).max(1)
 }
 
+/// How soon after its start the watcher is looked for, in seconds: a start asked while the one before still ends is
+/// lost. Then how often.
+const LOOK_S: (u32, u32) = (10, 60);
+
+/// How often a watcher that is gone is started again: `MOST` times, given back once it was there `STEADY` looks in a row.
+#[derive(Default)]
+struct Revival {
+    tries: u32,
+    there: u32,
+}
+
+impl Revival {
+    const MOST: u32 = 3;
+    const STEADY: u32 = 10;
+
+    /// One look at whether the watcher is there: true to start it.
+    fn look(&mut self, there: bool) -> bool {
+        self.there = if there { self.there + 1 } else { 0 };
+        if self.there >= Self::STEADY {
+            self.tries = 0;
+        }
+        let start = !there && self.tries < Self::MOST;
+        self.tries += u32::from(start);
+        start
+    }
+}
+
 pub struct Hub {
     window: HWND,
     map: HANDLE,
@@ -83,6 +110,8 @@ pub struct Hub {
     control: u32,
     style: Style,
     watched: bool,
+    look_in: u32,
+    revival: Revival,
 }
 
 impl Drop for Hub {
@@ -126,7 +155,7 @@ impl Hub {
             let held = crate::read_style(view);
             let style = Style { version: held.version.wrapping_add(1) & !1, ..held };
             SetEvent(stop);
-            Some(Self { window, map, view, pictures: None, stop, control: RegisterWindowMessageW(wide(MSG_CONTROL).as_ptr()), style, watched: false })
+            Some(Self { window, map, view, pictures: None, stop, control: RegisterWindowMessageW(wide(MSG_CONTROL).as_ptr()), style, watched: false, look_in: 0, revival: Revival::default() })
         }
     }
 
@@ -147,6 +176,9 @@ impl Hub {
         }
         let started = on && !(self.watched && exists(WATCHER));
         self.watched = on;
+        if started {
+            (self.look_in, self.revival) = (LOOK_S.0, Revival::default());
+        }
         let was = self.style;
         if (Style { version: was.version, ..style }) != was {
             self.style = Style { version: was.version.wrapping_add(2).max(2), ..style };
@@ -156,22 +188,44 @@ impl Hub {
         started
     }
 
+    /// Counts a second: true when the watcher is to be looked for (`lost`).
+    pub fn due(&mut self) -> bool {
+        self.look_in = self.look_in.saturating_sub(1);
+        let due = self.watched && self.look_in == 0;
+        if due {
+            self.look_in = LOOK_S.1;
+        }
+        due
+    }
+
+    /// Whether the watcher is gone, for the shell to start it again: never more than a few times in a row.
+    pub fn lost(&mut self) -> bool {
+        self.revival.look(exists(WATCHER))
+    }
+
     /// The caption buttons drawn for the style set last. `sizes` gives per set and scale (`buttons::SETS`,
     /// `buttons::SCALES`) a cell's width, height and title margin, a width of 0 leaving that scale out; `fade` how long
     /// the light and the dimming take, in ms. `draw` paints a kind in a state of a set at a scale (1 for 100 %) into the
     /// cell `r` of `dc`, over colour `under`: each picture is drawn over black and over white, which gives its alpha.
-    /// False when the pictures do not fit.
+    /// The modules hear of it only when a picture changed. False when the pictures do not fit.
     pub fn draw_buttons(&mut self, sizes: [[(u32, u32, u32); buttons::SCALES.len()]; buttons::SETS], fade: (u32, u32), draw: impl FnMut(HDC, RECT, usize, usize, usize, f32, u32)) -> bool {
         unsafe {
             if self.pictures.is_none() {
                 self.pictures = create_view(BUTTONS_MAP, BUTTONS_BYTES);
             }
             let Some((_, view)) = self.pictures else { return false };
-            if !draw_pictures(view, BUTTONS_BYTES, self.style.version, sizes, fade, draw) {
+            let bytes = size_of::<buttons::Atlas>() + buttons::layout(sizes).1 as usize * 4;
+            if bytes > BUTTONS_BYTES {
                 return false;
             }
+            let mut drawn = vec![0u32; bytes / 4];
+            if !draw_pictures(drawn.as_mut_ptr().cast(), bytes, self.style.version, sizes, fade, draw) {
+                return false;
+            }
+            if put_pictures(view, &drawn) {
+                self.broadcast(control::RESTYLE);
+            }
         }
-        self.broadcast(control::RESTYLE);
         true
     }
 
@@ -243,6 +297,28 @@ unsafe fn publish(view: *mut Style, s: Style) {
     fence(Release);
     unsafe { view.write_volatile(Style { version: writing, ..s }) };
     version.store(s.version, Release);
+}
+
+/// Puts the pictures `drawn` (`draw_pictures`) at `view`, where the modules read them: only what differs is written, the
+/// same pictures being never away. False when they were there already.
+///
+/// # Safety
+/// `view` is writable for the bytes of `drawn` and 4-byte aligned.
+unsafe fn put_pictures(view: *mut u8, drawn: &[u32]) -> bool {
+    unsafe {
+        let version = &*view.cast::<AtomicU32>();
+        let same = std::slice::from_raw_parts(view.cast::<u32>().add(1), drawn.len() - 1) == &drawn[1..];
+        if same && version.load(Relaxed) == drawn[0] {
+            return false;
+        }
+        if !same {
+            version.store(0, Relaxed);
+            fence(Release);
+            view.cast::<u32>().add(1).copy_from_nonoverlapping(drawn[1..].as_ptr(), drawn.len() - 1);
+        }
+        version.store(drawn[0], Release);
+    }
+    true
 }
 
 /// Draws the pictures of the caption buttons into `view`, `len` bytes, as `buttons::Atlas` lays them out for `sizes`:
@@ -351,6 +427,39 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(map);
         }
+    }
+
+    #[test]
+    fn a_watcher_gone_is_started_again_and_never_for_ever() {
+        let mut r = Revival::default();
+        assert!(!r.look(true));
+        assert!(r.look(false), "gone");
+        assert!(!r.look(true), "back");
+        assert_eq!((0..20).filter(|_| r.look(false)).count() as u32, Revival::MOST - 1, "a task that keeps failing");
+        assert_eq!((0..Revival::STEADY).filter(|_| r.look(true)).count(), 0);
+        assert!(r.look(false), "it had held");
+    }
+
+    #[test]
+    fn pictures_drawn_the_same_stay_as_they_are() {
+        let mut sizes = [[(0, 0, 0); buttons::SCALES.len()]; buttons::SETS];
+        sizes[buttons::CLASSIC][0] = (4, 3, 2);
+        let bytes = size_of::<buttons::Atlas>() + buttons::layout(sizes).1 as usize * 4;
+        let drawn = |version, fade| {
+            let mut to = vec![0u32; bytes / 4];
+            assert!(unsafe { draw_pictures(to.as_mut_ptr().cast(), bytes, version, sizes, (fade, 0), |_, _, _, _, _, _, _| {}) });
+            to
+        };
+        let mut map = vec![0u32; bytes / 4 + 8];
+        let mut put = |d: &[u32]| {
+            let new = unsafe { put_pictures(map.as_mut_ptr().cast(), d) };
+            assert!(map[..d.len()] == *d && map[d.len()..].iter().all(|&x| x == 0));
+            new
+        };
+        assert!(put(&drawn(2, 100)));
+        assert!(!put(&drawn(2, 100)), "nothing to tell");
+        assert!(put(&drawn(4, 100)), "for another style");
+        assert!(put(&drawn(4, 120)), "another look");
     }
 
     #[test]

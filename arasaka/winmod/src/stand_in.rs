@@ -1,6 +1,6 @@
 //! A shell for the tests, of names of its own: it answers each window at once, but those it is told to ignore. Every
 //! test window is this process's own, off the screen and never activated.
-use crate::{MODULE, MSG_CONTROL_ID, MSG_EVENT_ID, QUIT_EVENT, SHELL_CLASS, STYLE, WAKE_EVENT, atlas, control_msg};
+use crate::{MODULE, MSG_CONTROL_ID, MSG_EVENT_ID, QUIT_EVENT, STYLE, WAKE_EVENT, atlas, control_msg, shell_class};
 use arasaka_winfx::{LOADED_PREFIX, Style, buttons, control, event, flag, wide};
 use std::{
     ptr::{null, null_mut},
@@ -61,7 +61,7 @@ pub(crate) fn start() {
         STYLE.store(Box::leak(Box::new(style)), Relaxed);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let class = wide(SHELL_CLASS);
+            let class = wide(&shell_class());
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(answer), lpszClassName: class.as_ptr(), ..std::mem::zeroed() });
             let h = CreateWindowExW(0, class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null());
             tx.send(h.is_null()).unwrap();

@@ -65,6 +65,9 @@ pub mod control {
     pub const QUIT: usize = 5;
     /// The window plays the focus again, as it does when it takes it: the settings' preview.
     pub const FOCUS: usize = 6;
+    /// Posted by the module to its own window, whose command takes long: a program that asks something meanwhile hears it
+    /// and shows, one that works does not.
+    pub const ANSWERS: usize = 7;
 }
 
 pub mod flag {
