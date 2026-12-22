@@ -4,12 +4,15 @@
 //! ended (Task Manager, taskkill, Stop-Process) stays closed: they get the taskbar back and nothing more. A bar that keeps
 //! dying is given up after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar
 //! then stays. What each try did goes to `%LOCALAPPDATA%\reshell\log.txt`.
-//! Under ArasakaOS the bar is arasaka-shell, started again from its own exe.
-use std::{io::{self, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, ExitStatus}, thread, time::Duration};
-use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, STILL_ACTIVE}, System::{SystemInformation::GetLocalTime, Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}, UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible}};
+//! Under ArasakaOS the bar is arasaka-shell, started again from its own exe. Its logon shell rs-shell keeps it, and is kept
+//! here (`keep_shell`): this watch over a taskbar starts once rs-shell is gone for good.
+use std::{io::{self, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, ExitStatus}, thread, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, STILL_ACTIVE}, System::{SystemInformation::GetLocalTime, Threading::{GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject}}, UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible}};
 
 const MAX_RESTARTS: u32 = 3;
 const STABLE_CHECKS: u32 = 12; // ~60 s of a running bar: it was a one-off crash, the tries start over
+/// rs-shell running this long: its crash was a one-off, the tries start over.
+const STABLE_SHELL: Duration = Duration::from_secs(600);
 const NO_WINDOW: u32 = 0x0800_0000;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -41,16 +44,16 @@ fn end_of(code: Option<u32>) -> End {
     }
 }
 
-/// The bar's process, held open while it runs so that its exit code can still be read once it is gone. An unelevated
-/// process may open an elevated one for this (PROCESS_QUERY_LIMITED_INFORMATION).
+/// The bar's process, or the logon shell's, held open while it runs so that its exit code can still be read once it is
+/// gone. An unelevated process may open an elevated one for this (PROCESS_QUERY_LIMITED_INFORMATION).
 struct BarProcess {
     pid: u32,
     handle: HANDLE,
 }
 
 impl BarProcess {
-    fn open(pid: u32) -> Option<Self> {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    fn open(pid: u32, rights: u32) -> Option<Self> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | rights, 0, pid) };
         (!handle.is_null()).then_some(Self { pid, handle })
     }
 
@@ -107,7 +110,42 @@ impl Guard {
     }
 }
 
+/// Whether rs-shell is started again after it ended so, having run for `lived`: after a crash only, and `MAX_RESTARTS`
+/// times in a row at most.
+fn again(end: End, lived: Duration, restarts: &mut u32) -> bool {
+    if lived >= STABLE_SHELL {
+        *restarts = 0;
+    }
+    let again = matches!(end, End::Crashed(_)) && *restarts < MAX_RESTARTS;
+    *restarts += u32::from(again);
+    again
+}
+
+/// Waits on the logon shell at `exe`, at no cost, and starts it again when it crashes: Windows does not, and without it
+/// nothing brings the bar back. Beside what runs (`--overlay`), as the shell mode would start the autostart programs a
+/// second time. Returns once it is not running, ended on purpose or given up.
+fn keep_shell(exe: &Path) {
+    let path = exe.to_string_lossy();
+    let running = winrust_common::proc::pids(SHELL).into_iter().find(|&p| winrust_common::proc::exe_path(p).is_some_and(|e| e.eq_ignore_ascii_case(&path)));
+    let mut shell = running.and_then(|p| BarProcess::open(p, PROCESS_SYNCHRONIZE));
+    let mut restarts = 0;
+    while let Some(p) = shell {
+        let since = Instant::now();
+        unsafe { WaitForSingleObject(p.handle, INFINITE) };
+        let end = end_of(p.exit_code());
+        if !again(end, since.elapsed(), &mut restarts) {
+            return log(&format!("rs-shell gone ({}), left so", how(end)));
+        }
+        let started = Command::new(exe).arg("--overlay").creation_flags(NO_WINDOW).spawn();
+        log(&format!("rs-shell gone ({}), started again: {}", how(end), started.as_ref().map_or_else(|e| e.to_string(), |_| "yes".into())));
+        shell = started.ok().and_then(|c| BarProcess::open(c.id(), PROCESS_SYNCHRONIZE));
+    }
+}
+
 pub fn run() {
+    if let Some(bar) = arasaka_shell() {
+        keep_shell(&bar.with_file_name(SHELL));
+    }
     let mut g = Guard::default();
     let mut seen: Option<BarProcess> = None;
     loop {
@@ -119,7 +157,7 @@ pub fn run() {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(bar, &mut pid) };
             if seen.as_ref().map(|p| p.pid) != Some(pid) {
-                seen = BarProcess::open(pid);
+                seen = BarProcess::open(pid, 0);
             }
         }
         let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
@@ -138,6 +176,7 @@ pub fn run() {
 }
 
 const ARASAKA: &str = "arasaka-shell.exe";
+const SHELL: &str = "rs-shell.exe";
 
 /// ArasakaOS installs arasaka-shell next to us. WinRust's own reshell can start first at logon and take the hotkeys
 /// mutex, so it also looks in ArasakaOS's install folder.
@@ -165,11 +204,7 @@ fn recovery(arasaka: Option<PathBuf>, exe: &Path) -> (PathBuf, bool) {
 /// user mode) the exe itself, with this process's normal rights. arasaka-shell has no taskbar to give back and no task: its
 /// exe is started. Returns what happened, for the log.
 fn recover(bar: &Path, topbar: bool, end: End, restart: bool) -> String {
-    let how = match end {
-        End::Crashed(c) => format!("crashed, exit code {c:#X}"),
-        End::Stopped(c) => format!("ended, exit code {c:#X}"),
-        End::Unknown => "exit code unknown".into(),
-    };
+    let how = how(end);
     if !topbar {
         let done = format!("arasaka-shell gone ({how})");
         if !restart {
@@ -191,6 +226,14 @@ fn recover(bar: &Path, topbar: bool, end: End, restart: bool) -> String {
         }
     };
     format!("{done}, {start}")
+}
+
+fn how(end: End) -> String {
+    match end {
+        End::Crashed(c) => format!("crashed, exit code {c:#X}"),
+        End::Stopped(c) => format!("ended, exit code {c:#X}"),
+        End::Unknown => "exit code unknown".into(),
+    }
 }
 
 fn shown(r: &io::Result<ExitStatus>) -> String {
@@ -290,6 +333,18 @@ mod tests {
         assert_eq!(g.restarts, 0); // no try used up: a crash right after is still brought back
         assert_eq!(g.step(false, true, false), Act::Nothing);
         assert_eq!(g.step(false, true, false), Act::Recover);
+    }
+
+    #[test]
+    fn the_logon_shell_comes_back_from_a_crash_and_never_in_a_loop() {
+        let crash = End::Crashed(0xC000_0409);
+        let mut n = 0;
+        let brought = (0..10).filter(|_| again(crash, Duration::from_secs(5), &mut n)).count();
+        assert_eq!(brought, MAX_RESTARTS as usize);
+        assert!(again(crash, STABLE_SHELL, &mut n), "it had run for long");
+        for end in [End::Stopped(0), End::Stopped(1), End::Stopped(u32::MAX), End::Unknown] {
+            assert!(!again(end, STABLE_SHELL, &mut 0), "{end:?}: the session's end, Explorer back, the installer, the user");
+        }
     }
 
     #[test]

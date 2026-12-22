@@ -10,7 +10,7 @@ use windows_sys::Win32::{Foundation::*, System::{LibraryLoader::GetModuleHandleW
 static PREV: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static MODS: AtomicU32 = AtomicU32::new(0); // Win held, from the hook's own events (see `mods`)
-static HELD: AtomicU32 = AtomicU32::new(0); // the Win+letter key still down: auto-repeat must not toggle the desktop again and again
+static KEYS: AtomicU32 = AtomicU32::new(0); // our keys still down, each for the app or for us (see `take`)
 
 /// (current index, desktop count) from the registry.
 fn desktops() -> Option<(usize, usize)> {
@@ -63,6 +63,22 @@ fn win_action(vk: u32) -> Option<fn()> {
         0x44 => Some(winrust_common::desktop::toggle),   // D
         0x49 => Some(open_settings),                     // I
         _ => None,
+    }
+}
+
+/// The keys taken with Win: E, D, I, 1 to 3, `.
+const TAKEN: [u32; 7] = [0x45, 0x44, 0x49, 0x31, 0x32, 0x33, 0xC0];
+
+/// What becomes of an event of `TAKEN` key `i`: swallowed or not, and whether it sets its action off. `keys` holds a bit
+/// per key down for the app, and one (from the 8th) per key down for us: a key goes up for whoever saw it go down, a
+/// repeat sets nothing off, and one the app holds as Win comes down repeats for nobody.
+fn take(keys: u32, i: usize, down: bool, win: bool) -> (u32, bool, bool) {
+    let (app, ours) = (1 << i, 1 << (i + 8));
+    match (down, win) {
+        (true, true) if keys & app != 0 => (keys, true, false),
+        (true, true) => (keys | ours, true, keys & ours == 0),
+        (true, false) => (keys & !ours | app, false, false),
+        (false, _) => (keys & !(app | ours), keys & app == 0 && keys & ours != 0, false),
     }
 }
 
@@ -123,23 +139,20 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         let m = mods(MODS.load(Relaxed), k.vkCode, w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize);
         MODS.store(m, Relaxed);
-        let win = m & 3 != 0;
-        if (w == WM_KEYUP as usize || w == WM_SYSKEYUP as usize) && HELD.load(Relaxed) == k.vkCode {
-            HELD.store(0, Relaxed); // also when Win was let go first
-        }
-        if let (Some(act), true) = (win_action(k.vkCode), win && k.flags & LLKHF_INJECTED == 0) {
-            // swallow it so Explorer's own handler (if it still answers) does not act as well
-            if w == WM_KEYDOWN as usize && HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-                queue(Job::Run(act));
+        if let (Some(i), true) = (TAKEN.iter().position(|&v| v == k.vkCode), k.flags & LLKHF_INJECTED == 0) {
+            let (keys, swallow, act) = take(KEYS.load(Relaxed), i, w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize, m & 3 != 0);
+            KEYS.store(keys, Relaxed);
+            // with Alt it is no key of ours
+            if act && w == WM_KEYDOWN as usize {
+                queue(match win_action(k.vkCode) {
+                    Some(act) => Job::Run(act),
+                    None => Job::Desktop(if k.vkCode == 0xC0 { usize::MAX } else { k.vkCode as usize - 0x31 }),
+                });
             }
-            return 1;
-        }
-        let id = match k.vkCode { 0x31..=0x33 => Some(k.vkCode as usize - 0x31), 0xC0 => Some(usize::MAX), _ => None };
-        if let (Some(id), true, false) = (id, win, k.flags & LLKHF_INJECTED != 0) {
-            if w == WM_KEYDOWN as usize {
-                queue(Job::Desktop(id));
+            // swallowed so that Explorer's own handler, if it still answers, does not act as well
+            if swallow {
+                return 1;
             }
-            return 1;
         }
     }
     unsafe { CallNextHookEx(HOOK.load(Relaxed) as _, n, w, l) }
@@ -158,7 +171,7 @@ pub fn hooked() -> bool {
 }
 
 pub fn run() -> i32 {
-    // Windows silently drops a slow low-level hook: set it again now and then
+    // Windows silently drops a slow low-level hook, which nothing tells: set it again now and then
     unsafe { SetTimer(std::ptr::null_mut(), 0, 30_000, None) };
     let mut m: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -181,6 +194,27 @@ mod tests {
         let ids = [[1u8; 16], [2; 16], [3; 16]].concat();
         assert_eq!(super::index_in(&ids, &[2; 16]), Some((1, 3)));
         assert_eq!(super::index_in(&ids, &[9; 16]), None);
+    }
+
+    #[test]
+    fn a_key_goes_up_for_whoever_saw_it_go_down() {
+        use super::take;
+        const D: usize = 1;
+        // held in a game as Win comes down: neither acted on nor stuck in the game
+        let (k, swallowed, _) = take(0, D, true, false);
+        assert!(!swallowed);
+        let (k, swallowed, act) = take(k, D, true, true);
+        assert!(swallowed && !act, "its repeats under Win");
+        assert_eq!(take(k, D, false, true), (0, false, false));
+        // Win+D: once, whichever key is let go first
+        let (k, swallowed, act) = take(0, D, true, true);
+        assert!(swallowed && act);
+        assert_eq!(take(k, D, true, true), (k, true, false), "a repeat");
+        assert_eq!(take(k, D, false, false), (0, true, false));
+        // Win let go first, D repeating: the app's from then on, its release too
+        let (k, swallowed, _) = take(k, D, true, false);
+        assert!(!swallowed);
+        assert_eq!(take(k, D, false, false), (0, false, false));
     }
 
     #[test]
