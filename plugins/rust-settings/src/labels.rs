@@ -24,10 +24,6 @@ pub(super) fn os_name(product: &str, build: u32) -> String {
     if build >= 22000 { product.replace("Windows 10", "Windows 11") } else { product.to_string() }
 }
 
-pub(super) fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
-}
-
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 pub(super) fn page_for(arg: &str) -> usize {
     let a = arg.to_ascii_lowercase();
@@ -110,7 +106,7 @@ pub(super) fn orient_text() -> String {
 }
 
 pub(super) fn orient_names() -> [&'static str; 4] {
-    [t!("Альбомная", "Landscape", ja: "横", pt: "Paisagem", zh: "横向", es: "Horizontal", de: "Querformat", fr: "Paysage", tr: "Yatay", tw: "橫向"), t!("Книжная", "Portrait", ja: "縦", pt: "Retrato", zh: "纵向", es: "Vertical", de: "Hochformat", tr: "Dikey", tw: "直向"), t!("Альбомная (перевёрнутая)", "Landscape (flipped)", ja: "横 (反転)", pt: "Paisagem (invertida)", zh: "横向（翻转）", es: "Horizontal (volteada)", de: "Querformat (umgedreht)", fr: "Paysage (retourné)", tr: "Yatay (ters)", tw: "橫向（翻轉）"), t!("Книжная (перевёрнутая)", "Portrait (flipped)", ja: "縦 (反転)", pt: "Retrato (invertido)", zh: "纵向（翻转）", es: "Vertical (volteada)", de: "Hochformat (umgedreht)", fr: "Portrait (retourné)", tr: "Dikey (ters)", tw: "直向（翻轉）")]
+    [t!("Альбомная", "Landscape", ja: "横", pt: "Paisagem", zh: "横向", es: "Horizontal", de: "Querformat", fr: "Paysage", tr: "Yatay", tw: "橫向"), t!("Книжная", "Portrait", fr: "Portrait", ja: "縦", pt: "Retrato", zh: "纵向", es: "Vertical", de: "Hochformat", tr: "Dikey", tw: "直向"), t!("Альбомная (перевёрнутая)", "Landscape (flipped)", ja: "横 (反転)", pt: "Paisagem (invertida)", zh: "横向（翻转）", es: "Horizontal (volteada)", de: "Querformat (umgedreht)", fr: "Paysage (retourné)", tr: "Yatay (ters)", tw: "橫向（翻轉）"), t!("Книжная (перевёрнутая)", "Portrait (flipped)", ja: "縦 (反転)", pt: "Retrato (invertido)", zh: "纵向（翻转）", es: "Vertical (volteada)", de: "Hochformat (umgedreht)", fr: "Portrait (retourné)", tr: "Dikey (ters)", tw: "直向（翻轉）")]
 }
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
@@ -243,22 +239,22 @@ pub(super) unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
 /// Where the open list sits (device px), how many items show, and whether it opens downward from its row.
 pub(super) fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)> {
     let pk = a.pick.as_ref()?;
-    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+    let p = |v: i32| (v as f64 * (a.dpi as f64 / USER_DEFAULT_SCREEN_DPI as f64)) as i32;
     let (cl, cr) = col(cw, a.dpi);
     let scroll = a.scroll.min(max_scroll(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1)));
-    let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
+    let row_top = p(rows_top() + row_h() * pk.row as i32 - scroll);
     let n = pk.items.len().min(PICK_MAX);
-    let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));
-    let left = cr - w - p(6);
-    let down = row_top + p(ROW_H) + h + p(12) <= ch || row_top - h < p(12);
-    let top = if down { row_top + p(ROW_H) - p(2) } else { row_top - h + p(2) };
+    let (w, h) = (p(280).min(cr - cl), p(12 + dims().row as i32 * n as i32));
+    let left = cr - w - p(steps(&[S3]));
+    let down = row_top + p(row_h()) + h + p(steps(&[S5])) <= ch || row_top - h < p(steps(&[S5]));
+    let top = if down { row_top + p(row_h()) - p(2) } else { row_top - h + p(2) };
     Some((RECT { left, top, right: left + w, bottom: top + h }, n, down))
 }
 
 /// The list item under (x, y), as an index into its items.
 pub(super) fn pick_item(a: &App, cw: i32, ch: i32, x: i32, y: i32) -> Option<usize> {
     let (r, n, _) = pick_geom(a, cw, ch)?;
-    let row = a.dpi * PICK_ROW / 96;
+    let row = a.dpi * dims().row as i32 / 96;
     let pad = a.dpi * 6 / 96;
     (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32).then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
 }

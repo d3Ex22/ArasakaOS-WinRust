@@ -2,6 +2,7 @@
 #[macro_use]
 extern crate winrust_common;
 mod app;
+mod bench;
 mod boost;
 mod data;
 mod draw;
@@ -114,8 +115,9 @@ fn main() {
     }
     // Без прав администратора диспетчер не закроет защищённые процессы (Malwarebytes и т.п.): перезапускаемся через
     // задачу планировщика — с правами и без UAC. "--tray" передаём файлом: у задачи нет аргументов.
+    let snapshot = winrust_common::bench::snapshot_dir();
     let tray_flag = store::dir().join("tray.flag");
-    if !sys::is_admin() {
+    if !sys::is_admin() && snapshot.is_none() {
         if args.iter().any(|a| a == "--tray") {
             let _ = std::fs::create_dir_all(store::dir());
             let _ = std::fs::write(&tray_flag, "");
@@ -146,15 +148,13 @@ fn main() {
         sys::start_real_taskmgr(&fallback_args, true);
     }));
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
-    if bring_running_forward(hidden) {
+    if snapshot.is_none() && bring_running_forward(hidden) {
         return; // одно окно, как у системного диспетчера: каждый Ctrl+Shift+Esc не плодит копии (#172)
     }
     nwg::enable_visual_styles();
     nwg::init().expect("не удалось инициализировать Win32");
-    let scale = nwg::scale_factor();
-    let mut font = nwg::Font::default();
-    nwg::Font::builder().family("Segoe UI").size(17).build(&mut font).unwrap();
-    nwg::Font::set_global_default(Some(font));
+    winrust_common::look::load_fonts();
+    let scale = if winrust_common::bench::on() { winrust_common::caption::scale() as f64 } else { nwg::scale_factor() };
 
     store::trim_history(10_080);
     let cfg = store::load();
@@ -176,7 +176,7 @@ fn main() {
 
     let mut win = nwg::Window::default();
     nwg::Window::builder()
-        .flags(if hidden { nwg::WindowFlags::MAIN_WINDOW } else { nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE })
+        .flags(if hidden || snapshot.is_some() { nwg::WindowFlags::MAIN_WINDOW } else { nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE })
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
         .position(cfg.pos)
@@ -190,7 +190,7 @@ fn main() {
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&win)
-        .placeholder_text(Some(t!("Введите имя, издателя или PID для поиска", "Type a name, publisher or PID to search", ja: "名前、発行元、または PID を入力して検索", pt: "Digite um nome, editor ou PID para pesquisar", zh: "输入名称、发布者或 PID 进行搜索", es: "Escribe un nombre, editor o PID para buscar", de: "Namen, Herausgeber oder PID zum Suchen eingeben", fr: "Saisissez un nom, un éditeur ou un PID pour rechercher", tr: "Aramak için ad, yayıncı veya PID yaz", tw: "輸入名稱、發行者或 PID 以搜尋")))
+        .placeholder_text(Some(draw::search_hint()))
         .flags(nwg::TextInputFlags::VISIBLE | nwg::TextInputFlags::TAB_STOP)
         .position((0, 0))
         .size((300, 20))
@@ -209,14 +209,16 @@ fn main() {
     #[allow(deprecated)] // the plain WM_TIMER is all a 1-second refresh needs; AnimationTimer runs its own thread
     let mut timer = nwg::Timer::default();
     #[allow(deprecated)]
-    nwg::Timer::builder().parent(&win).interval(1000).stopped(false).build(&mut timer).unwrap();
+    nwg::Timer::builder().parent(&win).interval(1000).stopped(snapshot.is_some()).build(&mut timer).unwrap();
     let mut tray = nwg::TrayNotification::default();
-    nwg::TrayNotification::builder().parent(&win).icon(Some(&tray_icon)).tip(Some(t!("Диспетчер задач (Rust)", "Task Manager (Rust)", ja: "タスク マネージャー (Rust)", pt: "Gerenciador de Tarefas (Rust)", zh: "任务管理器（Rust）", es: "Administrador de tareas (Rust)", de: "Task-Manager (Rust)", fr: "Gestionnaire des tâches (Rust)", tr: "Görev Yöneticisi (Rust)", tw: "工作管理員（Rust）"))).build(&mut tray).unwrap();
+    if snapshot.is_none() {
+        nwg::TrayNotification::builder().parent(&win).icon(Some(&tray_icon)).tip(Some(t!("Диспетчер задач (Rust)", "Task Manager (Rust)", ja: "タスク マネージャー (Rust)", pt: "Gerenciador de Tarefas (Rust)", zh: "任务管理器（Rust）", es: "Administrador de tareas (Rust)", de: "Task-Manager (Rust)", fr: "Gestionnaire des tâches (Rust)", tr: "Görev Yöneticisi (Rust)", tw: "工作管理員（Rust）"))).build(&mut tray).unwrap();
+    }
 
     let ui = Ui {
         page,
         nav_open: false,
-        th: theme(true),
+        th: theme(),
         rows: vec![],
         sel: None,
         hold: None,
@@ -246,7 +248,7 @@ fn main() {
         icon_big,
         data: RefCell::new(Data::new(cfg.clone())),
         ui: RefCell::new(ui),
-        fonts: Fonts::new(scale),
+        fonts: RefCell::new(Fonts::new(scale)),
         scale,
         edit_brush: Cell::new(0),
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
@@ -262,21 +264,37 @@ fn main() {
             _ => {}
         }
     }
-    app.tick();
-    app.apply_speed(); // сохранённая частота обновления (в том числе «Приостановлено»)
+    if snapshot.is_none() {
+        app.tick();
+        app.apply_speed(); // сохранённая частота обновления (в том числе «Приостановлено»)
+    }
 
     // горячая клавиша Ctrl+Alt+T
     let hwnd = app.win.handle.hwnd().unwrap();
-    unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    if snapshot.is_none() {
+        unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    }
 
     // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
     let activate_msg = single::activate_message();
 
     let a = app.clone();
     let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
+        if msg == winrust_common::fg::WM_FORCE {
+            winrust_common::fg::take_foreground(hwnd as _);
+            return Some(0);
+        }
+        if let Some(r) = unsafe { winrust_common::caption::message(hwnd as _, msg, w, l) } {
+            return Some(r);
+        }
+        let l = winrust_common::caption::content_lp(hwnd as _, msg, l);
+        if msg == winrust_common::style::msg() {
+            a.apply_theme();
+            return Some(0);
+        }
         match msg {
-            WM_PAINT => {
-                a.paint(hwnd);
+            WM_PAINT | WM_PRINTCLIENT => {
+                a.paint(hwnd, winrust_common::look::printed(msg, w as _) as _);
                 Some(0)
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -357,6 +375,10 @@ fn main() {
         }
     })
     .unwrap();
+    unsafe { winrust_common::caption::attach(hwnd as _) };
+    if let Some(out) = snapshot {
+        return bench::shoot(&app, &out);
+    }
 
     let a = app.clone();
     let _h = nwg::full_bind_event_handler(&app.win.handle, move |evt, data, handle| {

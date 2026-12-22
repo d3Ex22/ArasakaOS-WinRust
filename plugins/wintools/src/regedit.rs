@@ -439,12 +439,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_CREATE => {
             PATH.set(ctl(h, "EDIT", "", (ES_READONLY | ES_AUTOHSCROLL) as u32, WS_EX_CLIENTEDGE, 1) as isize);
             TREE.set(tree(h, 2) as isize);
-            LIST.set(list(h, 3, &[(t!("Имя", "Name"), 200), (t!("Тип", "Type"), 130), (t!("Значение", "Data"), 420)]) as isize);
+            LIST.set(list(h, 3, &[(t!("Имя", "Name", fr: "Nom"), 200), (t!("Тип", "Type", fr: "Type"), 130), (t!("Значение", "Data"), 420)]) as isize);
             for (name, _) in ROOTS {
                 node(tree_h(), 0, name, 0, true);
             }
             menu(h, &[
-                (t!("Файл", "File"), &[(1, t!("Перезапустить от администратора", "Restart as administrator")), (2, t!("Обновить\tF5", "Refresh\tF5")), (3, t!("Импорт .reg…", "Import .reg…")), (4, t!("Экспорт раздела…", "Export key…"))]),
+                (t!("Файл", "File", fr: "Fichier"), &[(1, t!("Перезапустить от администратора", "Restart as administrator")), (2, t!("Обновить\tF5", "Refresh\tF5")), (3, t!("Импорт .reg…", "Import .reg…")), (4, t!("Экспорт раздела…", "Export key…"))]),
                 (t!("Правка", "Edit"), &[(10, t!("Изменить…\tEnter", "Modify…\tEnter")), (11, t!("Удалить\tDel", "Delete\tDel")), (19, t!("Переименовать…\tF2", "Rename…\tF2")), (20, t!("Разрешения…", "Permissions…")), (0, ""), (21, t!("Найти…\tCtrl+F", "Find…\tCtrl+F")), (22, t!("Найти далее\tF3", "Find next\tF3")), (0, ""), (12, t!("Новый раздел…", "New key…")), (13, t!("Новая строка…", "New string…")), (14, "DWORD…"), (15, "QWORD…"), (16, t!("Новая многострочная…", "New multi-string…")), (17, t!("Новая раскрываемая…", "New expandable string…")), (18, t!("Новое двоичное…", "New binary…"))]),
             ]);
         }

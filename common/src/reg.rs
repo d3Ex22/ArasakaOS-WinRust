@@ -78,6 +78,14 @@ pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
     unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_DWORD, b.as_ptr().cast(), 4) == 0 }
 }
 
+/// Writes a REG_SZ natively, creating the key when missing. true on success.
+pub fn set_text(path: &str, name: &str, v: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return false };
+    let b = w(v);
+    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_SZ, b.as_ptr().cast(), (b.len() * 2) as u32) == 0 }
+}
+
 /// Deletes a value natively. true when it is gone (also when it never existed).
 pub fn delete_value(path: &str, name: &str) -> bool {
     use windows_sys::Win32::{Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND}, System::Registry::*};

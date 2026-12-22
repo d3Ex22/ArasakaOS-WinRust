@@ -182,8 +182,9 @@ pub fn context_menu(x: i32) {
             6 => {
                 let steps = [100u8, 85, 70, 55, 40];
                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
-                i18n::style::set_bar_opacity(steps[next]);
-                crate::settings::relook(false);
+                if i18n::style::set_bar_opacity(steps[next]).is_ok() {
+                    crate::settings::relook(false);
+                }
             }
             0 => open(&wide("ms-settings:")),
             1 => open(&wide("ms-settings:personalization")),

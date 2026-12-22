@@ -4,7 +4,7 @@
 use std::{
     fs,
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -1039,7 +1039,9 @@ fn set_mtime(path: &Path, t: SystemTime) {
 
 // ---------- ZIP container: reading ----------
 
-struct Entry {
+/// One entry of the central directory: where its data is and how it is stored.
+#[derive(Clone)]
+pub struct Entry {
     name: String,
     time: (u16, u16),
     method: u16,
@@ -1145,15 +1147,16 @@ fn decode_name(b: &[u8], flags: u16) -> String {
     }
 }
 
-/// The path of an entry under `out`, or None for one that would land outside it (zip-slip) or has no name.
-fn safe_path(out: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+/// The path of an entry (ZIP or 7z) under `out`, or None for one that has no name. An error for one that would land
+/// outside it (zip-slip) or that Windows would read as something else (a device, a stream).
+pub fn safe_path(out: &Path, name: &str) -> Result<Option<PathBuf>, String> {
     let mut p = out.to_path_buf();
     let mut any = false;
     for c in name.replace('\\', "/").split('/') {
         match c {
             "" | "." => continue,
             ".." => return Err(format!("{name}: the name leads out of the folder")),
-            _ if Path::new(c).components().any(|k| !matches!(k, Component::Normal(_))) || c.contains(':') => return Err(format!("{name}: bad name")),
+            _ if !crate::jobs::safe_part(c) => return Err(format!("{name}: bad name")),
             _ => {
                 p.push(c);
                 any = true;
@@ -1171,14 +1174,52 @@ pub struct Item {
     pub time: (u16, u16),
 }
 
+type Key = (PathBuf, u64, Option<SystemTime>);
+/// The last directory read: (archive, size, time), the entries, when it was last used.
+static LAST: std::sync::Mutex<Option<(Key, std::sync::Arc<Vec<Entry>>, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// Unused this long, the kept directory is dropped (a big archive's takes tens of MB).
+const KEEP: Duration = Duration::from_secs(60);
+
+/// The central directory of `archive`, parsed again only when the file changed: browsing a big archive folder by folder
+/// reads it once.
+fn directory(archive: &Path) -> Result<std::sync::Arc<Vec<Entry>>, String> {
+    let md = fs::metadata(archive).map_err(|e| e.to_string())?;
+    let key = (archive.to_path_buf(), md.len(), md.modified().ok());
+    if let Some((_, v, used)) = LAST.lock().unwrap().as_mut().filter(|(k, ..)| *k == key) {
+        *used = std::time::Instant::now();
+        return Ok(v.clone());
+    }
+    let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
+    let v = std::sync::Arc::new(central_directory(&mut f).map_err(|e| e.to_string())?);
+    static SWEEPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut last = LAST.lock().unwrap();
+    *last = Some((key, v.clone(), std::time::Instant::now()));
+    if !SWEEPER.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(KEEP / 4);
+            let mut last = LAST.lock().unwrap();
+            if last.as_ref().is_none_or(|l| l.2.elapsed() >= KEEP) {
+                *last = None;
+                SWEEPER.store(false, std::sync::atomic::Ordering::Relaxed); // under the lock: the next insert sees it
+                return;
+            }
+        });
+    }
+    Ok(v)
+}
+
+/// Drops the kept directory: no window browses inside an archive any more.
+pub fn forget_directory() {
+    *LAST.lock().unwrap() = None;
+}
+
 /// What is directly inside the folder `inner` ('/' separated, "" = the top) of the archive. Folders that exist only as a part
 /// of a file's path are listed too.
 pub fn list_dir(archive: &Path, inner: &str) -> Result<Vec<Item>, String> {
-    let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
-    let entries = central_directory(&mut f).map_err(|e| e.to_string())?;
+    let entries = directory(archive)?;
     let prefix = if inner.is_empty() { String::new() } else { format!("{}/", inner.trim_matches('/')) };
     let mut m: std::collections::BTreeMap<String, Item> = Default::default();
-    for e in entries {
+    for e in entries.iter() {
         let name = e.name.replace('\\', "/");
         let Some(rest) = name.trim_start_matches('/').strip_prefix(&prefix) else { continue };
         let Some(first) = rest.split('/').next().filter(|f| !f.is_empty()) else { continue };
@@ -1215,26 +1256,127 @@ pub fn extract(archive: &Path, out: &Path, total: impl FnOnce(u64), step: impl F
     extract_where(archive, out, |n| Some(n.to_string()), total, step)
 }
 
+/// Where an entry lands when `names` (files or folders, '/' separated) are taken out: under its own name, with the path
+/// above the selected item cut off. None = not selected.
+fn pick_rel(names: &[String], n: &str) -> Option<String> {
+    let n = n.replace('\\', "/");
+    let n = n.trim_start_matches('/');
+    names.iter().find_map(|sel| {
+        let sel = sel.trim_matches('/');
+        let cut = sel.rfind('/').map_or(0, |i| i + 1);
+        (n.trim_end_matches('/') == sel || n.starts_with(&format!("{sel}/"))).then(|| n[cut..].to_string())
+    })
+}
+
 /// Only the entries under the given archive paths (files or folders, '/' separated): each lands in `out` under its own name,
 /// with the path above it cut off. Used to take a few things out of an archive that is browsed like a folder.
-pub fn extract_some(archive: &Path, names: &[String], out: &Path) -> Result<(), String> {
-    let pick = |n: &str| {
-        let n = n.replace('\\', "/");
-        let n = n.trim_start_matches('/');
-        names.iter().find_map(|sel| {
-            let sel = sel.trim_matches('/');
-            let cut = sel.rfind('/').map_or(0, |i| i + 1);
-            (n.trim_end_matches('/') == sel || n.starts_with(&format!("{sel}/"))).then(|| n[cut..].to_string())
-        })
+pub fn extract_some(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), step: impl FnMut(u64) -> bool) -> Result<(), String> {
+    extract_where(archive, out, |n| pick_rel(names, n), total, step)
+}
+
+/// One thing that `extract_some` would write, without writing it: `rel` is where it lands ('/' separated), `entry` the
+/// archive entry holding a file's data (None for a folder).
+pub struct Picked {
+    pub rel: String,
+    pub entry: Option<Entry>,
+    pub dir: bool,
+    pub size: u64,
+    pub time: (u16, u16),
+}
+
+/// What taking `names` out of the archive gives, folders before what is in them. Folders that exist only as part of a
+/// file's path are listed too, so a target can make them.
+pub fn pick_some(archive: &Path, names: &[String]) -> Result<Vec<Picked>, String> {
+    let mut m: std::collections::BTreeMap<String, Picked> = Default::default();
+    for e in directory(archive)?.iter() {
+        let Some(rel) = pick_rel(names, &e.name) else { continue };
+        let Some(p) = safe_path(Path::new(""), &rel)? else { continue };
+        let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        for i in 1..parts.len() {
+            let dir = parts[..i].join("/");
+            m.entry(dir.clone()).or_insert(Picked { rel: dir, entry: None, dir: true, size: 0, time: (0, 0x21) });
+        }
+        let rel = parts.join("/");
+        let dir = e.name.ends_with('/') || e.name.ends_with('\\');
+        let item = Picked { rel: rel.clone(), entry: (!dir).then(|| e.clone()), dir, size: if dir { 0 } else { e.usize }, time: e.time };
+        m.insert(rel, item);
+    }
+    Ok(m.into_values().collect())
+}
+
+/// The data of the file entry `e` (from `pick_some`), checked against its checksum, into `w`.
+pub fn read_entry(archive: &Path, e: &Entry, w: &mut impl Write) -> Result<(), String> {
+    let mut f = fs::File::open(archive).map_err(|x| x.to_string())?;
+    decode(&mut f, e, w, &mut |_| true)?;
+    w.flush().map_err(|x| format!("{}: {x}", e.name))
+}
+
+/// A writer that refuses more than `left` bytes: an entry whose data outgrows its stated size stops there.
+struct Capped<'a, W: Write> {
+    w: &'a mut W,
+    left: u64,
+}
+
+impl<W: Write> Write for Capped<'_, W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if b.len() as u64 > self.left {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the data is bigger than the archive says"));
+        }
+        let n = self.w.write(b)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+/// Unpacks the file entry `e` of the open archive `f` into `w`, checking its checksum and size.
+fn decode(f: &mut fs::File, e: &Entry, w: &mut impl Write, step: &mut impl FnMut(u64) -> bool) -> Result<(), String> {
+    if e.flags & 1 != 0 {
+        return Err(format!("{}: encrypted entries are not supported", e.name));
+    }
+    let ctx = |x: io::Error| if x.kind() == io::ErrorKind::Interrupted { "cancelled".to_string() } else { format!("{}: {x}", e.name) };
+    let lh = read_at(f, e.offset, 30).map_err(ctx)?;
+    if u32_at(&lh, 0) != 0x0403_4b50 {
+        return Err(format!("{}: broken local header", e.name));
+    }
+    let data = e.offset + 30 + u16_at(&lh, 26) as u64 + u16_at(&lh, 28) as u64;
+    f.seek(SeekFrom::Start(data)).map_err(ctx)?;
+    let w = &mut Capped { w, left: e.usize };
+    let src = io::BufReader::with_capacity(1 << 16, f.take(e.csize));
+    let (crc, size) = match e.method {
+        0 => {
+            let mut src = src;
+            let (mut crc, mut n, mut buf) = (0u32, 0u64, vec![0u8; 1 << 16]);
+            loop {
+                let k = src.read(&mut buf).map_err(ctx)?;
+                if k == 0 {
+                    break;
+                }
+                crc = crc32(crc, &buf[..k]);
+                n += k as u64;
+                w.write_all(&buf[..k]).map_err(ctx)?;
+                if !step(k as u64) {
+                    return Err("cancelled".into());
+                }
+            }
+            (crc, n)
+        }
+        8 => inflate(src, w, step).map_err(ctx)?,
+        m => return Err(format!("{}: compression method {m} is not supported", e.name)),
     };
-    extract_where(archive, out, pick, |_| {}, |_| true)
+    if crc != e.crc || size != e.usize {
+        return Err(format!("{}: the data is damaged (checksum or size differs)", e.name));
+    }
+    Ok(())
 }
 
 fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<String>, total: impl FnOnce(u64), mut step: impl FnMut(u64) -> bool) -> Result<(), String> {
     let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
     let entries = central_directory(&mut f).map_err(|e| e.to_string())?;
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    total(entries.iter().map(|e| e.usize).sum());
+    total(entries.iter().filter(|e| pick(&e.name).is_some()).map(|e| e.usize).sum());
     let mut dirs = vec![];
     for e in entries {
         let Some(rel) = pick(&e.name) else { continue };
@@ -1244,49 +1386,15 @@ fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<Strin
             dirs.push((path, from_dos(e.time)));
             continue;
         }
-        if e.flags & 1 != 0 {
-            return Err(format!("{}: encrypted entries are not supported", e.name));
-        }
-        let ctx = |x: io::Error| if x.kind() == io::ErrorKind::Interrupted { "cancelled".to_string() } else { format!("{}: {x}", e.name) };
-        let lh = read_at(&mut f, e.offset, 30).map_err(ctx)?;
-        if u32_at(&lh, 0) != 0x0403_4b50 {
-            return Err(format!("{}: broken local header", e.name));
-        }
-        let data = e.offset + 30 + u16_at(&lh, 26) as u64 + u16_at(&lh, 28) as u64;
-        f.seek(SeekFrom::Start(data)).map_err(ctx)?;
+        let ctx = |x: io::Error| format!("{}: {x}", e.name);
         if let Some(d) = path.parent() {
             fs::create_dir_all(d).map_err(ctx)?;
         }
         let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&path).map_err(ctx)?);
-        let src = io::BufReader::with_capacity(1 << 16, (&mut f).take(e.csize));
-        let (crc, size) = match e.method {
-            0 => {
-                let mut src = src;
-                let (mut crc, mut n, mut buf) = (0u32, 0u64, vec![0u8; 1 << 16]);
-                loop {
-                    let k = src.read(&mut buf).map_err(ctx)?;
-                    if k == 0 {
-                        break;
-                    }
-                    crc = crc32(crc, &buf[..k]);
-                    n += k as u64;
-                    w.write_all(&buf[..k]).map_err(ctx)?;
-                    if !step(k as u64) {
-                        return Err("cancelled".into());
-                    }
-                }
-                (crc, n)
-            }
-            8 => inflate(src, &mut w, &mut step).map_err(ctx)?,
-            m => return Err(format!("{}: compression method {m} is not supported", e.name)),
-        };
-        let file = w.into_inner().map_err(|x| ctx(x.into_error()))?;
+        let file = decode(&mut f, &e, &mut w, &mut step).and_then(|_| w.into_inner().map_err(|x| ctx(x.into_error())));
+        let file = file.inspect_err(|_| _ = fs::remove_file(&path))?;
         if let Some(t) = from_dos(e.time) {
             let _ = file.set_modified(t);
-        }
-        drop(file);
-        if crc != e.crc || size != e.usize {
-            return Err(format!("{}: the data is damaged (checksum or size differs)", e.name));
         }
     }
     for (p, t) in dirs.into_iter().rev().filter_map(|(p, t)| Some((p, t?))) {
@@ -1394,6 +1502,9 @@ mod tests {
         assert!(safe_path(o, r"a\..\..\evil.txt").is_err());
         assert!(safe_path(o, "C:/evil.txt").is_err());
         assert!(safe_path(o, "a:b.txt").is_err());
+        for device in ["nul", "src/aux.c", "COM1.txt", "a/x\u{1}", "a/b?.txt", "a/ . "] {
+            assert!(safe_path(o, device).is_err(), "{device}");
+        }
         assert_eq!(safe_path(o, "/abs/ok.txt").unwrap(), Some(o.join("abs").join("ok.txt")));
         assert_eq!(safe_path(o, "").unwrap(), None);
         // a flipped byte in the data is caught by the checksum or by the decoder
@@ -1406,6 +1517,15 @@ mod tests {
         b[200] ^= 0x55;
         fs::write(d.join("bad.zip"), b).unwrap();
         assert!(extract(&d.join("bad.zip"), &d.join("out"), |_| {}, |_| true).is_err());
+        // a directory that understates the size (a zip bomb): stopped at the stated size, nothing left behind
+        let mut b = fs::read(d.join("o.zip")).unwrap();
+        let cd = (0..b.len() - 4).rev().find(|&i| u32_at(&b, i) == 0x0201_4b50).unwrap();
+        b[cd + 24..cd + 28].copy_from_slice(&1000u32.to_le_bytes());
+        fs::write(d.join("bomb.zip"), b).unwrap();
+        let mut seen = 0;
+        let e = extract(&d.join("bomb.zip"), &d.join("bomb"), |_| {}, |n| { seen += n; true }).unwrap_err();
+        assert!(e.contains("bigger"), "{e}");
+        assert!(seen <= 1000 && !d.join("bomb/a.txt").exists(), "{seen}");
         assert!(extract(&d.join("a.txt"), &d.join("out2"), |_| {}, |_| true).is_err(), "not an archive");
         let _ = fs::remove_dir_all(&d);
     }
@@ -1520,11 +1640,27 @@ mod tests {
         assert!(names("nope").is_empty());
         assert_eq!(list_dir(&z, "dir/sub").unwrap()[0].size, 1 + 1);
         // taking things out: a file, and (as another selection) a folder with what is in it, each under its own name
-        extract_some(&z, &["dir/sub/deep.txt".to_string()], &d.join("o1")).unwrap();
-        extract_some(&z, &["dir".to_string(), "top.txt".to_string()], &d.join("o2")).unwrap();
+        extract_some(&z, &["dir/sub/deep.txt".to_string()], &d.join("o1"), |_| {}, |_| true).unwrap();
+        extract_some(&z, &["dir".to_string(), "top.txt".to_string()], &d.join("o2"), |_| {}, |_| true).unwrap();
         assert_eq!(fs::read_to_string(d.join("o1/deep.txt")).unwrap(), "BB");
         assert_eq!(fs::read_to_string(d.join("o2/dir/sub/deep.txt")).unwrap(), "BB");
         assert!(d.join("o2/dir/mid.txt").is_file() && d.join("o2/top.txt").is_file() && !d.join("o2/empty").exists());
+        // the same selections as a listing for a virtual-file drag: folders made of paths only come first
+        let rels = |sel: &[&str]| pick_some(&z, &sel.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().into_iter().map(|p| (p.rel, p.dir, p.size)).collect::<Vec<_>>();
+        assert_eq!(rels(&["dir/sub/deep.txt"]), [("deep.txt".to_string(), false, 2)]);
+        assert_eq!(rels(&["dir", "top.txt"]), [("dir".to_string(), true, 0), ("dir/mid.txt".to_string(), false, 1), ("dir/sub".to_string(), true, 0), ("dir/sub/deep.txt".to_string(), false, 2), ("top.txt".to_string(), false, 1)]);
+        assert_eq!(rels(&["empty"]), [("empty".to_string(), true, 0)]);
+        let mut data = vec![];
+        let deep = pick_some(&z, &["dir/sub/deep.txt".to_string()]).unwrap().remove(0).entry.unwrap();
+        read_entry(&z, &deep, &mut data).unwrap();
+        assert_eq!(data, b"BB");
+        // the directory is read again once the archive changed
+        let mut w = Writer::new(fs::File::create(&z).unwrap());
+        w.add_prepared(prepare("other.txt".into(), &d.join("a.txt")).unwrap()).unwrap();
+        w.finish().unwrap();
+        assert_eq!(names(""), ["other.txt"]);
+        forget_directory();
+        assert_eq!(names(""), ["other.txt"], "read again after it was dropped");
         // paths into the archive
         assert_eq!(split_zip(&z.join("dir").join("sub")), Some((z.clone(), "dir/sub".to_string())));
         assert_eq!(split_zip(&z), Some((z.clone(), String::new())));

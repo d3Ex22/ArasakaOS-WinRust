@@ -2,7 +2,14 @@
 //! the user would have no taskbar at all. reshell is already running from the Run key, so it watches: first
 //! `topbar.exe --restore` (the taskbar is back at once), then it starts the bar again. A bar that keeps dying is given up
 //! after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar then stays.
-use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
+//! Under ArasakaOS the bar is arasaka-shell, started again on its own.
+use std::{
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
 
 const MAX_RESTARTS: u32 = 3;
@@ -53,15 +60,42 @@ pub fn run() {
     let mut g = Guard::default();
     loop {
         thread::sleep(Duration::from_secs(5));
-        let (bar, tray) = unsafe { (FindWindowW(wide("topbar").as_ptr(), std::ptr::null()), FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())) };
+        // arasaka-shell's dock is the bar too: without it, ArasakaOS would get topbar started under its own dock
+        let bar = unsafe { [wide("topbar"), wide("ArasakaBar")].iter().map(|c| FindWindowW(c.as_ptr(), std::ptr::null())).find(|h| !h.is_null()).unwrap_or(std::ptr::null_mut()) };
+        let tray = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
         let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
         if g.step(!bar.is_null(), broke) == Act::Recover {
             if let Ok(exe) = std::env::current_exe() {
-                let topbar = exe.with_file_name("topbar.exe");
-                let _ = Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status();
-                let _ = Command::new(&topbar).creation_flags(0x0800_0000).spawn(); // detached: the bar outlives this call
+                let (bar, restore) = recovery(arasaka_shell(), &exe);
+                if restore {
+                    let _ = Command::new(&bar).arg("--restore").creation_flags(0x0800_0000).status();
+                }
+                let _ = Command::new(&bar).creation_flags(0x0800_0000).spawn(); // detached: the bar outlives this call
             }
         }
+    }
+}
+
+const ARASAKA: &str = "arasaka-shell.exe";
+
+/// ArasakaOS installs arasaka-shell next to us. WinRust's own reshell can start first at logon and take the hotkeys
+/// mutex, so it also looks in ArasakaOS's install folder.
+pub fn arasaka_shell() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().map(|e| e.with_file_name(ARASAKA));
+    let installed = winrust_common::env_dir("LOCALAPPDATA").map(|d| d.join("ArasakaOS").join(ARASAKA));
+    first_existing([beside, installed], |p| p.is_file())
+}
+
+fn first_existing(candidates: [Option<PathBuf>; 2], exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    candidates.into_iter().flatten().find(|p| exists(p))
+}
+
+/// The bar to start again, and whether `topbar --restore` goes first. Under ArasakaOS, arasaka-shell is the bar: topbar
+/// there would reserve its strip under the dock.
+fn recovery(arasaka: Option<PathBuf>, exe: &Path) -> (PathBuf, bool) {
+    match arasaka {
+        Some(shell) => (shell, false),
+        None => (exe.with_file_name("topbar.exe"), true),
     }
 }
 
@@ -74,6 +108,25 @@ mod tests {
         assert!(!broken(true, true, false)); // bar running: taskbar is meant to be hidden
         assert!(!broken(false, true, true)); // taskbar already back
         assert!(!broken(false, false, false)); // explorer restarting
+    }
+
+    #[test]
+    fn arasaka_os_never_gets_topbar() {
+        let exe = Path::new(r"C:\Program Files\topbar\reshell.exe");
+        let shell = PathBuf::from(r"C:\ArasakaOS\arasaka-shell.exe");
+        assert_eq!(recovery(Some(shell.clone()), exe), (shell, false));
+        assert_eq!(recovery(None, exe), (PathBuf::from(r"C:\Program Files\topbar\topbar.exe"), true));
+    }
+
+    #[test]
+    fn arasaka_shell_beside_us_wins_over_the_install_folder() {
+        let beside = PathBuf::from(r"C:\a\arasaka-shell.exe");
+        let installed = PathBuf::from(r"C:\b\arasaka-shell.exe");
+        let both = || [Some(beside.clone()), Some(installed.clone())];
+        assert_eq!(first_existing(both(), |_| true), Some(beside.clone()));
+        assert_eq!(first_existing(both(), |p| p == installed), Some(installed.clone()));
+        assert_eq!(first_existing(both(), |_| false), None);
+        assert_eq!(first_existing([None, Some(installed.clone())], |_| true), Some(installed.clone()));
     }
 
     #[test]

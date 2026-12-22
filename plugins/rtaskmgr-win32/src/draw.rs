@@ -3,18 +3,55 @@ use crate::{app::*, data::*, model::*, ui::*};
 use std::collections::{HashMap, VecDeque};
 use winapi::shared::windef::POINT;
 
-pub const ROW_H: f64 = 28.0;
-pub const NAV_W: f64 = 48.0;
-pub const NAV_W_OPEN: f64 = 220.0;
-pub const BAND_H: f64 = 52.0;
+pub fn row_h() -> f64 {
+    dims().dense_row as f64
+}
+pub fn rail_w() -> f64 {
+    dims().rail_w as f64
+}
+pub fn rail_open() -> f64 {
+    dims().rail_open as f64
+}
+pub fn band_h() -> f64 {
+    dims().band as f64
+}
 /// Минимальная ширина колонки при перетаскивании границы (логические px).
 pub const COL_MIN: f64 = 48.0;
 /// Максимальная ширина: дальше колонка просто уводит остальные за правый край.
 pub const COL_MAX: f64 = 900.0;
+/// The least width of the search field, its hint whole.
+pub fn search_min() -> f64 {
+    dims().search_min as f64
+}
 
-pub fn series_color(i: usize, dark: bool) -> Rgb {
-    let c = [Rgb(10, 132, 255), Rgb(94, 92, 230), Rgb(48, 209, 88), Rgb(255, 159, 10), Rgb(191, 90, 242)][i.min(4)]; // Apple system blue, indigo, green, orange, purple
-    if dark { c } else { c.lerp(Rgb(0, 0, 0), 0.18) }
+/// The search field's hint.
+pub fn search_hint() -> &'static str {
+    t!("Введите имя, издателя или PID для поиска", "Type a name, publisher or PID to search", fr: "Nom, éditeur ou PID", ja: "名前、発行元、または PID を入力して検索", pt: "Digite um nome, editor ou PID para pesquisar", zh: "输入名称、发布者或 PID 进行搜索", es: "Escribe un nombre, editor o PID para buscar", de: "Namen, Herausgeber oder PID zum Suchen eingeben", tr: "Aramak için ad, yayıncı veya PID yaz", tw: "輸入名稱、發行者或 PID 以搜尋")
+}
+
+/// A graph's colour: the palette's accents, then its state colours.
+pub fn series_color(i: usize) -> Rgb {
+    let r = roles();
+    // a grey or a repeated role would not tell two curves apart: light palettes keep their second accent neutral
+    let chroma = |c: u32| {
+        let ch = [c & 0xFF, c >> 8 & 0xFF, c >> 16 & 0xFF];
+        ch.iter().max().unwrap_or(&0) - ch.iter().min().unwrap_or(&0)
+    };
+    let mut hues: Vec<u32> = Vec::new();
+    for c in [r.accent, r.accent2, r.ok, r.warn, r.glow, r.danger] {
+        if chroma(c) >= GREY && !hues.contains(&c) {
+            hues.push(c);
+        }
+    }
+    role(hues.get(i).or(hues.last()).copied().unwrap_or(r.accent))
+}
+
+/// Below this spread between its channels, out of 255, a colour reads as grey.
+const GREY: u32 = 24;
+
+/// Text on an accent fill.
+fn on_accent() -> Rgb {
+    role(winrust_common::style::on_accent())
 }
 
 /// Ширина правой подписи в шапке «Производительности»: имя устройства берёт столько, сколько просит, но не отнимает у
@@ -28,10 +65,11 @@ fn device_width(total: i32, title_w: i32, device_w: i32, gap: i32) -> i32 {
 /// `shade` — слой одной заливкой, без линии (время ядра): рисуется поверх заливок рядов, но под их линиями.
 pub fn draw_graph(g: &G, r: R, series: &[(&VecDeque<f32>, Rgb)], shade: Option<(&VecDeque<f32>, Rgb)>, ymax: f32, grid: bool) {
     let th = g.th;
-    g.fill(r, th.bg.lerp(if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) }, 0.12));
+    let d = dims();
+    g.fill(r, th.bg.lerp(role(if th.dark { 0 } else { winrust_common::style::WHITE }), d.sunk));
     if grid {
         let (cols, rows) = (20, 10);
-        let gc = th.border.lerp(th.bg, 0.25);
+        let gc = th.border.lerp(th.bg, d.grid);
         for i in 1..cols {
             g.vline(r.l + r.w() * i / cols, r.t, r.b, gc);
         }
@@ -76,23 +114,22 @@ impl App {
         g.fill(lay.nav, th.nav);
         g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
         if ui.hit == Hit::NavToggle {
-            g.round(lay.nav_toggle.inset(g.px(2.0)), g.px(4.0), Some(th.hover), None);
+            g.round(lay.nav_toggle.inset(g.px(2.0)), Some(th.hover), None);
             g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
         }
         for (i, r) in lay.nav_items.iter().enumerate() {
             let (page, icon, label) = NAV[i];
             let sel = page == ui.page;
             let hov = ui.hit == Hit::Nav(i);
-            if sel || hov {
-                g.round(r.inset(g.px(3.0)), g.px(5.0), Some(if sel { th.sel } else { th.hover }), None);
-            }
             if sel {
-                g.round(R::new(r.l + g.px(3.0), r.t + r.h() / 2 - g.px(8.0), r.l + g.px(6.0), r.t + r.h() / 2 + g.px(8.0)), g.px(2.0), Some(th.accent), None);
+                g.chosen(r.inset(g.px(3.0)), th.nav);
+            } else if hov {
+                g.round(r.inset(g.px(3.0)), Some(th.hover), None);
             }
-            let ir = R::new(r.l, r.t, r.l + g.px(NAV_W), r.b);
+            let ir = R::new(r.l, r.t, r.l + g.px(rail_w()), r.b);
             g.glyph(ir, icon, if sel { th.accent } else { th.text }, false);
             if ui.nav_open {
-                g.text(R::new(r.l + g.px(NAV_W), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, th.text);
+                g.text(R::new(r.l + g.px(rail_w()), r.t, r.r - g.sp(&[S4]), r.b), label, Font::Ui, th.text);
             }
         }
     }
@@ -103,21 +140,21 @@ impl App {
         g.fill(lay.band, th.bg);
         g.text(lay.title, page_title(ui.page), Font::Title, th.text);
         if ui.page_has_search() {
-            g.round(lay.search, g.px(5.0), Some(th.panel), Some(th.border));
+            g.round(lay.search, Some(th.panel), Some(th.edge));
             g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));
-            g.glyph(R::new(lay.search.r - g.px(32.0), lay.search.t, lay.search.r - g.px(4.0), lay.search.b), '\u{E721}', th.dim, true);
+            g.glyph(R::new(lay.search.r - g.sp(&[S7, S4]), lay.search.t, lay.search.r - g.sp(&[S2]), lay.search.b), '\u{E721}', th.dim, true);
         }
         for (r, btn, label, glyph) in &lay.buttons {
             let enabled = self.btn_enabled(ui, d, *btn);
             let hov = enabled && ui.hit == Hit::Button(*btn);
             if hov {
-                g.round(*r, g.px(5.0), Some(th.hover), None);
+                g.round(*r, Some(th.hover), None);
             }
             let c = if enabled { th.text } else { th.dim.lerp(th.bg, 0.35) };
-            let gr = R::new(r.l + g.px(8.0), r.t, r.l + g.px(30.0), r.b);
-            g.glyph(gr, *glyph, if enabled && *btn == Btn::Efficiency { Rgb(48, 209, 88) } else { c }, true);
+            let gr = R::new(r.l + g.sp(&[S4]), r.t, r.l + g.sp(&[S7, S3]), r.b);
+            g.glyph(gr, *glyph, if enabled && *btn == Btn::Efficiency { role(roles().ok) } else { c }, true);
             if !label.is_empty() {
-                g.text(R::new(r.l + g.px(32.0), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, c);
+                g.text(R::new(r.l + g.sp(&[S7, S4]), r.t, r.r - g.sp(&[S4]), r.b), label, Font::Ui, c);
             }
         }
         g.hline(lay.band.l, lay.band.r, lay.band.b - 1, th.border);
@@ -150,29 +187,29 @@ impl App {
                     g.fill(cell, f.lerp(th.text, 0.06));
                 }
             }
-            let inner = cell.inset(g.px(8.0));
+            let inner = cell.inset(g.sp(&[S4]));
             if let Some(m) = c.metric {
                 let val = agg_text(d, m);
                 if page == Page::Processes {
-                    let top = R::new(inner.l, cell.t + g.px(8.0), inner.r, cell.t + g.px(32.0));
+                    let top = R::new(inner.l, cell.t + g.sp(&[S4]), inner.r, cell.t + g.sp(&[S7, S4]));
                     g.text_right(top, &val, Font::Big, th.text);
-                    g.text_right(R::new(inner.l, cell.t + g.px(32.0), inner.r, cell.b - g.px(4.0)), c.title, Font::Small, th.dim);
+                    g.text_right(R::new(inner.l, cell.t + g.sp(&[S7, S4]), inner.r, cell.b - g.sp(&[S2])), c.title, Font::Small, th.dim);
                 } else {
                     g.text_right(inner, c.title, Font::Semibold, th.text);
                 }
             } else if c.align == Align::Right {
-                g.text_right(R::new(inner.l, cell.t, inner.r, cell.b - if page == Page::Processes { g.px(4.0) } else { 0 }), c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
+                g.text_right(R::new(inner.l, cell.t, inner.r, cell.b - if page == Page::Processes { g.sp(&[S2]) } else { 0 }), c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
             } else {
-                let lr = R::new(inner.l + if i == 0 { g.px(12.0) } else { 0 }, if page == Page::Processes { cell.b - g.px(28.0) } else { cell.t }, inner.r, cell.b - if page == Page::Processes { g.px(2.0) } else { 0 });
+                let lr = R::new(inner.l + if i == 0 { g.sp(&[S5]) } else { 0 }, if page == Page::Processes { cell.b - g.sp(&[S7, S2]) } else { cell.t }, inner.r, cell.b - if page == Page::Processes { g.px(2.0) } else { 0 });
                 g.text(lr, c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
             }
             if sort.0 == i {
                 let ch = if sort.1 { '\u{E70D}' } else { '\u{E70E}' }; // стрелка вниз/вверх
-                let ar = R::new(cell.l + (cell.w() - g.px(16.0)) / 2, cell.t + g.px(0.0), cell.l + (cell.w() + g.px(16.0)) / 2, cell.t + g.px(12.0));
+                let ar = R::new(cell.l + (cell.w() - g.sp(&[S6])) / 2, cell.t + g.px(0.0), cell.l + (cell.w() + g.sp(&[S6])) / 2, cell.t + g.sp(&[S5]));
                 if c.metric.is_some() {
                     g.glyph(ar, ch, th.text, true);
                 } else {
-                    g.glyph(R::new(cell.r - g.px(24.0), cell.t, cell.r - g.px(4.0), cell.t + g.px(14.0)), ch, th.dim, true);
+                    g.glyph(R::new(cell.r - g.sp(&[S7]), cell.t, cell.r - g.sp(&[S2]), cell.t + g.sp(&[S5, S1])), ch, th.dim, true);
                 }
             }
             if i > 0 {
@@ -187,7 +224,7 @@ impl App {
             }
 
         // строки
-        let row_h = g.px(ROW_H);
+        let row_h = g.px(row_h());
         g.clip(area);
         let first = (ui.scroll / row_h as f64).floor().max(0.0) as usize;
         let last = ((ui.scroll + area.h() as f64) / row_h as f64).ceil() as usize + 1;
@@ -208,27 +245,29 @@ impl App {
                 let cell = R::new(xs[ci], y, xs[ci + 1], y + row_h);
                 let mut tc = th.text;
                 if let Some(Some((v, scale))) = row.heat.get(ci) {
-                    let h = heat(&th, *v, *scale);
-                    g.fill(cell, if selected { h.lerp(th.text, 0.07) } else if hovered { h.lerp(th.text, 0.04) } else { h });
+                    if *v > 0.0 {
+                        let h = heat(&th, *v, *scale);
+                        g.fill(cell, if selected { h.lerp(th.text, 0.07) } else if hovered { h.lerp(th.text, 0.04) } else { h });
+                    }
                     if *v < 0.05 {
                         tc = th.dim;
                     }
                 }
                 let text = row.cells.get(ci).map(String::as_str).unwrap_or("");
-                let inner = R::new(cell.l + g.px(8.0), cell.t, cell.r - g.px(8.0), cell.b);
+                let inner = R::new(cell.l + g.sp(&[S4]), cell.t, cell.r - g.sp(&[S4]), cell.b);
                 if ci == 0 {
-                    let mut x = inner.l + g.px(4.0) + row.depth as i32 * g.px(22.0);
+                    let mut x = inner.l + g.sp(&[S2]) + row.depth as i32 * g.sp(&[S6, S3]);
                     if matches!(page, Page::Processes | Page::Users) {
                         if row.expandable {
-                            g.glyph(R::new(x - g.px(4.0), y, x + g.px(14.0), y + row_h), if row.expanded { '\u{E70D}' } else { '\u{E76C}' }, th.dim, true);
+                            g.glyph(R::new(x - g.sp(&[S2]), y, x + g.sp(&[S5, S1]), y + row_h), if row.expanded { '\u{E70D}' } else { '\u{E76C}' }, th.dim, true);
                         }
-                        x += g.px(18.0);
+                        x += g.sp(&[S6, S1]);
                     }
-                    if row.icon_path.is_some() || page == Page::Processes || (page == Page::Users && row.depth > 0) {
-                        let sz = g.px(16.0);
+                    if row.icon_path.is_some() || matches!(page, Page::Processes | Page::Details) || (page == Page::Users && row.depth > 0) {
+                        let sz = g.sp(&[S6]);
                         let ico = row.icon_path.as_deref().and_then(|p| d.res.get(p)).map_or(0, |r| r.icon);
                         g.icon(if ico != 0 { ico } else { d.res.generic_icon }, x, y + (row_h - sz) / 2, sz);
-                        x += sz + g.px(8.0);
+                        x += sz + g.sp(&[S4]);
                     }
                     g.text(R::new(x, y, inner.r, y + row_h), text, Font::Ui, th.text);
                 } else if page == Page::Processes && ci == cols.len() - 1 && row.sev > 0 {
@@ -254,34 +293,34 @@ impl App {
 
         if ui.rows.is_empty() {
             let msg = if ui.search.is_empty() { t!("Нет данных", "No data", ja: "データなし", pt: "Sem dados", zh: "无数据", es: "Sin datos", de: "Keine Daten", fr: "Aucune donnée", tr: "Veri yok", tw: "無資料") } else { t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") };
-            g.text_center(R::new(area.l, area.t + g.px(30.0), area.r, area.t + g.px(70.0)), msg, Font::Ui, th.dim);
+            g.text_center(R::new(area.l, area.t + g.sp(&[S7, S3]), area.r, area.t + g.sp(&[S7, S4, S7, S4, S3])), msg, Font::Ui, th.dim);
         }
 
         // полоса прокрутки
         let content = ui.rows.len() as f64 * row_h as f64;
         if content > area.h() as f64 {
             let track = lay.vbar;
-            let thumb_h = ((area.h() as f64 / content) * track.h() as f64).max(g.px(24.0) as f64);
+            let thumb_h = ((area.h() as f64 / content) * track.h() as f64).max(g.sp(&[S7]) as f64);
             let max_scroll = content - area.h() as f64;
             let ty = track.t as f64 + (ui.scroll / max_scroll) * (track.h() as f64 - thumb_h);
             let active = ui.drag.is_some() || ui.hit == Hit::VBar;
-            let w = if active { g.px(6.0) } else { g.px(3.0) };
-            g.round(R::new(track.r - w - g.px(2.0), ty as i32, track.r - g.px(2.0), (ty + thumb_h) as i32), g.px(2.0), Some(th.dim.lerp(th.bg, if active { 0.0 } else { 0.35 })), None);
+            let w = if active { g.sp(&[S3]) } else { g.px(3.0) };
+            g.round(R::new(track.r - w - g.px(2.0), ty as i32, track.r - g.px(2.0), (ty + thumb_h) as i32), Some(th.dim.lerp(th.bg, if active { 0.0 } else { 0.35 })), None);
         }
     }
 
     // ---------------- «Что тормозит» ----------------
     pub fn draw_insights(&self, g: &G, ui: &Ui, d: &Data, lay: &Lay) {
         let th = g.th;
-        let mut y = lay.body.t + g.px(16.0) - ui.scroll as i32;
-        let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
+        let mut y = lay.body.t + g.sp(&[S6]) - ui.scroll as i32;
+        let w = (lay.body.w() - g.sp(&[S7, S4, S6])).min(g.px(900.0));
         g.clip(lay.body);
         for h in d.hints() {
-            let th_h = g.wrap_h(&h, Font::Ui, w - g.px(32.0)) + g.px(24.0);
-            let r = R::new(lay.body.l + g.px(24.0), y, lay.body.l + g.px(24.0) + w, y + th_h);
-            g.round(r, g.px(6.0), Some(th.panel), Some(th.border));
-            g.text_wrapped(R::new(r.l + g.px(16.0), r.t + g.px(12.0), r.r - g.px(16.0), r.b - g.px(12.0)), &h, Font::Ui, th.text);
-            y += th_h + g.px(10.0);
+            let th_h = g.wrap_h(&h, Font::Ui, w - g.sp(&[S7, S4])) + g.sp(&[S7]);
+            let r = R::new(lay.body.l + g.sp(&[S7]), y, lay.body.l + g.sp(&[S7]) + w, y + th_h);
+            g.round(r, Some(th.panel), Some(th.border));
+            g.text_wrapped(R::new(r.l + g.sp(&[S6]), r.t + g.sp(&[S5]), r.r - g.sp(&[S6]), r.b - g.sp(&[S5])), &h, Font::Ui, th.text);
+            y += th_h + g.sp(&[S4, S1]);
         }
         g.unclip();
     }
@@ -291,32 +330,32 @@ impl App {
         let th = g.th;
         g.clip(lay.body);
         for (r, id) in &lay.setting_cards {
-            g.round(*r, g.px(6.0), Some(th.panel), Some(th.border));
+            g.round(*r, Some(th.panel), Some(th.border));
             let (title, desc) = setting_text(*id);
-            g.text(R::new(r.l + g.px(16.0), r.t + g.px(8.0), r.r - g.px(220.0), r.t + g.px(30.0)), title, Font::Semibold, th.text);
-            g.text(R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)), desc, Font::Small, th.dim);
-            let ctl = R::new(r.r - g.px(200.0), r.t, r.r - g.px(16.0), r.b);
+            g.text(R::new(r.l + g.sp(&[S6]), r.t + g.sp(&[S4]), r.r - g.px(220.0), r.t + g.sp(&[S7, S3])), title, Font::Semibold, th.text);
+            g.text(R::new(r.l + g.sp(&[S6]), r.t + g.sp(&[S7, S3]), r.r - g.px(220.0), r.b - g.sp(&[S3])), desc, Font::Small, th.dim);
+            let ctl = R::new(r.r - g.px(200.0), r.t, r.r - g.sp(&[S6]), r.b);
             match id {
                 SettingId::Theme => {
                     let seg = [t!("Светлая", "Light", ja: "ライト", pt: "Claro", zh: "浅色", es: "Claro", de: "Hell", fr: "Clair", tr: "Açık", tw: "淺色"), t!("Тёмная", "Dark", ja: "ダーク", pt: "Escuro", zh: "深色", es: "Oscuro", de: "Dunkel", fr: "Sombre", tr: "Koyu", tw: "深色"), t!("Системная", "System", ja: "システム", pt: "Sistema", zh: "系统", es: "Sistema", fr: "Système", tr: "Sistem", tw: "系統")];
                     let sw = ctl.w() / 3;
                     for (i, s) in seg.iter().enumerate() {
-                        let sr = R::new(ctl.l + i as i32 * sw, r.t + g.px(14.0), ctl.l + (i as i32 + 1) * sw, r.b - g.px(14.0));
+                        let sr = R::new(ctl.l + i as i32 * sw, r.t + g.sp(&[S5, S1]), ctl.l + (i as i32 + 1) * sw, r.b - g.sp(&[S5, S1]));
                         let on = d.cfg.theme as usize == i;
-                        g.round(sr, g.px(4.0), Some(if on { th.accent } else { th.bg }), Some(th.border));
-                        g.text_center(sr, s, Font::Small, if on { if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) } } else { th.text });
+                        g.round(sr, Some(if on { th.accent } else { th.bg }), Some(th.border));
+                        g.text_center(sr, s, Font::Small, if on { on_accent() } else { th.text });
                     }
                 }
                 _ => {
                     let on = setting_on(*id, d);
                     let enabled = !(*id == SettingId::Etw && !d.is_admin);
                     let t = R::new(ctl.r - g.px(44.0), r.t + r.h() / 2 - g.px(10.0), ctl.r, r.t + r.h() / 2 + g.px(10.0));
-                    g.round(t, g.px(10.0), Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.dim }));
+                    g.round(t, Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.dim }));
                     let kn = g.px(7.0);
                     let cx = if on { t.r - g.px(11.0) } else { t.l + g.px(11.0) };
-                    g.round(R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn), kn, Some(if on { if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) } } else { th.dim }), None);
+                    g.round(R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn), Some(if on { on_accent() } else { th.dim }), None);
                     if !enabled {
-                        g.text_right(R::new(ctl.l, r.t, t.l - g.px(10.0), r.b), t!("нужен администратор", "administrator needed", ja: "管理者権限が必要です", pt: "requer administrador", zh: "需要管理员权限", es: "se necesita administrador", de: "Administrator erforderlich", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限"), Font::Small, th.dim);
+                        g.text_right(R::new(ctl.l, r.t, t.l - g.sp(&[S4, S1]), r.b), t!("нужен администратор", "administrator needed", ja: "管理者権限が必要です", pt: "requer administrador", zh: "需要管理员权限", es: "se necesita administrador", de: "Administrator erforderlich", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限"), Font::Small, th.dim);
                     }
                 }
             }
@@ -337,15 +376,17 @@ impl App {
             let it = &items[i];
             let sel = sel_idx == i;
             let hov = ui.hit == Hit::PerfItem(i);
-            if sel || hov {
-                g.round(r.inset(g.px(2.0)), g.px(6.0), Some(if sel { th.sel } else { th.hover }), None);
+            if sel {
+                g.chosen(r.inset(g.px(2.0)), th.bg);
+            } else if hov {
+                g.round(r.inset(g.px(2.0)), Some(th.hover), None);
             }
-            let thumb = R::new(r.l + g.px(10.0), r.t + g.px(10.0), r.l + g.px(10.0) + g.px(72.0), r.b - g.px(10.0));
+            let thumb = R::new(r.l + g.sp(&[S4, S1]), r.t + g.sp(&[S4, S1]), r.l + g.sp(&[S4, S1]) + g.sp(&[S7, S4, S7, S4, S4]), r.b - g.sp(&[S4, S1]));
             draw_graph(g, thumb, it.thumb.as_deref().unwrap_or(&it.graphs[0].series), None, it.graphs[0].ymax, false);
-            let tx = thumb.r + g.px(10.0);
-            g.text(R::new(tx, r.t + g.px(10.0), r.r - g.px(6.0), r.t + g.px(30.0)), &it.title, Font::Ui, th.text);
-            g.text(R::new(tx, r.t + g.px(30.0), r.r - g.px(6.0), r.t + g.px(48.0)), &it.line1, Font::Small, th.dim);
-            g.text(R::new(tx, r.t + g.px(46.0), r.r - g.px(6.0), r.t + g.px(64.0)), &it.line2, Font::Small, th.dim);
+            let tx = thumb.r + g.sp(&[S4, S1]);
+            g.text(R::new(tx, r.t + g.sp(&[S4, S1]), r.r - g.sp(&[S3]), r.t + g.sp(&[S7, S3])), &it.title, Font::Ui, th.text);
+            g.text(R::new(tx, r.t + g.sp(&[S7, S3]), r.r - g.sp(&[S3]), r.t + g.sp(&[S7, S4, S6])), &it.line1, Font::Small, th.dim);
+            g.text(R::new(tx, r.t + g.sp(&[S7, S4, S5, S1]), r.r - g.sp(&[S3]), r.t + g.sp(&[S7, S4, S7, S4])), &it.line2, Font::Small, th.dim);
         }
         if !summary {
             g.vline(lay.perf_list.r, lay.perf_list.t, lay.perf_list.b, th.border);
@@ -353,13 +394,13 @@ impl App {
 
         let m = lay.perf_main;
         let it = &items[sel_idx];
-        let gap = g.px(16.0);
+        let gap = g.sp(&[S5]);
         let name_w = device_width(m.w(), g.text_w(&it.big_title, Font::Huge), g.text_w(&it.device, Font::Big), gap);
         let split = m.r - name_w;
         // text_w (GetTextExtentPoint32W) меряет на несколько px шире, чем нужно DrawTextW, так что запас не нужен
         let title_r = if name_w > 0 { split - gap } else { m.r }; // нет подписи — нет и зазора
-        g.text(R::new(m.l, m.t, title_r, m.t + g.px(48.0)), &it.big_title, Font::Huge, th.text);
-        g.text_right(R::new(split, m.t + g.px(10.0), m.r, m.t + g.px(40.0)), &it.device, Font::Big, th.text);
+        g.text(R::new(m.l, m.t, title_r, m.t + g.sp(&[S7, S4, S6])), &it.big_title, Font::Huge, th.text);
+        g.text_right(R::new(split, m.t + g.sp(&[S4, S1]), m.r, m.t + g.sp(&[S7, S4, S4])), &it.device, Font::Big, th.text);
 
         let frac = match it.layout {
             GLayout::Single => 0.50,
@@ -368,17 +409,17 @@ impl App {
             GLayout::Tiles => 0.56,
         };
         let block_h = if summary { (m.h() - g.px(78.0)).max(g.px(60.0)) } else { ((m.h() as f64 * frac) as i32).max(g.px(180.0)) };
-        let block = R::new(m.l, m.t + g.px(56.0), m.r, m.t + g.px(56.0) + block_h);
+        let block = R::new(m.l, m.t + g.sp(&[S7, S4, S7]), m.r, m.t + g.sp(&[S7, S4, S7]) + block_h);
         self.draw_graph_block(g, it, block);
-        g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(20.0)), &graph_span(d.tick_ms), Font::Small, th.dim);
-        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(20.0)), "0", Font::Small, th.dim);
+        g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.sp(&[S6, S2])), &graph_span(d.tick_ms), Font::Small, th.dim);
+        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.sp(&[S6, S2])), "0", Font::Small, th.dim);
         if summary {
             return;
         }
-        let mut y = block.b + g.px(30.0);
+        let mut y = block.b + g.sp(&[S7, S3]);
         if let Some((cap, segs)) = &it.composition {
-            g.text(R::new(m.l, y, m.r, y + g.px(18.0)), cap, Font::Small, th.dim);
-            let br = R::new(m.l, y + g.px(22.0), m.r, y + g.px(22.0) + g.px(28.0));
+            g.text(R::new(m.l, y, m.r, y + g.sp(&[S6, S1])), cap, Font::Small, th.dim);
+            let br = R::new(m.l, y + g.sp(&[S6, S3]), m.r, y + g.sp(&[S6, S3]) + g.sp(&[S7, S2]));
             g.fill(br, th.bg.lerp(th.text, 0.06));
             let mut x = br.l;
             for (frac, color) in segs {
@@ -387,7 +428,7 @@ impl App {
                 x += w;
             }
             g.frame(br, th.border);
-            y = br.b + g.px(18.0);
+            y = br.b + g.sp(&[S6, S1]);
         }
         // крупные показатели слева и перечень сведений справа
         let colw = g.px(200.0);
@@ -396,29 +437,29 @@ impl App {
         for (i, (label, value)) in it.stats.iter().enumerate() {
             if i > 0 && i % cols == 0 {
                 bx = m.l;
-                by += g.px(66.0);
+                by += g.sp(&[S7, S4, S7, S4, S1]);
             }
-            g.text(R::new(bx, by, bx + colw, by + g.px(18.0)), label, Font::Small, th.dim);
-            g.text(R::new(bx, by + g.px(18.0), bx + colw + g.px(10.0), by + g.px(48.0)), value, Font::Big, th.text);
-            bx += colw + g.px(20.0);
+            g.text(R::new(bx, by, bx + colw, by + g.sp(&[S6, S1])), label, Font::Small, th.dim);
+            g.text(R::new(bx, by + g.sp(&[S6, S1]), bx + colw + g.sp(&[S4, S1]), by + g.sp(&[S7, S4, S6])), value, Font::Big, th.text);
+            bx += colw + g.sp(&[S6, S2]);
         }
         // the facts go right of the stats when there is room, otherwise below them: in a narrow window the value
         // column used to start past the right edge and showed nothing (#170)
-        let stats_r = m.l + cols as i32 * (colw + g.px(20.0)) + g.px(40.0);
-        let (rx, mut ry) = if m.r - stats_r >= g.px(380.0) { (stats_r.max(m.r - g.px(520.0)), y) } else { (m.l, by + g.px(66.0)) };
+        let stats_r = m.l + cols as i32 * (colw + g.sp(&[S6, S2])) + g.sp(&[S7, S4, S4]);
+        let (rx, mut ry) = if m.r - stats_r >= g.px(380.0) { (stats_r.max(m.r - g.px(520.0)), y) } else { (m.l, by + g.sp(&[S7, S4, S7, S4, S1])) };
         let kw = g.px(230.0).min((m.r - rx) * 3 / 5);
         for (k, v) in &it.facts {
-            g.text(R::new(rx, ry, rx + kw, ry + g.px(22.0)), k, Font::Small, th.dim);
-            g.text(R::new(rx + kw, ry, m.r, ry + g.px(22.0)), v, Font::Small, th.text);
-            ry += g.px(22.0);
+            g.text(R::new(rx, ry, rx + kw, ry + g.sp(&[S6, S3])), k, Font::Small, th.dim);
+            g.text(R::new(rx + kw, ry, m.r, ry + g.sp(&[S6, S3])), v, Font::Small, th.text);
+            ry += g.sp(&[S6, S3]);
         }
     }
 
     /// Графики страницы: один большой, два друг под другом или сетка 2×N.
     fn draw_graph_block(&self, g: &G, it: &PerfItem, r: R) {
-        let gap = g.px(10.0);
+        let gap = g.sp(&[S4, S1]);
         let one = |gs: &GraphSpec, rr: R| {
-            let lab = g.px(18.0);
+            let lab = g.sp(&[S6, S1]);
             g.text(R::new(rr.l, rr.t, rr.r - g.px(168.0), rr.t + lab), &gs.label, Font::Small, g.th.dim);
             g.text_right(R::new(rr.r - g.px(160.0), rr.t, rr.r, rr.t + lab), &gs.right, Font::Small, g.th.dim);
             draw_graph(g, R::new(rr.l, rr.t + lab + g.px(2.0), rr.r, rr.b), &gs.series, gs.shade, gs.ymax, true);
@@ -470,12 +511,12 @@ impl App {
         let th = g.th;
         let p = lay.run_panel;
         // затемняем рабочую область: окно читается как модальное
-        g.fill(lay.body, th.bg.lerp(Rgb(0, 0, 0), if th.dark { 0.45 } else { 0.10 }));
-        g.round(p, g.px(8.0), Some(th.panel), Some(th.dim.lerp(th.bg, 0.25)));
+        g.fill(lay.body, th.bg.lerp(th.nav, 0.5));
+        g.round(p, Some(th.panel), Some(th.dim.lerp(th.bg, 0.25)));
         g.text(R::new(p.l + g.px(24.0), p.t + g.px(16.0), p.r - g.px(24.0), p.t + g.px(42.0)), t!("Запустить новую задачу", "Run new task", ja: "新しいタスクの実行", pt: "Executar nova tarefa", zh: "运行新任务", es: "Ejecutar nueva tarea", de: "Neuen Task ausführen", fr: "Exécuter une nouvelle tâche", tr: "Yeni görev çalıştır", tw: "執行新工作"), Font::Semibold, th.text);
         g.text_right(lay.run_label, t!("Открыть:", "Open:", ja: "開く:", pt: "Abrir:", zh: "打开:"), Font::Ui, th.text);
         // рамка поля ввода: сам контрол лежит поверх неё (place_run_input)
-        g.round(lay.run_input, g.px(5.0), Some(th.bg), Some(th.border));
+        g.round(lay.run_input, Some(th.bg), Some(th.edge));
         let hint = R::new(lay.run_input.l, lay.run_input.b + g.px(6.0), p.r - g.px(24.0), lay.run_input.b + g.px(28.0));
         g.text(hint, t!("Имя программы, папки, документа или веб-адреса", "A program, folder, document or web address", ja: "プログラム、フォルダー、ドキュメント、または Web アドレス", pt: "Um programa, pasta, documento ou endereço web", zh: "程序、文件夹、文档或网址"), Font::Small, th.dim);
         let buttons = [
@@ -486,10 +527,10 @@ impl App {
         for (r, label, hit, primary) in buttons {
             let hov = ui.hit == hit;
             if primary {
-                g.round(r, g.px(5.0), Some(th.accent.lerp(if th.dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) }, if hov { 0.18 } else { 0.0 })), None);
-                g.text_center(r, label, Font::Ui, if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) });
+                g.round(r, Some(if hov { th.accent.lerp(th.text, 0.18) } else { th.accent }), None);
+                g.text_center(r, label, Font::Ui, on_accent());
             } else {
-                g.round(r, g.px(5.0), Some(if hov { th.hover } else { th.panel }), Some(th.border));
+                g.round(r, Some(if hov { th.hover } else { th.panel }), Some(th.border));
                 g.text_center(r, label, Font::Ui, th.text);
             }
         }
@@ -499,24 +540,24 @@ impl App {
         let th = g.th;
         if let Some((text, (mx, my))) = &ui.tip {
             let w = g.px(430.0);
-            let h = g.wrap_h(text, Font::Small, w - g.px(24.0)) + g.px(20.0);
-            let mut x = mx + g.px(14.0);
-            let mut y = my + g.px(20.0);
+            let h = g.wrap_h(text, Font::Small, w - g.sp(&[S7])) + g.sp(&[S6, S2]);
+            let mut x = mx + g.sp(&[S5, S1]);
+            let mut y = my + g.sp(&[S6, S2]);
             if x + w > client.r {
-                x = client.r - w - g.px(6.0);
+                x = client.r - w - g.sp(&[S3]);
             }
             if y + h > client.b {
-                y = my - h - g.px(8.0);
+                y = my - h - g.sp(&[S4]);
             }
             let r = R::new(x, y, x + w, y + h);
-            g.round(r, g.px(6.0), Some(th.panel), Some(th.dim.lerp(th.bg, 0.4)));
-            g.text_wrapped(R::new(r.l + g.px(12.0), r.t + g.px(8.0), r.r - g.px(12.0), r.b - g.px(8.0)), text, Font::Small, th.text);
+            g.round(r, Some(th.panel), Some(th.dim.lerp(th.bg, 0.4)));
+            g.text_wrapped(R::new(r.l + g.sp(&[S5]), r.t + g.sp(&[S4]), r.r - g.sp(&[S5]), r.b - g.sp(&[S4])), text, Font::Small, th.text);
         }
         if let Some((msg, _)) = &ui.toast {
-            let tw = g.text_w(msg, Font::Ui).min(client.w() - g.px(160.0)) + g.px(40.0);
-            let r = R::new(client.l + (client.w() - tw) / 2 + g.px(20.0), client.b - g.px(60.0), client.l + (client.w() + tw) / 2 + g.px(20.0), client.b - g.px(20.0));
-            g.round(r, g.px(6.0), Some(th.panel), Some(th.dim.lerp(th.bg, 0.5)));
-            g.text_center(r.inset(g.px(8.0)), msg, Font::Ui, th.text);
+            let tw = g.text_w(msg, Font::Ui).min(client.w() - g.px(160.0)) + g.sp(&[S7, S4, S4]);
+            let r = R::new(client.l + (client.w() - tw) / 2 + g.sp(&[S6, S2]), client.b - g.sp(&[S7, S4, S7, S2]), client.l + (client.w() + tw) / 2 + g.sp(&[S6, S2]), client.b - g.sp(&[S6, S2]));
+            g.round(r, Some(th.panel), Some(th.dim.lerp(th.bg, 0.5)));
+            g.text_center(r.inset(g.sp(&[S4])), msg, Font::Ui, th.text);
         }
     }
 }
@@ -664,7 +705,7 @@ fn rate(kbps: f32) -> String {
     let (v, k) = if kbps >= 1e6 { (kbps / 1e6, 2) } else if kbps >= 1e3 { (kbps / 1e3, 1) } else { (kbps, 0) };
     let n = if k == 0 && v < 1.0 { "0".to_string() } else { dec(v as f64, if v < 100.0 { 1 } else { 0 }) };
     match k {
-        0 => tf!("{} Кбит/с", "{} Kbps", ja: "{} Kbps", pt: "{} Kbps", zh: "{} Kbps", de: "{} Kbit/s", n),
+        0 => tf!("{} Кбит/с", "{} Kbps", fr: "{} kbit/s", ja: "{} Kbps", pt: "{} Kbps", zh: "{} Kbps", de: "{} Kbit/s", n),
         1 => tf!("{} Мбит/с", "{} Mbps", ja: "{} Mbps", pt: "{} Mbps", zh: "{} Mbps", de: "{} Mbit/s", fr: "{} Mbit/s", n),
         _ => tf!("{} Гбит/с", "{} Gbps", ja: "{} Gbps", pt: "{} Gbps", zh: "{} Gbps", de: "{} Gbit/s", fr: "{} Gbit/s", n),
     }
@@ -685,20 +726,25 @@ pub fn conn_name(adapter: &str) -> &'static str {
 }
 
 pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
-    let dark = d.cfg.theme != 0 && (d.cfg.theme == 1 || crate::sys::system_dark());
-    let col = |i| series_color(i, dark);
+    let col = series_color;
+    let (dd, th) = (dims(), theme());
+    let (g_text, g_dim) = (th.text, th.dim);
     let s = &d.series;
     let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
     let si = &d.sysinfo;
     let speed = si.base_mhz as f32 * d.sample.cpu_perf.max(1.0) / 100.0 / 1000.0;
-    let total = d.sys.total_memory();
-    let used = d.sys.used_memory();
-    let cpu_brand = d.sys.cpus().first().map_or(String::new(), |c| c.brand().to_string());
+    let ((total, used), cpu_brand) = if winrust_common::bench::on() {
+        (crate::bench::MEMORY, crate::bench::CPU.to_string())
+    } else {
+        ((d.sys.total_memory(), d.sys.used_memory()), d.sys.cpus().first().map_or(String::new(), |c| c.brand().to_string()))
+    };
+    // Windows pads some names with spaces, which would be measured and cut
+    let cpu_brand = cpu_brand.trim().to_string();
     let m = &d.meminfo;
     let ms = |x: f64| tf!("{} МБ/с", "{} MB/s", ja: "{} MB/秒", pt: "{} MB/s", zh: "{} MB/s", fr: "{} Mo/s", tr: "{} MB/sn", dec(x / 1_048_576.0, 1));
     let gspec = |label: &str, right: &str, q, color, ymax| GraphSpec { label: label.into(), right: right.into(), series: vec![(q, color)], shade: None, ymax };
     // «Показать время ядра»: тёмная заливка под линией загрузки, без своей линии, как в диспетчере задач Windows
-    let kernel_col = col(0).lerp(Rgb(0, 0, 0), if dark { 0.45 } else { 0.30 });
+    let kernel_col = col(0).lerp(th.bg, 0.45);
     let with_kernel = |mut gs: GraphSpec<'a>, k: Option<&'a VecDeque<f32>>| {
         gs.shade = k.filter(|k| d.cfg.kernel_times && !k.is_empty()).map(|k| (k, kernel_col));
         gs
@@ -742,15 +788,15 @@ pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
                 device: cpu_brand.clone(),
                 stats: vec![
                     (t!("Использование", "Utilization", ja: "使用率", pt: "Utilização", zh: "利用率", es: "Uso", de: "Auslastung", fr: "Utilisation", tr: "Kullanım", tw: "使用率").into(), format!("{:.0}%", last(&s.cpu))),
-                    (t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度").into(), tf!("{} ГГц", "{} GHz", ja: "{} GHz", pt: "{} GHz", zh: "{} GHz", dec(speed as f64, 2))),
+                    (t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度").into(), tf!("{} ГГц", "{} GHz", fr: "{} GHz", ja: "{} GHz", pt: "{} GHz", zh: "{} GHz", dec(speed as f64, 2))),
                     (t!("Процессы", "Processes", ja: "プロセス", pt: "Processos", zh: "进程", es: "Procesos", de: "Prozesse", fr: "Processus", tr: "İşlemler", tw: "處理程序").into(), m.processes.to_string()),
-                    (t!("Потоки", "Threads", ja: "スレッド", pt: "Threads", zh: "线程", es: "Subprocesos", tr: "İş parçacıkları", tw: "執行緒").into(), m.threads.to_string()),
-                    (t!("Дескрипторы", "Handles", ja: "ハンドル", pt: "Identificadores", zh: "句柄", es: "Identificadores", tr: "Tanıtıcılar", tw: "控制代碼").into(), m.handles.to_string()),
+                    (t!("Потоки", "Threads", fr: "Threads", ja: "スレッド", pt: "Threads", zh: "线程", es: "Subprocesos", tr: "İş parçacıkları", tw: "執行緒").into(), m.threads.to_string()),
+                    (t!("Дескрипторы", "Handles", fr: "Handles", ja: "ハンドル", pt: "Identificadores", zh: "句柄", es: "Identificadores", tr: "Tanıtıcılar", tw: "控制代碼").into(), m.handles.to_string()),
                     (t!("Время работы", "Up time", ja: "稼働時間", pt: "Tempo de atividade", zh: "运行时间", es: "Tiempo activo", de: "Betriebszeit", fr: "Durée de fonctionnement", tr: "Çalışma süresi", tw: "運作時間").into(), fmt_uptime(crate::perf::uptime_secs())),
                 ],
                 stat_cols: 2,
                 facts: vec![
-                    (t!("Базовая скорость:", "Base speed:", ja: "基本速度:", pt: "Velocidade base:", zh: "基准速度：", es: "Velocidad base:", de: "Basisgeschwindigkeit:", fr: "Vitesse de base :", tr: "Temel hız:", tw: "基本速度：").into(), tf!("{} ГГц", "{} GHz", ja: "{} GHz", pt: "{} GHz", zh: "{} GHz", dec(si.base_mhz as f64 / 1000.0, 2))),
+                    (t!("Базовая скорость:", "Base speed:", ja: "基本速度:", pt: "Velocidade base:", zh: "基准速度：", es: "Velocidad base:", de: "Basisgeschwindigkeit:", fr: "Vitesse de base :", tr: "Temel hız:", tw: "基本速度：").into(), tf!("{} ГГц", "{} GHz", fr: "{} GHz", ja: "{} GHz", pt: "{} GHz", zh: "{} GHz", dec(si.base_mhz as f64 / 1000.0, 2))),
                     (t!("Сокетов:", "Sockets:", ja: "ソケット:", pt: "Soquetes:", zh: "插槽：", de: "Sockel:", fr: "Sockets :", tr: "Yuva sayısı:", tw: "通訊端：").into(), si.sockets.to_string()),
                     (t!("Ядер:", "Cores:", ja: "コア:", pt: "Núcleos:", zh: "核心数：", es: "Núcleos:", de: "Kerne:", fr: "Cœurs :", tr: "Çekirdek sayısı:", tw: "核心：").into(), sysinfo::System::physical_core_count().unwrap_or(0).to_string()),
                     (t!("Логических процессоров:", "Logical processors:", ja: "論理プロセッサ:", pt: "Processadores lógicos:", zh: "逻辑处理器：", es: "Procesadores lógicos:", de: "Logische Prozessoren:", fr: "Processeurs logiques :", tr: "Mantıksal işlemciler:", tw: "邏輯處理器：").into(), d.sys.cpus().len().to_string()),
@@ -772,7 +818,7 @@ pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
                 let cached = if d.sample.mem_modified + d.sample.mem_standby > 0 { d.sample.mem_modified + d.sample.mem_standby } else { m.cache };
                 let mut facts: Vec<(String, String)> = vec![];
                 if !mh.dimms.is_empty() {
-                    facts.push((t!("Скорость:", "Speed:", ja: "速度:", pt: "Velocidade:", zh: "速度：", es: "Velocidad:", de: "Geschwindigkeit:", fr: "Vitesse :", tr: "Hız:", tw: "速度：").into(), tf!("{} МТ/с", "{} MT/s", ja: "{} MT/秒", pt: "{} MT/s", zh: "{} MT/s", tr: "{} MT/sn", mh.speed())));
+                    facts.push((t!("Скорость:", "Speed:", ja: "速度:", pt: "Velocidade:", zh: "速度：", es: "Velocidad:", de: "Geschwindigkeit:", fr: "Vitesse :", tr: "Hız:", tw: "速度：").into(), tf!("{} МТ/с", "{} MT/s", fr: "{} MT/s", ja: "{} MT/秒", pt: "{} MT/s", zh: "{} MT/s", tr: "{} MT/sn", mh.speed())));
                     facts.push((t!("Использовано слотов:", "Slots used:", ja: "使用中のスロット:", pt: "Slots usados:", zh: "已用插槽：", es: "Ranuras usadas:", de: "Verwendete Steckplätze:", fr: "Emplacements utilisés :", tr: "Kullanılan yuvalar:", tw: "已使用插槽：").into(), tf!("{} из {}", "{} of {}", ja: "{} / {}", pt: "{} de {}", zh: "{} / {}", es: "{} de {}", de: "{} von {}", fr: "{} sur {}", tr: "{} / {}", tw: "{} / {}", mh.dimms.len(), mh.slots.max(mh.dimms.len() as u32))));
                     facts.push((t!("Форм-фактор:", "Form factor:", ja: "フォーム ファクター:", pt: "Formato:", zh: "外形规格：", es: "Factor de forma:", de: "Formfaktor:", fr: "Format :", tr: "Biçim faktörü:", tw: "外型規格：").into(), mh.form().into()));
                     facts.push((t!("Зарезервировано аппаратурой:", "Hardware reserved:", ja: "ハードウェア予約済み:", pt: "Reservada para hardware:", zh: "硬件保留：", es: "Reservada para hardware:", de: "Von Hardware reserviert:", fr: "Réservée au matériel :", tr: "Donanıma ayrılmış:", tw: "硬體保留：").into(), tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", dec(reserved as f64 / 1_048_576.0, 0))));
@@ -788,11 +834,11 @@ pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
                 seg.push((used as f32 / t, col(1)));
                 parts.push(tf!("Используется {}", "In use {}", ja: "使用中 {}", pt: "Em uso {}", zh: "使用中 {}", es: "En uso {}", de: "In Verwendung {}", fr: "Utilisée {}", tr: "Kullanımda {}", tw: "使用中 {}", gb(used)));
                 if d.sample.mem_modified > 0 {
-                    seg.push((d.sample.mem_modified as f32 / t, col(1).lerp(Rgb(255, 255, 255), 0.25)));
+                    seg.push((d.sample.mem_modified as f32 / t, col(1).lerp(g_text, dd.part)));
                     parts.push(tf!("Изменено {}", "Modified {}", ja: "変更済み {}", pt: "Modificada {}", zh: "已修改 {}", es: "Modificada {}", de: "Geändert {}", fr: "Modifiée {}", tr: "Değiştirildi {}", tw: "已修改 {}", gb(d.sample.mem_modified)));
                 }
                 if d.sample.mem_standby > 0 {
-                    seg.push(((d.sample.mem_standby.min(avail)) as f32 / t, col(1).lerp(Rgb(128, 128, 128), 0.6)));
+                    seg.push(((d.sample.mem_standby.min(avail)) as f32 / t, col(1).lerp(g_dim, dd.part_dim)));
                     parts.push(tf!("В режиме ожидания {}", "Standby {}", ja: "スタンバイ {}", pt: "Em espera {}", zh: "备用 {}", es: "En espera {}", fr: "En attente {}", tr: "Beklemede {}", tw: "待命 {}", gb(d.sample.mem_standby)));
                 }
                 if d.sample.mem_free > 0 {
@@ -842,14 +888,14 @@ pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
                     line2: format!("{:.0}%", dk.active),
                     graphs: vec![
                         gspec(t!("Время активности", "Active time", ja: "アクティブな時間", pt: "Tempo ativo", zh: "活动时间", es: "Tiempo activo", de: "Aktive Zeit", fr: "Temps d’activité", tr: "Etkin süre", tw: "作用時間"), "100%", &dk.s_active, col(2), 100.0),
-                        GraphSpec { label: t!("Скорость передачи данных", "Transfer rate", ja: "転送速度", pt: "Taxa de transferência", zh: "传输速率", es: "Velocidad de transferencia", de: "Übertragungsrate", fr: "Débit de transfert", tr: "Aktarım hızı", tw: "傳輸速率").into(), right: tf!("{} МБ/с", "{} MB/s", ja: "{} MB/秒", pt: "{} MB/s", zh: "{} MB/s", fr: "{} Mo/s", tr: "{} MB/sn", dec(xfer_max as f64, 0)), series: vec![(&dk.s_rd, col(2)), (&dk.s_wr, col(2).lerp(Rgb(255, 255, 255), 0.45))], shade: None, ymax: xfer_max },
+                        GraphSpec { label: t!("Скорость передачи данных", "Transfer rate", ja: "転送速度", pt: "Taxa de transferência", zh: "传输速率", es: "Velocidad de transferencia", de: "Übertragungsrate", fr: "Débit de transfert", tr: "Aktarım hızı", tw: "傳輸速率").into(), right: tf!("{} МБ/с", "{} MB/s", ja: "{} MB/秒", pt: "{} MB/s", zh: "{} MB/s", fr: "{} Mo/s", tr: "{} MB/sn", dec(xfer_max as f64, 0)), series: vec![(&dk.s_rd, col(2)), (&dk.s_wr, col(2).lerp(g_text, dd.second))], shade: None, ymax: xfer_max },
                     ],
                     layout: GLayout::Stack,
                     big_title: title,
                     device: model,
                     stats: vec![
                         (t!("Время активности", "Active time", ja: "アクティブな時間", pt: "Tempo ativo", zh: "活动时间", es: "Tiempo activo", de: "Aktive Zeit", fr: "Temps d’activité", tr: "Etkin süre", tw: "作用時間").into(), format!("{:.0}%", dk.active)),
-                        (t!("Средний отклик", "Average response time", ja: "平均応答時間", pt: "Tempo médio de resposta", zh: "平均响应时间", es: "Tiempo medio de respuesta", de: "Durchschnittliche Antwortzeit", fr: "Temps de réponse moyen", tr: "Ortalama yanıt süresi", tw: "平均回應時間").into(), tf!("{} мс", "{} ms", ja: "{} ms", pt: "{} ms", zh: "{} ms", tw: "{} 毫秒", dec(dk.ms as f64, 1))),
+                        (t!("Средний отклик", "Average response time", ja: "平均応答時間", pt: "Tempo médio de resposta", zh: "平均响应时间", es: "Tiempo medio de respuesta", de: "Durchschnittliche Antwortzeit", fr: "Temps de réponse moyen", tr: "Ortalama yanıt süresi", tw: "平均回應時間").into(), tf!("{} мс", "{} ms", fr: "{} ms", ja: "{} ms", pt: "{} ms", zh: "{} ms", tw: "{} 毫秒", dec(dk.ms as f64, 1))),
                         (t!("Скорость чтения", "Read speed", ja: "読み取り速度", pt: "Velocidade de leitura", zh: "读取速度", es: "Velocidad de lectura", de: "Lesegeschwindigkeit", fr: "Vitesse de lecture", tr: "Okuma hızı", tw: "讀取速度").into(), ms(dk.rd)),
                         (t!("Скорость записи", "Write speed", ja: "書き込み速度", pt: "Velocidade de gravação", zh: "写入速度", es: "Velocidad de escritura", de: "Schreibgeschwindigkeit", fr: "Vitesse d’écriture", tr: "Yazma hızı", tw: "寫入速度").into(), ms(dk.wr)),
                     ],
@@ -876,8 +922,8 @@ pub fn perf_items<'a>(d: &'a Data) -> Vec<PerfItem<'a>> {
                     kind,
                     title: title.clone(),
                     line1: conn.into(),
-                    line2: tf!("О: {} П: {}", "S: {} R: {}", ja: "送: {} 受: {}", pt: "E: {} R: {}", zh: "发送：{} 接收：{}", es: "Env.: {} Rec.: {}", fr: "E : {} R : {}", rate(tx), rate(rx)),
-                    graphs: vec![GraphSpec { label: t!("Пропускная способность", "Throughput", ja: "スループット", pt: "Taxa de transferência", zh: "吞吐量", es: "Rendimiento", de: "Durchsatz", fr: "Débit", tr: "Verim", tw: "輸送量").into(), right: rate(ymax), series: vec![(&n.s_rx, col(3)), (&n.s_tx, col(3).lerp(Rgb(255, 255, 255), 0.4))], shade: None, ymax }],
+                    line2: tf!("О: {} П: {}", "S: {} R: {}", ja: "送: {} 受: {}", pt: "E: {} R: {}", zh: "发送：{} 接收：{}", es: "Env.: {} Rec.: {}", fr: "E : {} R : {}", rate(tx), rate(rx)),
+                    graphs: vec![GraphSpec { label: t!("Пропускная способность", "Throughput", ja: "スループット", pt: "Taxa de transferência", zh: "吞吐量", es: "Rendimiento", de: "Durchsatz", fr: "Débit", tr: "Verim", tw: "輸送量").into(), right: rate(ymax), series: vec![(&n.s_rx, col(3)), (&n.s_tx, col(3).lerp(g_text, dd.second))], shade: None, ymax }],
                     layout: GLayout::Single,
                     big_title: title,
                     device: n.name.clone(),

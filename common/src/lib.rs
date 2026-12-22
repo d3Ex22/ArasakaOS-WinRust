@@ -1,27 +1,36 @@
 //! Code shared by the WinRust programs: the language switch (`t!`, `tf!`, `lang!`, `en!`), the NTFS MFT reader, Win+D.
 //! Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 //!
-//! The language of %ProgramData%\WinRust\lang.txt ("en", "ru", "ja", "pt" or "zh", written by the language list in the
+//! The language of %ProgramData%\WinRust\lang.txt ("en", "ru", "ja", "pt", "zh", "cs" or "fr", written by the language list in the
 //! installer and in rust-settings); until one is picked, the Windows display language (English if untranslated).
 //! Every program follows a switch live: the file is read again at most once a second, and the switch broadcasts the
 //! "style changed" message (`style::msg()`, which makes windows repaint and re-read it at once).
 use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
 };
 
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod apps;
 pub mod bar_displays;
+pub mod actions;
+pub mod arasaka;
+pub mod bench;
+pub mod calendar;
+pub mod cards;
+pub mod caption;
 pub mod desktop;
 pub mod eco;
 pub mod fg;
 pub mod files;
 pub mod icons;
+pub mod groups;
+pub mod icon_sets;
 pub mod journal;
 pub mod launch;
 pub mod live_wallpaper;
+pub mod look;
 pub mod mem;
 pub mod mft;
 pub mod mft_runs;
@@ -31,17 +40,23 @@ pub mod power;
 pub mod proc;
 #[cfg(feature = "radios")]
 pub mod radios;
+pub mod recycle;
 pub mod reg;
 pub mod content;
 pub mod extract;
+pub mod rustyfiles;
 pub mod search;
 pub mod settings;
+pub mod start_menu;
 pub mod style;
 pub mod tables;
 pub mod tweaks;
 pub mod usage;
 pub mod utf16;
 pub mod svc;
+pub mod theme;
+pub mod tray;
+pub mod usb;
 pub mod wallpaper;
 pub mod window_list;
 
@@ -59,6 +74,21 @@ pub fn utf8_console() {
     }
 }
 
+/// Appends a line to %LOCALAPPDATA%\rs-shell\log.txt: a shell has no console, so this is the only way to see what it did.
+pub fn shell_log(msg: &str) {
+    use std::io::Write;
+    let Some(base) = env_dir("LOCALAPPDATA") else { return };
+    let dir = base.join("rs-shell");
+    let _ = std::fs::create_dir_all(&dir);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) { let _ = writeln!(f, "[{t}] {msg}"); }
+}
+
+/// Program Files where Windows has it, not where `%ProgramFiles%` says: any process of the user can set that variable.
+pub fn program_files() -> PathBuf {
+    arasaka::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles).unwrap_or_else(|| r"C:\Program Files".into())
+}
+
 /// wlanapi.dll exists. Windows Server without the Wireless LAN Service feature has none; topbar and rust-settings load it
 /// only on first use (/DELAYLOAD in their build.rs) so they start there anyway (#390). Ask this before any Wlan* call:
 /// a delay-loaded call into a missing DLL ends the process.
@@ -71,9 +101,27 @@ pub fn wlan_api() -> bool {
     })
 }
 
-/// The installed rust-explorer.
+/// The file manager that opens folders: RustyFiles when ArasakaOS installed it and the user keeps it, else the installed
+/// rust-explorer: ArasakaOS's or WinRust's in Program Files, beside this program, or ArasakaOS's in the user's folder.
 pub fn file_manager() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+    if let Some(rf) = rustyfiles::chosen() {
+        return Some(rf);
+    }
+    let pf = program_files();
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("rust-explorer.exe")));
+    let user = env_dir("LOCALAPPDATA").map(|d| d.join(r"ArasakaOS\rust-explorer.exe"));
+    let all = [Some(pf.join(r"ArasakaOS\rust-explorer.exe")), Some(pf.join(r"rust-explorer\rust-explorer.exe")), beside, user];
+    pick_file_manager(all.into_iter().flatten(), &pf, proc::elevated(), |p| p.is_file())
+}
+
+/// The first of `all` that `exists`. An elevated caller takes only one under Program Files: any process of the user can
+/// replace an exe elsewhere, and it would run with admin rights.
+fn pick_file_manager(all: impl IntoIterator<Item = PathBuf>, pf: &Path, elevated: bool, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let under = |p: &Path| {
+        let (p, pf) = (p.to_string_lossy().to_lowercase(), pf.to_string_lossy().to_lowercase());
+        !p.contains(r"\..\") && p.strip_prefix(pf.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
+    };
+    all.into_iter().filter(|p| !elevated || under(p)).find(|p| exists(p))
 }
 
 /// Redirect Windows Explorer entry points only while the replacement is enabled.
@@ -81,7 +129,7 @@ pub fn replacement_file_manager() -> Option<PathBuf> {
     (reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)).then(file_manager).flatten()
 }
 
-/// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
+/// "Show in folder": opens `path`'s folder with the file selected in the file manager, else in Windows Explorer.
 pub fn reveal(path: &str) {
     use std::{os::windows::process::CommandExt, process::Command};
     let _ = match file_manager() {
@@ -121,6 +169,9 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// Every language, in the order the language menus show them: English and French first.
+    pub const ALL: [Lang; 12] = [Lang::En, Lang::Fr, Lang::Ru, Lang::Ja, Lang::Pt, Lang::Zh, Lang::Cs, Lang::Es, Lang::De, Lang::Tr, Lang::ZhTw, Lang::Ko];
+
     /// The name of the language in itself (for the switch button).
     pub fn name(self) -> &'static str {
         match self {
@@ -182,14 +233,40 @@ impl Lang {
 
 static LANG: AtomicU8 = AtomicU8::new(u8::MAX); // MAX = not read yet, else a `Lang`
 static LANG_AT: AtomicU64 = AtomicU64::new(0); // when lang.txt was last read, ms since 1970
+static LANG_TOLD: AtomicBool = AtomicBool::new(false); // this program calls `reload_lang` on each change of lang.txt
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("lang.txt"))
+    env_dir("ProgramData").map(|p| p.join("WinRust").join("lang.txt"))
+}
+
+/// Under tests, which must never read or write the user's settings. Crates whose tests reach them turn on `test-sandbox`.
+pub const SANDBOX: bool = cfg!(any(test, feature = "test-sandbox"));
+
+/// A folder named by the environment (`ProgramData`, `APPDATA`, `LOCALAPPDATA`); in the `SANDBOX`, an empty temp folder
+/// of the process's own, removed when the process exits.
+pub fn env_dir(var: &str) -> Option<PathBuf> {
+    if SANDBOX {
+        fn sandbox() -> PathBuf {
+            std::env::temp_dir().join(format!("winrust-test-{}", std::process::id()))
+        }
+        extern "C" fn clean() {
+            let _ = std::fs::remove_dir_all(sandbox());
+        }
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            atexit(clean);
+        });
+        return Some(sandbox().join(var));
+    }
+    std::env::var_os(var).map(PathBuf::from)
 }
 
 /// The current language at run time. In code that has unit tests use `lang!()` instead: it is always Russian under `cargo test`.
 pub fn lang() -> Lang {
-    if now_ms().saturating_sub(LANG_AT.load(Relaxed)) > 1000 {
+    if !LANG_TOLD.load(Relaxed) && now_ms().saturating_sub(LANG_AT.load(Relaxed)) > 1000 {
         reload_lang(); // another WinRust program may have switched it
     }
     match LANG.load(Relaxed) {
@@ -218,6 +295,24 @@ pub fn lang() -> Lang {
 /// English when we have no translation for it (#172).
 fn system_lang() -> Lang {
     lang_of_langid(unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() })
+}
+
+/// Windows' display language is ours: the texts Windows translates itself (folder names, its MUI strings) read in it.
+pub fn windows_speaks_ours() -> bool {
+    speaks(unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }, lang())
+}
+
+/// The date `y`-`m`-`d` in the user's regional short format.
+pub fn short_date(y: u16, m: u16, d: u16) -> String {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, Globalization::{DATE_SHORTDATE, GetDateFormatEx}};
+    let t = SYSTEMTIME { wYear: y, wMonth: m, wDay: d, ..unsafe { std::mem::zeroed() } };
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetDateFormatEx(std::ptr::null(), DATE_SHORTDATE, &t, std::ptr::null(), buf.as_mut_ptr(), buf.len() as i32, std::ptr::null()) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+}
+
+fn speaks(langid: u16, l: Lang) -> bool {
+    lang_of_langid(langid) == l && (l != Lang::En || langid & 0x3FF == 0x09)
 }
 
 /// The language of a Windows LANGID, by its primary language (the low 10 bits).
@@ -250,10 +345,14 @@ fn langid_maps_to_ui_language() {
     assert_eq!(lang_of_langid(0x0C0A), Lang::Es); // es-ES
     assert_eq!(lang_of_langid(0x0407), Lang::De); // de-DE
     assert_eq!(lang_of_langid(0x040C), Lang::Fr); // fr-FR
+    assert_eq!(lang_of_langid(0x0C0C), Lang::Fr); // fr-CA
     assert_eq!(lang_of_langid(0x041F), Lang::Tr); // tr-TR
     assert_eq!(lang_of_langid(0x0404), Lang::ZhTw); // zh-TW
     assert_eq!(lang_of_langid(0x0C04), Lang::ZhTw); // zh-HK
     assert_eq!(lang_of_langid(0x0412), Lang::Ko); // ko-KR
+    assert!(speaks(0x040C, Lang::Fr) && speaks(0x0409, Lang::En));
+    assert!(!speaks(0x0407, Lang::En)); // German Windows, English texts: its folder names would be German
+    assert!(!speaks(0x0409, Lang::Fr));
 }
 
 fn now_ms() -> u64 {
@@ -278,6 +377,17 @@ fn the_build_number_is_read() {
     assert_eq!(win11(), windows_build() >= 22000);
 }
 
+/// For a program that watches `lang_dir` and calls `reload_lang` on each change there: lang.txt is then read only after
+/// one, not once a second by whatever thread asks for the language. A disk that stalls would hold that thread.
+pub fn lang_told() {
+    LANG_TOLD.store(true, Relaxed);
+}
+
+/// The folder of lang.txt.
+pub fn lang_dir() -> PathBuf {
+    file().and_then(|f| f.parent().map(PathBuf::from)).unwrap_or_default()
+}
+
 /// Forgets the cached language: the next `lang()` reads lang.txt (on the broadcast, see `style::reload`).
 pub fn reload_lang() {
     LANG.store(u8::MAX, Relaxed);
@@ -292,12 +402,12 @@ pub fn set_lang(l: Lang) -> bool {
     let ok = match file() {
         Some(f) => {
             let _ = std::fs::create_dir_all(f.parent().unwrap());
-            std::fs::write(&f, l.code()).is_ok()
+            crate::arasaka::write_whole(&f, l.code()).is_ok()
         }
         None => false,
     };
     if ok {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, style::msg(), 0, 0) };
+        style::broadcast();
     }
     ok
 }
@@ -326,7 +436,7 @@ macro_rules! dot {
     };
 }
 
-/// `t!("русский", "english", ja: "日本語", pt: "português", ..)`: a text in the current language. The named arms are
+/// `t!("русский", "english", fr: "français", ja: "日本語", pt: "português", ..)`: a text in the current language. The named arms are
 /// optional, in any order; a language without its arm shows the English text.
 #[macro_export]
 macro_rules! t {
@@ -340,7 +450,7 @@ macro_rules! t {
     }};
 }
 
-/// `tf!("русский {}", "english {}", ja: "日本語 {}", .., args...)`: format! in the current language (all templates are
+/// `tf!("русский {}", "english {}", fr: "français {}", ja: "日本語 {}", .., args...)`: format! in the current language (all templates are
 /// checked at compile time). A language without its arm uses the English one.
 #[macro_export]
 macro_rules! tf {
@@ -387,11 +497,27 @@ macro_rules! __lang {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_elevated_caller_takes_a_file_manager_only_from_program_files() {
+        use std::path::{Path, PathBuf};
+        let pf = Path::new(r"C:\Program Files");
+        let all = || [r"C:\Users\me\AppData\Local\ArasakaOS\rust-explorer.exe", r"C:\Program Files\..\Users\me\rust-explorer.exe", r"C:\Program FilesX\rust-explorer.exe", r"c:\program files\ArasakaOS\rust-explorer.exe"].map(PathBuf::from);
+        let pick = |elevated, exists: fn(&Path) -> bool| super::pick_file_manager(all(), pf, elevated, exists);
+        assert_eq!(pick(false, |_| true), Some(all()[0].clone()), "the first that exists");
+        assert_eq!(pick(true, |_| true), Some(all()[3].clone()), "only under Program Files, whatever the case");
+        assert_eq!(pick(true, |p| !p.starts_with(r"c:\program files")), None, "none: Windows Explorer instead");
+        assert_eq!(super::pick_file_manager(all().into_iter().take(3), pf, true, |_| true), None);
+    }
+
+    #[test]
     fn tests_run_in_russian() {
-        assert_eq!(t!("да", "yes"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", 3), "3 шт");
-        assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
+        assert_eq!(t!("да", "yes", fr: "oui"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", fr: "{} pièces", 3), "3 шт");
+        assert_eq!(t!("да", "yes", fr: "oui", ja: "はい", pt: "sim", zh: "是"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", fr: "{} pièces", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
+        assert_eq!(t!("да", "yes", fr: "oui", ja: "はい", pt: "sim", zh: "是"), "да");
+        assert_eq!(t!("да", "yes", fr: "oui"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", fr: "{} pièces", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
+        assert_eq!(tf!("{} шт", "{} pcs", fr: "{} pièces", 3), "3 шт");
     }
 
     #[test]
@@ -412,6 +538,7 @@ mod tests {
         assert_eq!(Lang::parse("zh-TW"), Lang::ZhTw);
         assert_eq!(Lang::parse("tr"), Lang::Tr);
         assert_eq!(Lang::parse("fr"), Lang::Fr);
+        assert_eq!(Lang::parse("fr-FR"), Lang::Fr);
         assert_eq!(Lang::parse("de"), Lang::De);
         assert_eq!(Lang::parse("es"), Lang::Es);
         assert_eq!(Lang::parse("cs-CZ"), Lang::Cs);

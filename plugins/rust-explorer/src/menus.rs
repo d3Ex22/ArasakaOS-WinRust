@@ -12,7 +12,7 @@ pub(super) fn zip_menu(h: HWND, paths: &[PathBuf]) {
             (2, t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copia", de: "Kopieren", fr: "Copie", tr: "Kopyala", tw: "複製")),
             (3, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")),
         ];
-        for (i, lbl) in items { AppendMenuW(m, MF_STRING, i, w(lbl).as_ptr()); }
+        for (i, lbl) in items.into_iter().filter(|&(i, _)| i != 3 || !jobs::busy()) { AppendMenuW(m, MF_STRING, i, w(lbl).as_ptr()); }
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
@@ -25,15 +25,12 @@ pub(super) fn zip_menu(h: HWND, paths: &[PathBuf]) {
             let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && st.dir.join(&r.name) == *p));
             unsafe { activate(h, p.clone(), is_dir) };
         },
-        2 => match materialize(&arc, &names) {
-            Ok(v) => { let _ = sh::clip_set(h, &v, false); }
-            Err(e) => warn(h, &e),
-        },
+        2 => from_zip(h, arc, names, FromZip::Copy),
         3 => {
-            // next to the archive, in a new folder named after it; no progress yet (shortcut: fire and forget)
+            // next to the archive, in a new folder named after it
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
-            std::thread::spawn(move || _ = zipx::extract_some(&arc, &names, &out));
+            _ = jobs::extract_some(h as isize, arc, names, out);
         }
         _ => {}
     }
@@ -187,6 +184,8 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
         reuse(if extra.iter().any(|e| e.0 == MENU_TERM) { MENU_TERM } else { MENU_CMD }, "\u{E756}");
         reuse(MENU_CODE, "\u{E943}");
         reuse(MENU_PIN, "\u{E718}");
+        reuse(MENU_DOCK, "\u{E840}");
+        reuse(MENU_GROUP, "\u{E8A9}");
         menu::sep(m);
         if single {
             add(MENU_PROPERTIES, "\u{E946}", properties_label());
@@ -222,6 +221,10 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     if let [p] = paths { if is_wallpaper_image(p) { extra.push((MENU_WALLPAPER, t!("Сделать фоновым изображением рабочего стола", "Set as desktop background", ja: "デスクトップの背景に設定", pt: "Definir como plano de fundo da área de trabalho", zh: "设置为桌面背景", es: "Establecer como fondo de escritorio", de: "Als Desktophintergrund festlegen", fr: "Choisir comme arrière-plan du Bureau", tr: "Masaüstü arka planı olarak ayarla", tw: "設定為桌面背景"))); } }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
+    if let [p] = paths && arasaka::launchable(p) {
+        extra.push((MENU_DOCK, arasaka::tr("Pin to the ArasakaOS dock", "Épingler au dock ArasakaOS")));
+        extra.push((MENU_GROUP, arasaka::tr("Add to an app group…", "Ajouter à un groupe d'apps…")));
+    }
     let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
     // where the click was: the long menu opens at the same spot as the short one
     let at = at.or_else(|| unsafe {
@@ -266,6 +269,17 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
         Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(h, paths),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
+        Ok(sh::MenuChoice::Custom(MENU_DOCK)) => _ = arasaka::pin_to_dock(&paths[0]),
+        Ok(sh::MenuChoice::Custom(MENU_GROUP)) => unsafe {
+            let groups = arasaka::groups();
+            let m = CreatePopupMenu();
+            for (i, (label, _)) in groups.iter().enumerate() {
+                menu::item(m, i + 1, "\u{E8A9}", label, false);
+            }
+            if let Some((_, dir)) = usize::try_from(menu::track(h, m)).ok().and_then(|id| groups.get(id.wrapping_sub(1))) {
+                let _ = arasaka::add_to_group(&paths[0], dir);
+            }
+        },
         Ok(sh::MenuChoice::Custom(MENU_RENAME)) | Ok(sh::MenuChoice::Rename) => unsafe {
             let (list, ..) = selected();
             let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);

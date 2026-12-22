@@ -1,28 +1,31 @@
-// rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, topbar (restarted when it dies),
-//                       explorer.exe as the fallback shell if topbar keeps dying
+#![windows_subsystem = "windows"]
+// rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, arasaka-shell (restarted when it
+//                       dies), explorer.exe as the fallback shell if arasaka-shell keeps dying
 // rs-shell --enable     make it THIS user's shell (HKCU Winlogon\Shell; other users and the system are untouched)
 // rs-shell --disable    back to the normal shell (deletes that one value)
 // rs-shell --dry-run    print what it would start, change nothing
-// rs-shell --overlay    run NEXT TO explorer.exe (it stays the shell): topbar + desktop + keep the bar alive. Started at logon by the "rs-overlay" scheduled task (HKCU Run as the fallback).
-// Put it next to topbar.exe. Recovery from a black screen: Ctrl+Alt+Del -> Task Manager -> run explorer.exe,
+// rs-shell --overlay    run NEXT TO explorer.exe (it stays the shell): arasaka-shell + keep it alive. Started at logon by the "rs-overlay" scheduled task (HKCU Run as the fallback).
+// Put it next to arasaka-shell.exe. Recovery from a black screen: Ctrl+Alt+Del -> Task Manager -> run explorer.exe,
 // then `rs-shell --disable`; or sign in as another admin and run `reg delete` on the key printed by --enable.
-// Also: starts `rust-explorer.exe --desktop` (desktop icons), Win+D = show desktop / bring the windows back (winrust-common),
-// Win+E = file manager (rust-explorer.exe if next to us). Put rust-explorer.exe next to rs-shell.exe.
+// Also: Win+D = show desktop / bring the windows back (winrust-common), Win+E = file manager (RustyFiles or
+// rust-explorer, as `file_manager` picks). arasaka-shell draws the desktop, so rust-explorer's --desktop is not started.
 // shortcuts: Win+D only minimizes ordinary top-level windows (no per-monitor / virtual-desktop logic),
 // Run/Startup entries are started through `cmd /c start` (Task Manager's disabled list in StartupApproved is honoured; no
-// RunOnce, no startup-delay rules), topbar's "open" still shells out to explorer.exe for /select; upgrade when those matter.
+// RunOnce, no startup-delay rules), the bar's "open" still shells out to explorer.exe for /select; upgrade when those matter.
 use std::{os::windows::process::CommandExt, path::PathBuf, process::Command, ptr, thread, time::{Duration, Instant}};
 use windows_sys::{core::BOOL, Win32::{Foundation::{HWND, LPARAM, RECT}, UI::{Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN, RegisterHotKey}, WindowsAndMessaging::*}}};
-use winrust_common::reg;
+use winrust_common::{reg, shell_log as log};
 
 const WINLOGON: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const NO_WINDOW: u32 = 0x0800_0000;
-
-/// A Command with null std handles. After FreeConsole() the shell has no valid ones, and spawn() inheriting
-/// them fails with "The handle is invalid" (this broke every start the first time).
+/// The bar and desktop this shell runs.
+const BAR: &str = "arasaka-shell.exe";
+/// A Command with null std handles and no console window. The shell has no valid std handles, and spawn() inheriting
+/// them fails with "The handle is invalid" (this broke every start the first time); a console program it starts (reshell)
+/// would flash a console at sign-in.
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(program);
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(NO_WINDOW);
     c
 }
 
@@ -56,7 +59,7 @@ fn exe_path(cmd: &str) -> Option<String> {
     }
     let path = match c.strip_prefix('"') {
         Some(rest) => rest.split('"').next()?.to_string(),
-        None => c[..c.to_lowercase().find(".exe")? + 4].to_string(),
+        None => c[..c.to_ascii_lowercase().find(".exe")? + 4].to_string(),
     };
     path.to_lowercase().ends_with(".exe").then_some(path)
 }
@@ -110,7 +113,91 @@ fn find_exe(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("topbar").join(name)
 }
 
-fn bar_up() -> bool { unsafe { !FindWindowW(wide("topbar").as_ptr(), std::ptr::null()).is_null() } }
+/// Whether the program at `path` is the one at `exe`. An update renames a running exe aside, to `<name>.exe.<something>`,
+/// and Windows then gives its new name.
+fn same_exe(path: &str, exe: &str) -> bool {
+    let (path, exe) = (path.to_lowercase(), exe.to_lowercase());
+    path.strip_prefix(&exe).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The first window of `class` that the exe at `exe` made, null when there is none. Another copy of the shell, such as the
+/// render bench's, makes windows of the same classes: taken for ours, they would hide that ours is gone.
+fn window_of(class: &str, exe: &std::path::Path) -> HWND {
+    let class = wide(class);
+    let mut h = ptr::null_mut();
+    loop {
+        h = unsafe { FindWindowExW(ptr::null_mut(), h, class.as_ptr(), ptr::null()) };
+        if h.is_null() { return h; }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if winrust_common::proc::exe_path(pid).is_some_and(|p| same_exe(&p, &exe.to_string_lossy())) { return h; }
+    }
+}
+
+/// The bar's window (null when there is none) and whether it stopped answering.
+fn bar_window() -> (HWND, bool) {
+    let h = window_of("ArasakaBar", &find_exe(BAR));
+    (h, !h.is_null() && unsafe { IsHungAppWindow(h) } != 0)
+}
+
+/// A bar window that answers.
+fn bar_up() -> bool {
+    let (h, hung) = bar_window();
+    !h.is_null() && !hung
+}
+
+/// How long the bar may stay hung before it is ended: a GPU driver reset freezes it for ~25 s, and Windows only reports
+/// a window as hung after it ignored messages for 5 s.
+const HUNG_LIMIT: Duration = Duration::from_secs(30);
+
+/// Watchdog view of the bar: down when its window is gone or has been hung for `HUNG_LIMIT` in a row. `hung_since`
+/// carries when the current hang was first seen.
+fn bar_down(window: bool, hung: bool, hung_since: &mut Option<Instant>, now: Instant) -> bool {
+    if !window || !hung {
+        *hung_since = None;
+        return !window;
+    }
+    now.duration_since(*hung_since.get_or_insert(now)) >= HUNG_LIMIT
+}
+
+/// Ends a hung bar and waits for it to exit: alive, it holds the single-instance lock and every new bar quits at once.
+fn end_hung_bar() {
+    use windows_sys::Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}};
+    let (h, hung) = bar_window();
+    if !hung { return; }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    if !winrust_common::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(BAR)) { return; }
+    unsafe {
+        let p = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if p.is_null() { return; }
+        let ended = TerminateProcess(p, 1) != 0 && WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+        CloseHandle(p);
+        log(&format!("hung bar {pid} ended: {ended}"));
+    }
+}
+
+/// Starts a new bar in place of a dead or hung one.
+fn restart_bar() -> bool {
+    end_hung_bar();
+    quiet(find_exe(BAR)).spawn().is_ok()
+}
+
+/// Restart bookkeeping shared by both watchdogs: a bar that stayed up 2 minutes since its last start resets the count.
+/// True when it has been restarted more than 3 times in a row: it will not stay up.
+fn too_many_starts(starts: &mut u32, last: &mut Instant, now: Instant) -> bool {
+    if now.duration_since(*last) > Duration::from_secs(120) { *starts = 0; }
+    *starts += 1;
+    *last = now;
+    *starts > 3
+}
+
+/// Whether the session goes back to Explorer: the bar will not stay up, and none answers at this moment.
+fn hand_over(too_many: bool, restart: impl FnOnce() -> bool, up: impl FnOnce() -> bool) -> bool {
+    (too_many || !restart()) && !up()
+}
+
+fn desk_up() -> bool { !window_of("ArasakaDesk", &find_exe(BAR)).is_null() }
 
 /// Explorer is not the shell, so the dialogs it normally places (Windows' "How do you want to open this file?" chooser,
 /// Properties, ...) can be created at (0,0) or off the monitor and get clipped (#191). Pull a shown top-level window back
@@ -174,18 +261,7 @@ fn set_wallpaper() {
     unsafe { SystemParametersInfoW(0x14, 0, wide(&path.to_string_lossy()).as_ptr() as _, 0) }; // SPI_SETDESKWALLPAPER
 }
 
-/// Appends a line to %LOCALAPPDATA%\rs-shell\log.txt: a shell has no console, so this is the only way to see what it did.
-fn log(msg: &str) {
-    use std::io::Write;
-    let Ok(base) = std::env::var("LOCALAPPDATA") else { return };
-    let dir = PathBuf::from(base).join("rs-shell");
-    let _ = std::fs::create_dir_all(&dir);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) { let _ = writeln!(f, "[{t}] {msg}"); }
-}
-
 fn run_shell() {
-    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     log("start");
     start_app_runtime();
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
@@ -195,19 +271,13 @@ fn run_shell() {
     unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
     // the desktop is blank without explorer: repaint the user's wallpaper (again below, once the session has settled)
     thread::spawn(set_wallpaper); // the first conversion takes a second or two; do not hold up autostart
-    // the desktop first: with no explorer the screen stays black until it is up
-    let desktop = dir().join("rust-explorer.exe");
-    // the rust-explorer desktop: class "Progman" (so Wallpaper Engine finds it), title "rs-desktop" (explorer's is "Program Manager")
-    let desktop_up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
-    log(&format!("desktop exe {} exists={} up={}", desktop.display(), desktop.exists(), desktop_up()));
-    if desktop.exists() && !desktop_up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
     let list = autostart();
     log(&format!("autostart: {} entries", list.len()));
     list.iter().for_each(|c| launch(c));
-    thread::sleep(Duration::from_secs(4)); // topbar may already have been started by its own Run entry
+    thread::sleep(Duration::from_secs(4)); // the bar may already have been started by its own Run entry
     set_wallpaper();
     // no bar yet (its logon task is gone in user mode): start it and its hotkey helper from our folder, with our normal rights
-    if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
+    if !bar_up() { log(&format!("bar spawn -> {:?}", quiet(find_exe(BAR)).spawn().map(|_| ()))); }
     let hotkeys = find_exe("reshell.exe"); // lives in topbar's folder, not ours
     if hotkeys.exists() { log(&format!("reshell spawn -> {:?}", quiet(&hotkeys).spawn().map(|_| ()))); }
     // the supervisor runs on its own thread; this one owns the hotkeys (RegisterHotKey needs the thread's message loop)
@@ -224,27 +294,32 @@ fn hotkey_loop() {
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {
             match (m.message == WM_HOTKEY).then_some(m.wParam) {
                 Some(1) => winrust_common::desktop::toggle(),
-                Some(2) => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
+                Some(2) => open_files(),
                 _ => {}
             }
         }
     }
 }
 
-/// Keeps topbar alive; if it will not stay up, hands the session to explorer.exe and ends the shell.
+/// Win+E: RustyFiles when it is the file manager, else rust-explorer; never Explorer, which is not the shell here.
+fn open_files() {
+    if !winrust_common::rustyfiles::open_home() && let Some(fm) = winrust_common::file_manager() {
+        let _ = quiet(fm).spawn();
+    }
+}
+
+/// Keeps the bar alive; if it will not stay up, hands the session to explorer.exe and ends the shell.
 fn supervise() {
-    let (mut starts, mut since, mut misses) = (0, Instant::now(), 0);
+    let (mut starts, mut since, mut misses, mut hung_since) = (0, Instant::now(), 0, None);
     loop {
         unsafe { EnumWindows(Some(park), 0) };
-        if bar_up() { misses = 0; } else { misses += 1; }
+        let (h, hung) = bar_window();
+        if bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses += 1; } else { misses = 0; }
         if misses >= 6 { // ~6 s: the loop ticks every second now
-            if since.elapsed() > Duration::from_secs(120) { (starts, since) = (0, Instant::now()); }
-            starts += 1;
-            if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
-                // topbar will not stay up: hand the session to explorer so the user is never left with nothing
-                let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
-                let _ = quiet("explorer.exe").spawn();
-                std::process::exit(0);
+            if hand_over(too_many_starts(&mut starts, &mut since, Instant::now()), restart_bar, bar_up) {
+                // the bar will not stay up: hand the session to explorer so the user is never left with nothing
+                if quiet("explorer.exe").spawn().is_ok() { std::process::exit(0); }
+                starts = 0;
             }
             misses = 0;
         }
@@ -253,7 +328,7 @@ fn supervise() {
 }
 
 /// `rs-shell --overlay`: runs next to explorer.exe, which stays the real shell (Win+D / Win+E / wallpaper / Run keys are
-/// its job). Starts topbar and the rust-explorer desktop on top of it and keeps the bar alive. Started from the user's
+/// its job). Starts arasaka-shell on top of it and keeps it alive. Started from the user's
 /// Run key, so it can live in a folder the user owns (Windows stopped starting our own shell at logon).
 /// The rust-explorer plugin's "replace Explorer" switch (HKCU\Software\rs-shell\ReplaceExplorer = 1).
 fn replace_on() -> bool {
@@ -307,16 +382,6 @@ fn session_info() -> String {
     format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{sid}")
 }
 
-/// Tells ShellAppRuntime this session's Run keys are done. Without the marker it runs them itself, including the entries
-/// turned off in Task Manager. Volatile like Explorer's own: it must be gone at the next sign-in.
-fn mark_autostart_done() {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW};
-    let key = wide(&format!(r"{}\RunStuffHasBeenRun", session_info()));
-    let mut h = ptr::null_mut();
-    let rc = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, ptr::null(), REG_OPTION_VOLATILE, KEY_WRITE, ptr::null(), &mut h, ptr::null_mut()) };
-    if rc == 0 { unsafe { RegCloseKey(h) }; } else { log(&format!("autostart marker not written: {rc}")); }
-}
-
 fn launch(c: &str) {
     let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).creation_flags(NO_WINDOW).spawn();
     log(&format!("start {c} -> {:?}", r.map(|_| ())));
@@ -361,6 +426,14 @@ fn may_end_explorer(markers: bool, since_start: Duration, all_running: bool, unt
     quiet >= AUTOSTART_QUIET && (markers || since_start >= AUTOSTART_GRACE || (all_running && since_start >= settle))
 }
 
+/// Whether Explorer never got to the Run keys, so that we start what is not running ourselves. Only at sign-in, when
+/// there was an Explorer to end: a later start (after an update) must not reopen closed programs. Not when Explorer
+/// started anything: newer builds write no markers, and an entry that quit or handed over to another process would
+/// open again.
+fn relaunch_autostart(ended: bool, markers: bool, ran: bool) -> bool {
+    ended && !markers && !ran
+}
+
 /// When Explorer last started a program: `kids` are its children now, `seen` the ones of the last look. Returns the
 /// new `last` (now if a child is new) and keeps `kids` as the next `seen`.
 fn last_start(seen: &mut Vec<u32>, kids: Vec<u32>, last: Instant, now: Instant) -> Instant {
@@ -373,7 +446,8 @@ fn last_start(seen: &mut Vec<u32>, kids: Vec<u32>, last: Instant, now: Instant) 
 /// registered" or a hidden window (#242). ShellAppRuntime provides them without an Explorer shell. Once, after Explorer is gone.
 fn start_app_runtime() {
     if unsafe { !GetShellWindow().is_null() } { return; }
-    mark_autostart_done(); // whoever calls this has run the autostart
+    // without the marker ShellAppRuntime runs the Run keys itself, including the entries turned off in Task Manager
+    winrust_common::settings::mark_autostart_done(); // whoever calls this has run the autostart
     let Some(root) = std::env::var_os("SystemRoot") else { return };
     let runtime = PathBuf::from(root).join(r"System32\ShellAppRuntime.exe");
     if !runtime.exists() || winrust_common::proc::list().iter().any(|(_, n)| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) { return; }
@@ -381,9 +455,10 @@ fn start_app_runtime() {
 }
 
 /// Gives the user Explorer back (with a normal, not elevated, token: the shell must never run elevated).
-fn start_shell_explorer() {
+fn start_shell_explorer() -> bool {
     let r = winrust_common::proc::start_shell_explorer();
-    log(&format!("explorer shell started -> {:?}", r.map(|_| ())));
+    log(&format!("explorer shell started -> {:?}", r.as_ref().map(|_| ())));
+    r.is_ok()
 }
 
 /// Use the same desktop-session launcher as other WinRust programs: inheriting
@@ -394,7 +469,6 @@ fn start_native_explorer() {
 }
 
 fn overlay() {
-    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     let policy = DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
     let replace = policy.replace;
     log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
@@ -405,42 +479,37 @@ fn overlay() {
     // shell; and the watch below must not count the waiting bar as one that keeps dying
     if !replace {
         let t = Instant::now();
-        let ok = winrust_common::settings::wait_for_explorer(Duration::from_secs(45));
+        let ok = winrust_common::settings::wait_for_explorer(winrust_common::settings::EXPLORER_WAIT);
         log(&format!("explorer shell {} after {} s", if ok { "up" } else { "not up" }, t.elapsed().as_secs()));
     }
     if replace { watch_stray_windows(); } // Explorer is ended below: keep its dialogs on screen (#191)
-    let wp = thread::spawn(|| winrust_common::wallpaper::bmp(false)); // the BMP the desktop window paints; the system wallpaper stays Explorer's
-    if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
+    if !bar_up() { log(&format!("bar spawn -> {:?}", quiet(find_exe(BAR)).spawn().map(|_| ()))); }
     // Win+I / Win+E / Win+D live in reshell: its Run entry may be missing (another account's HKCU), and without it Explorer's own Win+I
     // fails once the shell is gone. A second copy exits at once (one hook per session).
     let hk = find_exe("reshell.exe");
     if hk.exists() { log(&format!("reshell spawn -> {:?}", quiet(&hk).spawn().map(|_| ()))); }
-    let _ = wp.join(); // the BMP conversion (only on a fresh install or a new wallpaper) finishes before the desktop paints it
-    let desktop = dir().join("rust-explorer.exe");
-    let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
-    if policy.custom_desktop && desktop.exists() && !up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
     if replace {
         // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
-        thread::spawn(move || overlay_watch(policy, desktop, up));
+        thread::spawn(move || overlay_watch(policy));
         hotkey_loop();
     } else {
-        overlay_watch(policy, desktop, up);
+        overlay_watch(policy);
     }
 }
 
-/// Keeps topbar and the desktop alive. With `replace` it also ends the shell Explorer once both are up, and gives it back
-/// (so the user is never left without a shell) if the bar will not stay up.
-fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool) {
+/// Keeps the bar alive. With `replace` it also ends the shell Explorer once the bar and the desktop are up, and gives it
+/// back (so the user is never left without a shell) if the bar will not stay up.
+fn overlay_watch(policy: DesktopPolicy) {
     let replace = policy.replace;
     let mut native_retry = Instant::now();
-    let (mut starts, mut misses, mut dmiss, mut stable, mut killed, mut runtime) = (0, 0, 0, 0, false, false);
+    let (mut starts, mut since, mut misses, mut stable, mut killed, mut runtime, mut hung_since) = (0, Instant::now(), 0, 0, false, false, None);
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
     let (expected, untracked) = if replace { expected_autostart(&autostart()) } else { (vec![], 0) };
     if replace { log(&format!("autostart to wait for: {} exe(s) {:?}, {} other entr(ies)", expected.len(), expected, untracked)); }
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
-    let (mut kids, mut last) = (vec![], began);
+    let (mut kids, mut last, mut ran) = (vec![], began, false);
     loop {
         thread::sleep(Duration::from_secs(3));
         if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
@@ -449,17 +518,16 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         }
         if replace && !killed {
             // both our surfaces must be on screen before the system's one goes away
-            stable = if bar_up() && up() { stable + 1 } else { 0 };
+            stable = if bar_up() && desk_up() { stable + 1 } else { 0 };
             let missing = missing_autostart(&expected, &winrust_common::proc::list());
             last = last_start(&mut kids, winrust_common::proc::children(&winrust_common::proc::shell_explorers()), last, Instant::now());
+            ran |= !kids.is_empty();
             if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed()) {
                 log(&format!("autostart done (markers: {}, after {} s, last start {} s ago, not running: {:?})", startup_run(), began.elapsed().as_secs(), last.elapsed().as_secs(), missing));
                 let ended = kill_shell_explorer();
                 killed = true;
-                // Explorer never got to the Run keys (no marker): start what is not running ourselves.
-                // Only at sign-in, when there was an Explorer to end: a later start (after an update) must not reopen closed programs.
                 // shortcut: entries without a recognisable exe are skipped here (could start twice); track them when one is missed
-                if ended && !startup_run() {
+                if relaunch_autostart(ended, startup_run(), ran) {
                     let running = winrust_common::proc::list();
                     for c in autostart() {
                         let (exe, _) = expected_autostart(std::slice::from_ref(&c));
@@ -468,28 +536,26 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
                 }
             }
         }
-        // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
-        if replace && !runtime && unsafe { GetShellWindow().is_null() } {
+        // once we ended Explorer and its shell window is really gone (TerminateProcess is asynchronous). Started earlier,
+        // while Explorer has not made its desktop yet, ShellAppRuntime runs the autostart itself and ignores the Startup
+        // apps the user turned off.
+        if replace && killed && !runtime && unsafe { GetShellWindow().is_null() } {
             start_app_runtime();
             runtime = true;
         }
-        // after we ended Explorer, a shell Explorer is back only because Settings needs it (common/src/settings.rs ends our
-        // desktop for that and brings it back when Settings closes): a desktop raised under it leaves Store apps cloaked
-        // asked only when the desktop is missing: a process snapshot plus a PEB read per explorer.exe every 3 s was for nothing
-        // the marker first: Settings sets it before it ends our desktop, so the gap until Explorer shows up is covered too
-        let lent = || winrust_common::settings::explorer_lent() || (replace && killed && !winrust_common::proc::shell_explorers().is_empty());
-        dmiss = if policy.custom_desktop && desktop.exists() && !up() && !lent() { dmiss + 1 } else { 0 };
-        if dmiss >= 2 { log(&format!("desktop respawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); dmiss = 0; }
-        if bar_up() { misses = 0; continue; }
+        let (h, hung) = bar_window();
+        if !bar_down(!h.is_null(), hung, &mut hung_since, Instant::now()) { misses = 0; continue; }
         misses += 1;
         if misses < 2 { continue; }
-        starts += 1;
-        if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
-            // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop
-            let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
-            if replace { start_shell_explorer(); }
-            log("overlay: topbar keeps dying, system shell restored");
-            return;
+        // a crash now and then over the days is no reason to give up: only a bar that keeps dying is
+        if hand_over(too_many_starts(&mut starts, &mut since, Instant::now()), restart_bar, bar_up) {
+            // the bar will not stay up: give Explorer back if we ended it, and stop
+            if !replace || start_shell_explorer() {
+                log("overlay: bar keeps dying, system shell restored");
+                return;
+            }
+            // no Explorer either: the bar is the only shell left to try
+            starts = 0;
         }
         misses = 0;
     }
@@ -524,6 +590,10 @@ fn bootstrap() -> bool {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    // a window program, so that Windows opens no console at sign-in: the commands below print to the caller's
+    if !a.is_empty() && a[0] != "--overlay" {
+        unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
+    }
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => { if !bootstrap() { run_shell(); } 0 }
         ["--overlay"] => { overlay(); 0 }
@@ -531,14 +601,14 @@ fn main() {
             println!("desktop policy: {:?}", DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1)));
             println!("wallpaper: {:?}", reg::get_text(r"HKCU\Control Panel\Desktop", "WallPaper"));
             autostart().iter().for_each(|c| println!("autostart: {c}"));
-            println!("topbar: {} ({})", find_exe("topbar.exe").display(), if find_exe("topbar.exe").exists() { "found" } else { "MISSING" });
+            println!("bar: {} ({})", find_exe(BAR).display(), if find_exe(BAR).exists() { "found" } else { "MISSING" });
             println!("explorer ran this session's autostart: {}", startup_run());
             0
         }
         ["--enable"] => {
             let exe = std::env::current_exe().unwrap_or_default();
-            if !find_exe("topbar.exe").exists() {
-                eprintln!("refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", exe.display());
+            if !find_exe(BAR).exists() {
+                eprintln!("refusing: {BAR} is not next to {} (no bar = no way to launch anything)", exe.display());
                 1
             } else if reg(&["add", WINLOGON, "/v", "Shell", "/t", "REG_SZ", "/d", &exe.to_string_lossy(), "/f"]).is_some() {
                 println!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)");
@@ -569,6 +639,70 @@ mod tests {
     }
     use super::{exe_path, may_end_explorer};
     use std::time::Duration;
+    #[test]
+    fn bar_is_down_only_after_a_long_hang() {
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut since = None;
+        assert!(super::bar_down(false, false, &mut since, t0)); // no window
+        assert!(!super::bar_down(true, false, &mut since, t0));
+        // a driver reset: hung for 25 s, then answers again
+        assert!(!super::bar_down(true, true, &mut since, at(1)));
+        assert!(!super::bar_down(true, true, &mut since, at(25)));
+        assert!(!super::bar_down(true, false, &mut since, at(26)));
+        // the next hang counts from its own start
+        assert!(!super::bar_down(true, true, &mut since, at(40)));
+        assert!(!super::bar_down(true, true, &mut since, at(69)));
+        assert!(super::bar_down(true, true, &mut since, at(70)));
+    }
+    #[test]
+    fn takes_only_the_windows_of_its_own_exe() {
+        let class = super::wide("Static");
+        let h = unsafe { super::CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!h.is_null());
+        assert_eq!(super::window_of("Static", &std::env::current_exe().unwrap()), h);
+        assert!(super::window_of("Static", std::path::Path::new(r"C:\elsewhere\arasaka-shell.exe")).is_null());
+        unsafe { super::DestroyWindow(h) };
+    }
+    #[test]
+    fn an_exe_renamed_by_an_update_is_still_ours() {
+        let exe = r"C:\Apps\arasaka-shell.exe";
+        assert!(super::same_exe(r"c:\apps\Arasaka-Shell.exe", exe));
+        assert!(super::same_exe(r"C:\Apps\arasaka-shell.exe.80ce85f5.old", exe));
+        assert!(!super::same_exe(r"C:\Apps\arasaka-shell.exe2", exe));
+        assert!(!super::same_exe(r"C:\Bench\arasaka-shell.exe", exe));
+    }
+    #[test]
+    fn explorer_comes_back_only_with_no_bar_answering() {
+        use super::hand_over;
+        assert!(hand_over(true, || panic!("no restart past the limit"), || false));
+        assert!(hand_over(false, || false, || false));
+        assert!(!hand_over(true, || false, || true));
+        assert!(!hand_over(false, || false, || true));
+        assert!(!hand_over(false, || true, || false));
+    }
+    #[test]
+    fn gives_up_on_a_bar_that_keeps_failing() {
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let (mut starts, mut last) = (0, t0);
+        // a hung bar ended every ~40 s: the 4th restart in a row gives up
+        assert!(!super::too_many_starts(&mut starts, &mut last, at(40)));
+        assert!(!super::too_many_starts(&mut starts, &mut last, at(80)));
+        assert!(!super::too_many_starts(&mut starts, &mut last, at(120)));
+        assert!(super::too_many_starts(&mut starts, &mut last, at(160)));
+        // a bar that stayed up more than 2 minutes starts a new count
+        let (mut starts, mut last) = (3, t0);
+        assert!(!super::too_many_starts(&mut starts, &mut last, at(121)));
+    }
+    #[test]
+    fn autostart_is_started_again_only_when_explorer_started_nothing() {
+        assert!(super::relaunch_autostart(true, false, false));
+        assert!(!super::relaunch_autostart(true, false, true), "an entry that quit must not open again");
+        assert!(!super::relaunch_autostart(true, true, false));
+        assert!(!super::relaunch_autostart(false, false, false), "no Explorer was ended: not at sign-in");
+    }
+
     #[test]
     fn ends_explorer_on_markers_or_after_grace() {
         let (s, q) = (Duration::from_secs, Duration::from_secs(8)); // q: Explorer has started nothing new for 8 s
@@ -618,6 +752,8 @@ mod tests {
     fn finds_the_exe_in_run_commands() {
         assert_eq!(exe_path(r#""C:\a b\x.exe" --hidden"#).as_deref(), Some(r"C:\a b\x.exe"));
         assert_eq!(exe_path(r"C:\d\y.exe /background").as_deref(), Some(r"C:\d\y.exe"));
+        // "İ" grows when lowercased: the cut must still fall on the original's ".exe"
+        assert_eq!(exe_path(r"C:\İİ\y.exe /x").as_deref(), Some(r"C:\İİ\y.exe"));
         assert_eq!(exe_path("script.bat"), None);
         assert!(exe_path(r"%windir%\system32\z.exe").unwrap().to_lowercase().ends_with(r"system32\z.exe"));
     }

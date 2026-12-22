@@ -79,11 +79,19 @@ pub fn service_ctl(name: &str, start: bool) -> Result<(), u32> {
             return Err(GetLastError());
         }
         let n = wide(name);
-        let svc = OpenServiceW(scm, n.as_ptr(), if start { SERVICE_START } else { SERVICE_STOP });
+        let svc = OpenServiceW(scm, n.as_ptr(), if start { SERVICE_START | SERVICE_QUERY_STATUS } else { SERVICE_STOP });
         let res = if svc.is_null() {
             Err(GetLastError())
         } else {
             let ok = if start {
+                // a service still stopping would refuse to start as "already running"
+                let mut st: SERVICE_STATUS = std::mem::zeroed();
+                for _ in 0..50 {
+                    if QueryServiceStatus(svc, &mut st) == 0 || st.dwCurrentState != SERVICE_STOP_PENDING {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 StartServiceW(svc, 0, null_mut())
             } else {
                 let mut st: SERVICE_STATUS = std::mem::zeroed();
@@ -114,7 +122,7 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
 pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync::LazyLock::new(|| [
     (t!("Низкий", "Low", ja: "低", pt: "Baixa", zh: "低", es: "Baja", de: "Niedrig", fr: "Faible", tr: "Düşük", tw: "低"), IDLE_PRIORITY_CLASS),
     (t!("Ниже среднего", "Below normal", ja: "通常以下", pt: "Abaixo do normal", zh: "低于正常", es: "Por debajo de lo normal", de: "Niedriger als normal", fr: "Inférieure à la normale", tr: "Normalin altında", tw: "低於標準"), BELOW_NORMAL_PRIORITY_CLASS),
-    (t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"), NORMAL_PRIORITY_CLASS),
+    (t!("Обычный", "Normal", fr: "Normale", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"), NORMAL_PRIORITY_CLASS),
     (t!("Выше среднего", "Above normal", ja: "通常以上", pt: "Acima do normal", zh: "高于正常", es: "Por encima de lo normal", de: "Höher als normal", fr: "Supérieure à la normale", tr: "Normalin üstünde", tw: "高於標準"), ABOVE_NORMAL_PRIORITY_CLASS),
     (t!("Высокий", "High", ja: "高", pt: "Alta", zh: "高", es: "Alta", de: "Hoch", fr: "Élevée", tr: "Yüksek", tw: "高"), HIGH_PRIORITY_CLASS),
 ]);
@@ -282,24 +290,6 @@ pub fn system_dark() -> bool {
         )
     };
     rc == 0 && data == 0
-}
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(h: winapi::shared::windef::HWND, attr: u32, v: *const std::ffi::c_void, size: u32) -> i32;
-}
-
-
-/// Тёмная/светлая рамка и заголовок окна.
-pub fn set_titlebar(h: winapi::shared::windef::HWND, th: crate::ui::Theme) {
-    // Windows 10 keeps the dark/light fallback when the Windows 11 colour attributes are unsupported.
-    for (attr, value) in [
-        (20, th.dark as u32), // DWMWA_USE_IMMERSIVE_DARK_MODE
-        (35, th.bg.c()),      // DWMWA_CAPTION_COLOR
-        (36, th.text.c()),    // DWMWA_TEXT_COLOR
-    ] {
-        unsafe { DwmSetWindowAttribute(h, attr, std::ptr::from_ref(&value).cast(), 4) };
-    }
 }
 
 /// Заголовки видимых окон верхнего уровня по PID (без окон-владельцев и без пустых заголовков).

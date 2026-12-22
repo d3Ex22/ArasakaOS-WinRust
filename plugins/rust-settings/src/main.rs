@@ -22,6 +22,7 @@ mod handlers;
 mod home;
 use handlers::*;
 mod audio;
+mod bench;
 mod bt;
 mod display;
 mod ext;
@@ -50,6 +51,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use sys::wide;
+use winrust_common::{caption, style::mix};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -140,7 +142,7 @@ enum Op {
 }
 
 /// The languages the drop-down offers, in the order it shows them.
-const LANGS: [winrust_common::Lang; 12] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs, winrust_common::Lang::Es, winrust_common::Lang::De, winrust_common::Lang::Fr, winrust_common::Lang::Tr, winrust_common::Lang::ZhTw, winrust_common::Lang::Ko];
+const LANGS: [winrust_common::Lang; 12] = winrust_common::Lang::ALL;
 
 #[derive(Clone)]
 enum Cmd {
@@ -193,7 +195,7 @@ struct App {
     focus: Option<usize>, // the tile picked with the arrow keys
     dpi: i32,
     fonts: [isize; 6], // see refresh_fonts
-    mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
+    face: &'static str, // the body face the fonts were made in
     pending: u32,      // seconds left to confirm a display change; 0 = nothing to confirm
     drag: Option<audio::Src>, // a volume slider is being dragged
     scroll: i32,       // how far the rows are scrolled up, logical px
@@ -204,6 +206,7 @@ struct App {
     msg: Option<String>,    // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,             // network refreshes since start: every 8th also scans
+    parked: bool,           // minimized: the refresh timer is off until the window comes back
     pick: Option<Pick>,     // an open drop-down list of values
     arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
     layout: Vec<display::Mon>, // the displays as the picture shows them
@@ -230,7 +233,6 @@ struct Pick {
     t0: std::time::Instant,
 }
 
-const PICK_ROW: i32 = 36;
 const PICK_MAX: usize = 8;
 
 enum Prompt {
@@ -264,39 +266,38 @@ thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { st
 static BY_DATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The colours of the shared WinRust style (the topbar settings window picks it), derived once per paint: quiet surfaces a few
-/// percent lighter than the background, hairline separators, one accent.
+/// percent lighter than the background, hairline separators, one accent, and the palette's roles for the page tiles.
 struct Theme {
     bg: u32,
-    side: u32,
     card: u32,
     sep: u32,
     hover: u32,
     accent: u32,
+    on_accent: u32,
     fg: u32,
     dim: u32,
     off: u32,
-    square: bool,
 }
 
-use winrust_common::style::rgb;
+use winrust_common::theme::Tok::{self, Space1 as S1, Space2 as S2, Space3 as S3, Space4 as S4, Space5 as S5, Space6 as S6, Space7 as S7};
 
-/// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 11] = [
-    ("\u{E7F4}", rgb(10, 132, 255)),
-    ("\u{E767}", rgb(255, 55, 95)),
-    ("\u{E7E8}", rgb(48, 209, 88)),
-    ("\u{E774}", rgb(50, 173, 230)),
-    ("\u{E702}", rgb(0, 122, 255)),
-    ("\u{E71D}", rgb(255, 159, 10)),
-    ("\u{E895}", rgb(52, 199, 89)),
-    ("\u{E771}", rgb(191, 90, 242)),
-    ("\u{E8FD}", rgb(255, 159, 10)),
-    ("\u{E83D}", rgb(48, 176, 199)),
-    ("\u{E946}", rgb(142, 142, 147)),
-];
+/// The apps' sizes and tints.
+fn dims() -> winrust_common::theme::AppsDims {
+    winrust_common::theme::of(winrust_common::theme::Element::Apps).apps()
+}
 
-const ROW_H: i32 = 52;
-const ROWS_TOP: i32 = 84;
+/// A sum of steps of the spacing scale (DIP).
+fn steps(s: &[Tok]) -> i32 {
+    let l = winrust_common::theme::of(winrust_common::theme::Element::Apps);
+    s.iter().map(|&t| l.get(t)).sum::<f32>().round() as i32
+}
+
+fn row_h() -> i32 {
+    dims().card_row as i32
+}
+fn rows_top() -> i32 {
+    dims().cards_top as i32
+}
 const COL_MAX: i32 = 760;
 
 /// Desktop pixels <-> device pixels of the arrangement picture.
@@ -343,28 +344,32 @@ const EM_SETMARGINS: u32 = 0xD3;
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = caption::message(hwnd, msg, wp, lp) {
+            return r;
+        }
+        let lp = caption::content_lp(hwnd, msg, lp);
         if msg == winrust_common::style::msg() {
-            winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
-            frame(hwnd);
-            winrust_common::icons::apply(hwnd, 1);
+            winrust_common::icons::apply(hwnd, 1); // caption::message has read the style again
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
         match msg {
-            WM_PAINT => {
-                paint(hwnd);
+            WM_PAINT | WM_PRINTCLIENT => {
+                paint(hwnd, winrust_common::look::printed(msg, wp));
                 0
             }
             WM_ERASEBKGND => 1,
             WM_SIZE | WM_SETTINGCHANGE => {
+                if msg == WM_SIZE && wp != SIZE_MINIMIZED as usize && APP.with_borrow_mut(|a| std::mem::take(&mut a.parked)) {
+                    SendMessageW(hwnd, WM_TIMER, 2, 0); // back from the taskbar: refresh once and restart the timer
+                }
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
                 let search = GetDlgItem(hwnd, APP_SEARCH);
                 if ed != 0 || !search.is_null() {
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
+                    let rc = content_size(hwnd);
                     let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
-                    MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
+                    place_edit(hwnd, field, e);
                 }
                 InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
                 0
@@ -461,6 +466,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_TIMER if wp == 2 => {
+                if IsIconic(hwnd) != 0 {
+                    KillTimer(hwnd, 2);
+                    APP.with_borrow_mut(|a| a.parked = true);
+                    return 0;
+                }
                 let (page, n) = APP.with_borrow_mut(|a| {
                     a.ticks += 1;
                     (a.page, a.ticks)
@@ -548,20 +558,25 @@ fn main() {
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
-        let dpi = GetDpiForSystem() as i32;
-        let arg = std::env::args().nth(1).filter(|a| a != "ms-settings:");
+        let snapshot = winrust_common::bench::snapshot_dir();
+        let dpi = winrust_common::bench::scale().map_or(GetDpiForSystem() as i32, |s| (s * USER_DEFAULT_SCREEN_DPI as f32).round() as i32);
+        let arg = if snapshot.is_some() { None } else { std::env::args().nth(1).filter(|a| a != "ms-settings:") };
         let start = arg.as_deref().map_or(0, page_for);
-        let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
+        let (pg, lay) = if snapshot.is_some() { (bench::pages(), bench::layout()) } else { (pages(), display::layout()) }; // read before the borrow: COM calls inside can run the window procedure
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
+        winrust_common::look::load_fonts();
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(940 * dpi / 96, 620 * dpi / 96);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
-        frame(hwnd);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | if snapshot.is_some() { 0 } else { WS_VISIBLE } | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        caption::attach(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
+        if let Some(out) = snapshot {
+            return bench::shoot(hwnd, &out);
+        }
         wifi::watch(hwnd);
         if arg.is_some() {
             goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
@@ -616,7 +631,7 @@ mod tests {
             for width in [560, 720, 940, 1600] {
                 let cw = width * dpi / 96;
                 let (r, e) = search_rect(cw, dpi);
-                assert!(r.left > col(cw, dpi).0 && r.right <= cw && r.bottom < (ROWS_TOP - 8) * dpi / 96);
+                assert!(r.left > col(cw, dpi).0 && r.right <= cw && r.bottom < (rows_top() - 8) * dpi / 96);
                 assert!(r.left < e.left && e.left < e.right && e.right < r.right && r.top < e.top && e.bottom < r.bottom);
             }
         }
@@ -641,7 +656,7 @@ mod tests {
     #[test]
     fn short_pages_do_not_scroll_and_long_ones_stop_at_the_end() {
         assert_eq!(max_scroll(3, 620), 0);
-        assert_eq!(max_scroll(20, 620), ROWS_TOP + ROW_H * 20 + 24 - 620);
+        assert_eq!(max_scroll(20, 620), rows_top() + row_h() * 20 + 24 - 620);
     }
 
     #[test]
@@ -674,7 +689,7 @@ mod tests {
     fn names_and_pages() {
         assert_eq!(os_name("Windows 10 Pro", 26100), "Windows 11 Pro");
         assert_eq!(os_name("Windows 10 Pro", 19045), "Windows 10 Pro");
-        assert_eq!(gb(16 << 30), "16.0 GB");
+        assert_eq!(power::size(16 << 30), tf!("{} ГБ", "{} GB", fr: "{} Go", ja: "{} GB", pt: "{} GB", zh: "{} GB", if winrust_common::dot!() { "16.0" } else { "16,0" }));
         assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (10, 0, 0, 0));
         assert_eq!(page_for("ms-settings:windowsdefender"), SECURITY_PAGE);
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));

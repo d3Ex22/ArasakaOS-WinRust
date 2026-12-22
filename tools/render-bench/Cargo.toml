@@ -1,0 +1,17 @@
+[package]
+name = "render-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# ArasakaOS's render test bench: runs arasaka-shell --snapshot over the option matrix in sandboxes, checks the renders
+# and writes a gallery. A development tool, not part of the installer or its payload.
+[dependencies]
+winrust-common = { path = "../../common" }
+miniz_oxide = "0.9"
+crc32fast = "1.5"
+sha2 = "0.10"
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 //! Oxid's settings: a Liquid Glass dock for WinRust. Drawn with rust-glass over the user's wallpaper.
 //!
-//! Every change is written at once to %ProgramData%\WinRust (glass.txt, icon-size.txt and the accent in colors.txt);
-//! the bar re-reads those files every second and repaints, so the dock changes while the slider moves.
+//! Changes are written to %ProgramData%\WinRust (glass.txt, and the accent in look.txt) and the bars are told: a slider's
+//! value once it is let go, everything else at once.
 //!
 //!   oxid-settings --welcome             opens on the welcome page (the bar does this once, after a first install)
 //!   oxid-settings --shot <file.png>     draws the window into a picture instead of opening it (with --welcome: that page)
@@ -16,7 +16,7 @@ use winrust_common::style::{self as st, GlassCfg};
 
 mod welcome; // the first-run page
 
-/// The accent colours of macOS, as `colors.txt` writes them.
+/// The accent colours of macOS (RRGGBB).
 const ACCENTS: [(&str, &str, u32); 8] = [
     ("Синий", "Blue", 0x0A84FF),
     ("Фиолетовый", "Purple", 0xBF5AF2),
@@ -50,41 +50,30 @@ struct Glass {
     page: usize,
     /// The welcome page is up instead of the settings.
     welcome: bool,
+    /// A slider is held: its value is written once it is let go, not on every frame of the drag.
+    sliding: bool,
+    unsaved: bool,
 }
 
 fn hex(c: u32) -> Color {
     Color::hex(c)
 }
 
-fn colors_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("colors.txt"))
-}
+/// The accent in `st::COLOR_NAMES`.
+const ACCENT: usize = 4;
 
-/// The accent now in colors.txt, as an index into ACCENTS (blue when unset or another colour).
+/// The accent the user set, as an index into ACCENTS (blue when unset or another colour).
 fn read_accent() -> usize {
-    let t = colors_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    t.split(['\n', ';'])
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == "accent")
-        .and_then(|(_, v)| u32::from_str_radix(v.trim(), 16).ok())
-        .and_then(|v| ACCENTS.iter().position(|a| a.2 == v))
-        .unwrap_or(0)
+    st::custom_colors().and_then(|c| accent_index(c[ACCENT])).unwrap_or(0)
 }
 
-/// Writes the accent into colors.txt, keeping any other colour the user set there.
+fn accent_index(colorref: u32) -> Option<usize> {
+    ACCENTS.iter().position(|a| st::bgr(a.2) == colorref)
+}
+
+/// Sets the accent; blue, the first, is the palette's own.
 fn write_accent(i: usize) {
-    let Some(p) = colors_path() else { return };
-    let old = std::fs::read_to_string(&p).unwrap_or_default();
-    let mut lines: Vec<String> = old.lines().filter(|l| !l.trim_start().starts_with("accent=") && !l.trim().is_empty()).map(str::to_string).collect();
-    if i != 0 {
-        lines.push(format!("accent={:06X}", ACCENTS[i].2));
-    }
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    if lines.is_empty() {
-        let _ = std::fs::remove_file(p);
-    } else {
-        let _ = std::fs::write(p, lines.join("\n") + "\n");
-    }
+    let _ = st::set_custom_color(ACCENT, (i != 0).then(|| st::bgr(ACCENTS[i].2)));
 }
 
 /// The accents as a row of round swatches; a click picks one.
@@ -160,7 +149,14 @@ impl Glass {
             wall_size: (16.0, 9.0),
             page: 0,
             welcome: false,
+            sliding: false,
+            unsaved: false,
         }
+    }
+
+    /// Everything `save` writes to glass.txt.
+    fn glass(&self) -> (GlassCfg, f32, f32, usize, f32, usize, usize, usize, usize, usize) {
+        (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.search, self.fill, self.float)
     }
 
     fn save(&mut self) {
@@ -174,10 +170,7 @@ impl Glass {
         self.cfg.round = (self.round * 100.0).round() as u8;
         self.cfg.font = self.font as u8;
         self.cfg.icon = st::DOCK_ICONS[self.icon];
-        if let Some(p) = st::glass_file() {
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, st::glass_text(&self.cfg));
-        }
+        let _ = st::set_glass_cfg(&self.cfg);
     }
 
     /// Dark glass, as the settings (or Windows) have it.
@@ -299,18 +292,27 @@ impl App for Glass {
             None => ctx.background().gradient(screen.expand(64.0), 0.0, hex(0x2A7F8C), hex(0xD07A2C), vec2(0.5, 0.5)), // the ring's own teal and amber
         }
 
-        let before = (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float);
+        let (before, accent) = (self.glass(), self.accent);
         if self.welcome {
             self.welcome(ctx);
         } else {
             self.settings(ctx);
         }
-        if before != (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float) {
-            if before.7 != self.accent {
-                write_accent(self.accent);
-            }
+        if accent != self.accent {
+            write_accent(self.accent);
+        }
+        self.unsaved |= before != self.glass();
+        if self.unsaved && !self.sliding {
+            self.save();
+            self.unsaved = false;
+        }
+    }
+
+    fn close_requested(&mut self, _: &mut Context) -> bool {
+        if self.unsaved {
             self.save();
         }
+        true
     }
 }
 
@@ -329,7 +331,7 @@ impl Glass {
             ui.heading("Oxid");
             ui.secondary(t!("Liquid Glass для WinRust", "Liquid Glass for WinRust"));
             ui.space(14.0);
-            nav_list(ui, &mut self.page, &[(Icon::Drop, t!("Оформление", "Appearance")), (Icon::Grid, t!("Док", "Dock")), (Icon::Home, t!("Пуск и часы", "Start & Clock"))]);
+            nav_list(ui, &mut self.page, &[(Icon::Drop, t!("Оформление", "Appearance", fr: "Apparence")), (Icon::Grid, t!("Док", "Dock")), (Icon::Home, t!("Пуск и часы", "Start & Clock"))]);
             ui.space(10.0);
             if ui.link(t!("Приветствие", "Welcome page")).clicked() {
                 self.welcome = true;
@@ -342,6 +344,7 @@ impl Glass {
         let mut cfg = self.cfg;
         let (mut tint, mut clarity, mut appearance, mut round, mut font, mut icon, mut accent) = (self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent);
         let (mut search, mut fill, mut float) = (self.search, self.fill, self.float);
+        let mut sliding = false;
         // the apps to offer: the ones on the dock now, and the ones already chosen
         self.frame += 1;
         if self.frame % 90 == 1 {
@@ -365,15 +368,15 @@ impl Glass {
                         });
                         ui.separator();
                         SettingsRow::new(t!("Тема", "Appearance")).icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
-                            ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light"), t!("Тёмная", "Dark"), t!("Авто", "Auto")]).width(250.0));
+                            ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light", fr: "Clair"), t!("Тёмная", "Dark", fr: "Sombre"), t!("Авто", "Auto")]).width(250.0));
                         });
                         ui.separator();
                         SettingsRow::new(t!("Оттенок", "Tint")).icon(Icon::Layers, Color::INDIGO).show(ui, |ui| {
-                            ui.add(Slider::new(&mut tint, 0.0..=1.0).width(200.0));
+                            sliding |= ui.add(Slider::new(&mut tint, 0.0..=1.0).width(200.0)).held;
                         });
                         ui.separator();
                         SettingsRow::new(t!("Прозрачность", "Clarity")).icon(Icon::Eye, Color::BLUE).show(ui, |ui| {
-                            ui.add(Slider::new(&mut clarity, 0.0..=1.0).width(200.0));
+                            sliding |= ui.add(Slider::new(&mut clarity, 0.0..=1.0).width(200.0)).held;
                         });
                         if cfg.liquid {
                             ui.separator();
@@ -416,7 +419,7 @@ impl Glass {
                         ui.caption(t!("Часы и значки состояния подстраиваются под высоту дока. У значков остаётся отступ сверху и снизу, поэтому на небольшом доке они меньше.", "The clock and the status symbols follow the dock size. An icon keeps a little air above and below, so a small dock holds a smaller icon."));
                         ui.separator();
                         SettingsRow::new(t!("Скругление", "Roundness")).icon(Icon::Window, Color::PURPLE).show(ui, |ui| {
-                            ui.add(Slider::new(&mut round, 0.0..=1.0).width(200.0));
+                            sliding |= ui.add(Slider::new(&mut round, 0.0..=1.0).width(200.0)).held;
                         });
                     });
                     section(ui, t!("Развёрнутые окна", "Maximized apps"), |ui| {
@@ -465,7 +468,7 @@ impl Glass {
                 _ => {
                     section(ui, t!("Пуск", "Start"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new(t!("Быстрый доступ", "Quick access")).icon(Icon::Star, Color::YELLOW).show(ui, |ui| {
+                        SettingsRow::new(t!("Быстрый доступ", "Quick access", fr: "Accès rapide")).icon(Icon::Star, Color::YELLOW).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.favorites));
                         });
                         if cfg.favorites {
@@ -531,10 +534,11 @@ impl Glass {
             });
         });
         self.cfg = cfg;
+        self.sliding = sliding;
         (self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent) = (tint, clarity, appearance, round, font, icon, accent);
         (self.search, self.fill, self.float) = (search, fill, float);
         if apps != self.apps {
-            st::set_dock_apps(&apps);
+            let _ = st::set_dock_apps(&apps);
             self.apps = apps;
         }
 
@@ -570,4 +574,17 @@ fn main() -> Result<(), String> {
     }
     let options = Options { title: "Oxid".into(), size, min_size: (700.0, 540.0), title_bar_follows_theme: true, icon: logo().map(|(width, height, rgba)| rust_glass::WindowIcon { width, height, rgba }), ..Default::default() };
     run(options, app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accents_are_found_by_their_colorref() {
+        for (i, a) in ACCENTS.iter().enumerate() {
+            assert_eq!(accent_index(st::bgr(a.2)), Some(i));
+        }
+        assert_eq!(accent_index(st::rgb(1, 2, 3)), None);
+    }
 }

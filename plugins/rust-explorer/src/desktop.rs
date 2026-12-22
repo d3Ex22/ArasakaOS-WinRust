@@ -3,7 +3,6 @@
 
 use super::*;
 
-pub(super) static BIN_ASKING: AtomicBool = AtomicBool::new(false);
 thread_local! {
     pub(super) static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     pub(super) static DESK_FONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -12,16 +11,34 @@ thread_local! {
 
 pub(super) fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
 
-/// The desktop's 2 s timer: the bin icon turns empty / full when its contents change, whoever emptied or filled it.
-pub(super) fn follow_bin(list: HWND) {
-    if !BIN_ASKING.swap(true, Relaxed) {
-        std::thread::spawn(|| {
-            use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
-            let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
-            if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 { BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed); }
-            BIN_ASKING.store(false, Relaxed);
-        });
+/// The bin icon turns empty / full when the bin's contents change, whoever emptied or filled it: every drive's bin folder
+/// is watched, and the bin is counted only after a change.
+pub(super) fn watch_bin(hw: isize) {
+    fn count(hw: isize) {
+        use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+        let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
+        if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 { BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed); }
+        unsafe { PostMessageW(hw as HWND, WM_BINCHANGED, 0, 0) };
     }
+    std::thread::spawn(move || count(hw));
+    winrust_common::recycle::watch(move || count(hw));
+}
+
+/// The wallpaper can change without a WM_SETTINGCHANGE reaching the desktop: its registry key is watched instead of polled.
+pub(super) fn watch_wallpaper(hw: isize) {
+    use windows_sys::Win32::System::Registry::*;
+    std::thread::spawn(move || unsafe {
+        let mut key = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(r"Control Panel\Desktop").as_ptr(), 0, KEY_NOTIFY, &mut key) != 0 { return; }
+        while RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, ptr::null_mut(), 0) == 0 {
+            PostMessageW(hw as HWND, WM_WALLCHANGED, 0, 0);
+        }
+        RegCloseKey(key);
+    });
+}
+
+/// Shows the bin icon the watcher last counted.
+pub(super) fn follow_bin(list: HWND) {
     let now = BIN_FULL.load(Relaxed);
     if now == 0 || BIN_SHOWN.replace(now) == now { return; }
     let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));
@@ -59,7 +76,7 @@ pub(super) fn set_wallpaper(h: HWND, p: &Path) {
 }
 
 /// "Hide desktop icons" is a marker file, so it survives restarts.
-pub(super) fn icons_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\desktop-icons-hidden.txt") }
+pub(super) fn icons_marker() -> PathBuf { winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"WinRust\desktop-icons-hidden.txt") }
 
 pub(super) fn small_marker() -> PathBuf { icons_marker().with_file_name("small-icons") }
 
@@ -70,10 +87,25 @@ pub(super) fn desktop_scale_file() -> PathBuf { icons_marker().with_file_name("d
 /// The desktop sizes, smallest first: the "Desktop size" menu and Ctrl+wheel step through them.
 pub(super) const DESKTOP_SIZES: [u32; 4] = [75, 85, 100, 125];
 
+static DESK_SCALE: AtomicU32 = AtomicU32::new(0); // 0 = read the file again
+
 pub(super) fn desktop_scale() -> u32 {
-    fs::read_to_string(desktop_scale_file()).ok().and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|v| DESKTOP_SIZES.contains(v))
-        .unwrap_or(if small_marker().exists() { 75 } else { 100 })
+    match DESK_SCALE.load(Relaxed) {
+        0 => {
+            let s = fs::read_to_string(desktop_scale_file()).ok().and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|v| DESKTOP_SIZES.contains(v))
+                .unwrap_or(if small_marker().exists() { 75 } else { 100 });
+            DESK_SCALE.store(s, Relaxed);
+            s
+        }
+        s => s,
+    }
+}
+
+/// The settings, the screen or the bar changed: the scale is read again and the grid refitted.
+pub(super) fn refit_desktop(h: HWND) {
+    DESK_SCALE.store(0, Relaxed);
+    if set_desktop_spacing(ST.with_borrow(|st| st.list)) { reload(h); }
 }
 
 /// The next desktop size up or down from `size`, staying at the ends.
@@ -87,6 +119,7 @@ pub(super) fn set_desktop_scale(size: u32) {
     let k = desktop_scale_file();
     if let Some(parent) = k.parent() { let _ = fs::create_dir_all(parent); }
     let _ = fs::write(k, size.to_string());
+    DESK_SCALE.store(size, Relaxed);
     unsafe { apply_icon_size(ST.with_borrow(|st| st.list)) };
 }
 
@@ -200,7 +233,7 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         let cols = [
             (0usize, "\u{E8D2}", t!("По имени", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱")),
             (1, "\u{E787}", t!("По дате изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期")),
-            (2, "\u{E7C3}", t!("По типу", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型")),
+            (2, "\u{E7C3}", t!("По типу", "Type", fr: "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型")),
             (3, "\u{E9D9}", t!("По размеру", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小")),
         ];
         for (c, glyph, lbl) in cols { menu::item(sort, 20 + c, glyph, lbl, col == c); }

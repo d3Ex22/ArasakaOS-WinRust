@@ -1,6 +1,6 @@
 //! Тема, шрифты и примитивы рисования (GDI) в стиле диспетчера задач Windows 11.
 use std::ptr::null_mut;
-use winapi::shared::windef::{HBRUSH, HDC, HFONT, HGDIOBJ, POINT, RECT};
+use winapi::shared::windef::{HDC, HFONT, HGDIOBJ, POINT, RECT};
 use winapi::um::{wingdi::*, winuser::*};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -26,6 +26,7 @@ pub struct Theme {
     pub text: Rgb,
     pub dim: Rgb,      // приглушённый текст
     pub border: Rgb,
+    pub edge: Rgb,     // fields: the dock's plate edge
     pub sel: Rgb,      // выбранная строка
     pub hover: Rgb,
     pub accent: Rgb,
@@ -35,42 +36,57 @@ pub struct Theme {
     pub bad: Rgb,
 }
 
-pub fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            dark,
-            bg: Rgb(22, 22, 24),
-            nav: Rgb(28, 28, 31),
-            panel: Rgb(36, 36, 40),
-            text: Rgb(245, 245, 247),
-            dim: Rgb(142, 142, 147),
-            border: Rgb(46, 46, 50),
-            sel: Rgb(44, 44, 49),
-            hover: Rgb(33, 33, 37),
-            accent: Rgb(10, 132, 255),
-            heat0: Rgb(16, 34, 60),
-            heat1: Rgb(20, 98, 196),
-            warn: Rgb(255, 214, 10),
-            bad: Rgb(255, 69, 58),
-        }
-    } else {
-        Theme {
-            dark,
-            bg: Rgb(251, 251, 253),
-            nav: Rgb(242, 242, 247),
-            panel: Rgb(255, 255, 255),
-            text: Rgb(29, 29, 31),
-            dim: Rgb(110, 110, 115),
-            border: Rgb(229, 229, 234),
-            sel: Rgb(229, 229, 234),
-            hover: Rgb(238, 238, 242),
-            accent: Rgb(0, 113, 227),
-            heat0: Rgb(232, 241, 253),
-            heat1: Rgb(102, 166, 240),
-            warn: Rgb(178, 110, 0),
-            bad: Rgb(215, 0, 21),
-        }
+/// The WinRust style's palette (each style an Arasaka look).
+pub fn theme() -> Theme {
+    use winrust_common::style::{mix, pal, style};
+    let (p, look) = (pal(), apps());
+    let d = look.apps();
+    let c = |v: u32| Rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8);
+    Theme {
+        dark: !style().light(),
+        bg: c(p.bg),
+        nav: c(mix(p.bg, p.text, d.field)),
+        panel: c(mix(p.bg, p.text, look.hover())),
+        text: c(p.text),
+        dim: c(p.dim),
+        border: c(p.line),
+        edge: c(winrust_common::look::edge()),
+        sel: c(p.active),
+        hover: c(p.hover),
+        accent: c(p.accent),
+        heat0: c(p.bg),
+        heat1: c(mix(p.bg, p.accent, d.heat)),
+        warn: c(look.roles.warn),
+        bad: c(mix(p.accent, p.text, d.bad)),
     }
+}
+
+pub use winrust_common::theme::Tok::{Space1 as S1, Space2 as S2, Space3 as S3, Space4 as S4, Space5 as S5, Space6 as S6, Space7 as S7};
+use winrust_common::theme::{AppsDims, Element, Look, Tok};
+
+fn apps() -> Look {
+    winrust_common::theme::of(Element::Apps)
+}
+
+/// The apps' sizes and tints.
+pub fn dims() -> AppsDims {
+    apps().apps()
+}
+
+/// A sum of steps of the spacing scale (DIP).
+pub fn steps(s: &[Tok]) -> f64 {
+    let l = apps();
+    s.iter().map(|&t| l.get(t) as f64).sum()
+}
+
+/// A colour of the apps' palette.
+pub fn role(c: u32) -> Rgb {
+    Rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
+}
+
+/// The palette's roles, for what the palette has no slot for.
+pub fn roles() -> winrust_common::theme::Roles {
+    apps().roles
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,17 +147,19 @@ fn icon_face() -> &'static str {
 
 impl Fonts {
     pub fn new(s: f64) -> Fonts {
-        let p = |x: f64| (x * s).round() as i32;
+        let p = |x: f32| (x as f64 * s).round() as i32;
+        let (body, (head, weight)) = (winrust_common::look::ui_face(), winrust_common::look::head_face());
+        let d = dims();
         Fonts {
             f: [
-                mk(winrust_common::style::sans_face(), p(13.0), 400),
-                mk(winrust_common::style::sans_face(), p(12.0), 400),
-                mk(winrust_common::style::sans_face(), p(13.0), 600),
-                mk(winrust_common::style::sans_face(), p(22.0), 600),
-                mk(winrust_common::style::sans_face(), p(20.0), 400),
-                mk(winrust_common::style::sans_face(), p(30.0), 300),
-                mk(icon_face(), p(16.0), 400),
-                mk(icon_face(), p(13.0), 400),
+                mk(body, p(d.detail), FW_NORMAL),
+                mk(body, p(d.label), FW_NORMAL),
+                mk(head, p(d.detail), weight),
+                mk(head, p(d.title), weight),
+                mk(body, p(d.figure), FW_NORMAL),
+                mk(head, p(d.headline), weight),
+                mk(icon_face(), p(d.glyph), FW_NORMAL),
+                mk(icon_face(), p(d.detail), FW_NORMAL),
             ],
         }
     }
@@ -171,6 +189,11 @@ impl<'a> G<'a> {
         (v * self.s).round() as i32
     }
 
+    /// A sum of steps of the spacing scale, in pixels.
+    pub fn sp(&self, s: &[Tok]) -> i32 {
+        self.px(steps(s))
+    }
+
     pub fn fill(&self, r: R, c: Rgb) {
         unsafe {
             let b = CreateSolidBrush(c.c());
@@ -195,27 +218,22 @@ impl<'a> G<'a> {
         self.fill(R::new(x, y0, x + 1.max(self.px(1.0) / 2), y1), c)
     }
 
-    pub fn round(&self, r: R, radius: i32, fill: Option<Rgb>, border: Option<Rgb>) {
+    /// A control in the family's shape (cut, square or rounded), filled and / or edged.
+    pub fn round(&self, r: R, fill: Option<Rgb>, border: Option<Rgb>) {
+        let (k, rc) = (winrust_common::look::corner(winrust_common::theme::Cut::Control, r.h()), windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b });
         unsafe {
-            let brush: HBRUSH = match fill {
-                Some(c) => CreateSolidBrush(c.c()),
-                None => GetStockObject(NULL_BRUSH as i32) as HBRUSH,
-            };
-            let pen = match border {
-                Some(c) => CreatePen(PS_SOLID as i32, 1, c.c()),
-                None => GetStockObject(NULL_PEN as i32) as _,
-            };
-            let (ob, op) = (SelectObject(self.dc, brush as HGDIOBJ), SelectObject(self.dc, pen as HGDIOBJ));
-            RoundRect(self.dc, r.l, r.t, r.r + 1, r.b + 1, radius * 2, radius * 2);
-            SelectObject(self.dc, ob);
-            SelectObject(self.dc, op);
-            if fill.is_some() {
-                DeleteObject(brush as HGDIOBJ);
-            }
-            if border.is_some() {
-                DeleteObject(pen as HGDIOBJ);
+            match (fill, border) {
+                (f, Some(b)) => winrust_common::look::outline(self.dc as _, rc, b.c(), f.unwrap_or(self.th.bg).c(), k, 1),
+                (Some(f), None) => winrust_common::look::chamfer(self.dc as _, rc, f.c(), k),
+                (None, None) => {}
             }
         }
+    }
+
+    /// A chosen item over `under`, as the family marks it.
+    pub fn chosen(&self, r: R, under: Rgb) {
+        let rc = windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b };
+        unsafe { winrust_common::look::chosen(self.dc as _, rc, under.c(), winrust_common::look::corner(winrust_common::theme::Cut::Control, r.h()), true) };
     }
 
     /// Текст в прямоугольнике. `flags` — DT_*; по умолчанию слева, по центру по вертикали, с многоточием.
@@ -369,7 +387,7 @@ mod tests {
 
     #[test]
     fn heat_is_monotonic_and_clamped() {
-        let t = theme(true);
+        let t = theme();
         assert_eq!(heat(&t, 0.0, 50.0), t.heat0);
         assert_eq!(heat(&t, 500.0, 50.0), t.heat1);
         let (a, b) = (heat(&t, 5.0, 50.0), heat(&t, 25.0, 50.0));

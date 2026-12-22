@@ -12,9 +12,19 @@ fn same(a: &GUID, b: &GUID) -> bool {
 }
 
 pub fn size(bytes: u64) -> String {
+    const MB: f64 = (1u64 << 20) as f64;
     const GB: f64 = (1u64 << 30) as f64;
     let b = bytes as f64;
-    if b >= 1024.0 * GB { format!("{:.2} TB", b / (1024.0 * GB)) } else { format!("{:.1} GB", b / GB) }
+    let (v, digits) = if b >= 1024.0 * GB { (b / (1024.0 * GB), 2) } else if b >= GB { (b / GB, 1) } else { (b / MB, 1) };
+    let n = format!("{v:.digits$}");
+    let n = if winrust_common::dot!() { n } else { n.replace('.', ",") };
+    if b >= 1024.0 * GB {
+        tf!("{} ТБ", "{} TB", fr: "{} To", ja: "{} TB", pt: "{} TB", zh: "{} TB", n)
+    } else if b >= GB {
+        tf!("{} ГБ", "{} GB", fr: "{} Go", ja: "{} GB", pt: "{} GB", zh: "{} GB", n)
+    } else {
+        tf!("{} МБ", "{} MB", fr: "{} Mo", ja: "{} MB", pt: "{} MB", zh: "{} MB", n)
+    }
 }
 
 /// "73%, on battery" / "100%, plugged in" / "No battery".
@@ -137,8 +147,8 @@ pub fn timeout_text(t: Timeout) -> String {
 fn secs_text(s: u32) -> String {
     match s {
         0 => t!("Никогда", "Never", ja: "なし", pt: "Nunca", zh: "从不", es: "Nunca", de: "Nie", fr: "Jamais", tr: "Asla", tw: "永不").into(),
-        s if s < 3600 => tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} min", de: "{} Min.", tr: "{} dk", tw: "{} 分鐘", s / 60),
-        s => tf!("{} ч", "{} h", ja: "{} 時間", pt: "{} h", zh: "{} h", de: "{} Std.", tr: "{} sa", tw: "{} 小時", s / 3600),
+        s if s < 3600 => tf!("{} мин", "{} min", fr: "{} min", ja: "{} 分", pt: "{} min", zh: "{} min", de: "{} Min.", tr: "{} dk", tw: "{} 分鐘", s / 60),
+        s => tf!("{} ч", "{} h", fr: "{} h", ja: "{} 時間", pt: "{} h", zh: "{} h", de: "{} Std.", tr: "{} sa", tw: "{} 小時", s / 3600),
     }
 }
 
@@ -165,8 +175,10 @@ mod tests {
 
     #[test]
     fn sizes_read_in_gb_and_tb() {
-        assert_eq!(size(500 << 30), "500.0 GB");
-        assert_eq!(size(2 << 40), "2.00 TB");
+        // in the language of the machine: its decimal mark and its unit
+        let sep = if winrust_common::dot!() { "." } else { "," };
+        assert!(size(500 << 30).starts_with(&format!("500{sep}0 ")), "{}", size(500 << 30));
+        assert!(size(2 << 40).starts_with(&format!("2{sep}00 ")), "{}", size(2 << 40));
     }
 
     #[test]

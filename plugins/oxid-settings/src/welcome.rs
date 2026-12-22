@@ -71,7 +71,7 @@ impl Glass {
                 section(ui, t!("Внешний вид", "Look"), |ui| {
                     ui.spacing = 4.0;
                     SettingsRow::new(t!("Тема", "Appearance")).icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
-                        ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light"), t!("Тёмная", "Dark"), t!("Авто", "Auto")]).width(280.0));
+                        ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light", fr: "Clair"), t!("Тёмная", "Dark", fr: "Sombre"), t!("Авто", "Auto")]).width(280.0));
                     });
                     ui.caption(t!("Режим «Авто» следует светлой или тёмной теме Windows.", "Auto follows the light or dark mode of Windows."));
                     ui.separator();
@@ -79,7 +79,7 @@ impl Glass {
                 });
                 section(ui, t!("Док", "Dock"), |ui| {
                     ui.spacing = 4.0;
-                    SettingsRow::new(t!("Размер", "Size")).icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
+                    SettingsRow::new(t!("Размер", "Size", fr: "Taille")).icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
                         ui.add(Segmented::new(&mut size, &[t!("Маленький", "Small"), t!("Средний", "Medium"), t!("Большой", "Large")]).width(280.0));
                     });
                     ui.separator();

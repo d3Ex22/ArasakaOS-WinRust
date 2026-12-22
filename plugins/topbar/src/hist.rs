@@ -785,10 +785,10 @@ unsafe fn paint(hw: HWND) {
             // Right-column action buttons: Remove (×) on top, Pin on bottom (matching Win11 layout).
             let rem_hot = hover == Some(Hit::Remove(i));
             if rem_hot {
-                crate::fill(dc, rem_rc, crate::mix(bg_c, crate::BAD, 0.22), crate::sc(6));
+                crate::fill(dc, rem_rc, crate::mix(bg_c, crate::bad(), 0.22), crate::sc(6));
             }
             SelectObject(dc, f_glyph);
-            crate::text(dc, "\u{E711}", rem_rc, if rem_hot { crate::BAD } else { p.dim }, DT_CENTER);
+            crate::text(dc, "\u{E711}", rem_rc, if rem_hot { crate::bad() } else { p.dim }, DT_CENTER);
 
             let pin_hot = hover == Some(Hit::Pin(i));
             if entry.pinned {

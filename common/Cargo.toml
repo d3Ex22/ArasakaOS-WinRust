@@ -6,15 +6,23 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 miniz_oxide = "0.9"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 windows-core = { version = "0.62", optional = true }
-windows = { version = "0.62", optional = true, features = ["Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+# COM where raw vtables would be long: the app groups' shortcuts
+windows = { version = "0.62", features = ["Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem"] }
+# RustyFiles' settings.toml, merged without breaking its nested arrays
+toml = "1.2"
 
 [features]
-audio = ["dep:windows", "dep:windows-core"]
-radios = ["dep:windows", "dep:windows-core", "windows/Devices_Radios", "windows/Foundation_Collections"]
-apps = ["dep:windows", "dep:windows-core"]
+audio = ["dep:windows-core"]
+radios = ["dep:windows-core", "windows/Devices_Radios", "windows/Foundation_Collections"]
+apps = ["dep:windows-core"]
+# common's settings folders point to a temp folder: turned on by the tests of the crates that use them
+test-sandbox = []
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_Xps"] } # PrintWindow
 
 [lib]
 doctest = false # there are none, and not every toolchain ships rustdoc

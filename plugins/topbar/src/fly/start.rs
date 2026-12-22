@@ -648,10 +648,14 @@ pub(super) fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
 
+/// Also before every change: rs-launcher adds to the file too. One that cannot be read keeps what is loaded, or the
+/// next save would write it back from nothing.
 pub(super) fn pinned_load() {
-    let next = std::fs::read_to_string(pin_file())
-        .map(|s| crate::start_pins::PinLayout::parse_with_default(&s, default_group_name()))
-        .unwrap_or_default();
+    let next = match std::fs::read_to_string(pin_file()) {
+        Ok(s) => crate::start_pins::PinLayout::parse_with_default(&s, default_group_name()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(_) => return,
+    };
     let mut g = lock_pins();
     if *g != next {
         *g = next;
@@ -661,7 +665,7 @@ pub(super) fn pinned_load() {
 
 pub(super) fn save_pins(layout: &crate::start_pins::PinLayout) {
     PINNED_GEN.set(PINNED_GEN.get().wrapping_add(1));
-    let _ = std::fs::write(pin_file(), layout.serialize());
+    let _ = winrust_common::arasaka::write_whole(&pin_file(), &layout.serialize());
 }
 
 pub fn start_pinned(path: &str) -> bool {
@@ -694,6 +698,7 @@ pub(super) unsafe fn on_files(hw: HWND, hd: HDROP) {
 
 /// Adds the app to the Start panel unless it is already there (a drop on the Start button). true = it was added.
 pub fn start_pin(path: &str) -> bool {
+    pinned_load();
     let added = {
         let mut layout = lock_pins();
         let added = layout.pin(path);
@@ -710,6 +715,7 @@ pub fn start_pin(path: &str) -> bool {
 
 /// Adds the app to the Start panel, or removes it when it is already there.
 pub fn start_toggle(path: &str) {
+    pinned_load();
     let empty_now = {
         let mut layout = lock_pins();
         layout.toggle(path);

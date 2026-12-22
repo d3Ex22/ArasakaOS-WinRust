@@ -56,7 +56,7 @@ pub(crate) fn stick() -> bool {
 
 pub(crate) fn set_stick(on: bool) {
     STICK.store(on as u8, Relaxed);
-    let _ = std::fs::write(stick_file(), if on { "1" } else { "0" });
+    let _ = winrust_common::arasaka::write_whole(&stick_file(), if on { "1" } else { "0" });
 }
 
 /// Would the edge snap above take this drop (the pointer on a screen edge)?
@@ -129,7 +129,12 @@ pub(super) unsafe fn win_num(n: usize) {
 }
 
 pub(super) unsafe fn tile_windows() {
-    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
+    let mut wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).collect());
+    if wins.is_empty() {
+        // `--settings` under arasaka-shell: no bar buttons to take them from
+        EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM);
+    }
+    wins.retain(|&w| IsIconic(w) == 0);
     if wins.is_empty() {
         return;
     }

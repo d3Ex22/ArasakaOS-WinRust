@@ -68,20 +68,19 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
 
 pub(super) fn choose(id: u8, i: usize) {
     let res = match id {
-        0 => SIDES.get(i).copied().map_or(Ok(()), st::try_set_side),
-        1 => AUTOHIDES.get(i).copied().map_or(Ok(()), st::try_set_autohide_mode),
-        2 => st::try_set_bar_size(i as u8),
-        3 => ICON_SIZES.get(i).copied().map_or(Ok(()), st::try_set_icon_size),
-        4 => OPACITIES.get(i).copied().map_or(Ok(()), st::try_set_bar_opacity),
-        5 => st::try_set_align_left(i == 1),
-        6 => st::try_set_start_left(i == 1),
-        7 => winrust_common::icons::try_set_variant(i as u8),
+        0 => SIDES.get(i).copied().map_or(Ok(()), st::set_side),
+        1 => AUTOHIDES.get(i).copied().map_or(Ok(()), st::set_autohide_mode),
+        2 => st::set_bar_size(i as u8),
+        3 => ICON_SIZES.get(i).copied().map_or(Ok(()), st::set_icon_size),
+        4 => OPACITIES.get(i).copied().map_or(Ok(()), st::set_bar_opacity),
+        5 => st::set_align_left(i == 1),
+        6 => st::set_start_left(i == 1),
+        // the style setters tell the other windows themselves; the icon set is not a style setting
+        7 => winrust_common::icons::try_set_variant(i as u8).map(|()| st::broadcast()),
         _ => return,
     };
     if res.is_err() {
         write_denied_note();
-    } else {
-        st::broadcast();
     }
 }
 
@@ -94,7 +93,7 @@ pub(super) fn column(x: i32, left: i32, right: i32, n: usize) -> Option<usize> {
 pub(super) fn pick_style(x: i32, left: i32, right: i32, slot: u8) {
     let card = column(x, left, right, GALLERY_COLS).map(|c| slot as usize / 2 * GALLERY_COLS + c);
     if let Some(&s) = card.and_then(|i| ALL.get(i)) {
-        if st::try_set_style(s).is_err() {
+        if st::set_style(s).is_err() {
             write_denied_note();
         }
     }
@@ -104,7 +103,7 @@ pub(super) fn pick_style(x: i32, left: i32, right: i32, slot: u8) {
 pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     let Some(i) = column(x, left, right, SWATCHES) else { return };
-    if !st::is_writable("colors.txt") {
+    if !st::is_writable("look.txt") {
         write_denied_note();
         return;
     }
@@ -115,13 +114,13 @@ pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
     cc.rgbResult = shown()[i];
     cc.lpCustColors = own.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if unsafe { ChooseColorW(&mut cc) } != 0 && st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() {
+    if unsafe { ChooseColorW(&mut cc) } != 0 && st::set_custom_color(i, Some(cc.rgbResult)).is_err() {
         write_denied_note();
     }
 }
 
 pub(super) fn reset_colors() {
-    if st::try_reset_custom().is_err() {
+    if st::reset_custom().is_err() {
         write_denied_note();
     }
 }

@@ -609,10 +609,17 @@ pub(crate) fn reset_shown() {
 }
 
 pub(crate) fn toggle_shown(key: &str) {
-    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
+    let file = appdata_file("topbar-tray.txt");
+    let Ok(text) = winrust_common::arasaka::read_for_change(&file) else { return };
+    let mut cur: Vec<String> = if text.is_empty() {
+        SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()))
+    } else {
+        text.lines().map(str::to_string).collect()
+    };
     flip_shown(&mut cur, key);
-    let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
-    SHOWN.set(Some(cur));
+    if winrust_common::arasaka::write_whole(&file, &cur.join("\n")).is_ok() {
+        SHOWN.set(Some(cur));
+    }
 }
 
 #[cfg(test)]

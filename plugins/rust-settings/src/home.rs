@@ -1,4 +1,4 @@
-//! rust-settings: the home grid of pages, the page icons (little cubes that break and glue back) and the animations.
+//! rust-settings: the home grid of pages, the page glyphs (they break and glue back) and the animations.
 //! Values move towards their targets once per painted frame; `paint` asks for the next one while something still moves.
 
 use super::*;
@@ -6,7 +6,7 @@ use crate::glyphs::{GLYPHS, Seg};
 use std::{collections::HashMap, time::Instant};
 use windows_sys::Win32::Graphics::GdiPlus::*;
 
-const BREAK: f32 = 0.65; // seconds the cube of a tile takes to break apart as its page opens
+const BREAK: f32 = 0.65; // seconds the glyph of a tile takes to break apart as its page opens
 const GLUE: f32 = 0.55; // and to come together again on the way back
 const STAGGER: f32 = 0.035;
 
@@ -15,7 +15,7 @@ pub(super) struct Fx {
     frame: Option<Instant>,
     /// When the view on screen appeared (None until its first paint, so a slow start does not eat the animation).
     shown: Option<Instant>,
-    /// The page whose cube is breaking (true: it opens) or being glued back (false: home again).
+    /// The page whose glyph is breaking (true: it opens) or being glued back (false: home again).
     morph: Option<(Instant, usize, bool)>,
     morph_start: bool,
     tiles: [f32; 11],   // hover / focus, 0..1
@@ -77,7 +77,7 @@ impl Fx {
         self.moving |= n != target;
         n
     }
-    /// A new view appears; with `morph` the cube of a tile breaks apart or comes together.
+    /// A new view appears; with `morph` the glyph of a tile breaks apart or comes together.
     pub(super) fn enter(&mut self, morph: Option<(usize, bool)>) {
         self.shown = None;
         self.morph = morph.map(|(i, opening)| (Instant::now(), i, opening));
@@ -223,18 +223,6 @@ unsafe fn fill(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
     }
 }
 
-/// A top-to-bottom gradient over `y0..y1`.
-unsafe fn shade(g: *mut GpGraphics, path: *mut GpPath, y0: f32, y1: f32, top: u32, bottom: u32) {
-    unsafe {
-        let mut br = null_mut();
-        let (a, b) = (PointF { X: 0.0, Y: y0 }, PointF { X: 0.0, Y: y1 });
-        if GdipCreateLineBrush(&a, &b, top, bottom, WrapModeTileFlipXY, &mut br) == Ok {
-            GdipFillPath(g, br as *mut GpBrush, path);
-            GdipDeleteBrush(br as *mut GpBrush);
-        }
-    }
-}
-
 unsafe fn glyph_path(segs: &[Seg], x: f32, y: f32, k: f32) -> *mut GpPath {
     unsafe {
         let mut path = null_mut();
@@ -290,33 +278,6 @@ unsafe fn glyph(g: *mut GpGraphics, i: usize, x: f32, y: f32, k: f32, ink: u32, 
     }
 }
 
-/// A raised cube face: two darker slabs under it give the thickness; `press` pushes the face down into them.
-unsafe fn cube(g: *mut GpGraphics, i: usize, x: f32, y: f32, s: f32, alpha: f32, press: f32) {
-    unsafe {
-        let tile = ICONS.get(i).map_or(0x808080, |t| t.1);
-        let u = s / 48.0;
-        let slab = |x0: f32, y0: f32, color: u32| {
-            let p = rounded(x + x0 * u, y + y0 * u, 40.0 * u, 38.0 * u, 20.0 * u);
-            fill(g, p, argb(color, alpha));
-            p
-        };
-        GdipDeletePath(slab(5.0, 9.0, mix(tile, 0, 0.45)));
-        GdipDeletePath(slab(3.0 + press, 5.0 + 2.0 * press, mix(tile, 0, 0.25)));
-        let (fx, fy) = (2.0 + 2.5 * press, 1.0 + 5.0 * press);
-        let face = slab(fx, fy, tile);
-        shade(g, face, y, y + s, argb(0xFFFFFF, 0.14 * alpha), argb(0, 0.08 * alpha));
-        let mut pen = null_mut();
-        GdipCreatePen1(argb(mix(tile, 0xFF_FFFF, 0.45), alpha), u.max(1.0), UnitPixel, &mut pen);
-        GdipDrawPath(g, pen, face);
-        GdipDeletePen(pen);
-        GdipDeletePath(face);
-        let k = u * 1.1;
-        let white = argb(0xFF_FFFF, alpha);
-        let cut = GLYPHS.get(i).is_some_and(|gl| gl.cut);
-        glyph(g, i, x + (fx + 20.0) * u - 12.0 * k, y + (fy + 19.0) * u - 12.0 * k, k, white, if cut { argb(tile, alpha) } else { white });
-    }
-}
-
 unsafe fn canvas(dc: HDC) -> Option<*mut GpGraphics> {
     unsafe {
         let mut g = null_mut();
@@ -329,26 +290,28 @@ unsafe fn canvas(dc: HDC) -> Option<*mut GpGraphics> {
     }
 }
 
-/// The icon of page `i`, `s` px wide around (cx, cy): a small cube; square styles get the bare glyph in `mono`.
-pub(super) unsafe fn icon(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, alpha: f32, press: f32, mono: Option<u32>) {
+/// The strokes of glyph `i`: in `ink`, or in `under` (what the glyph lies on) when they are cut into its body.
+fn lines(i: usize, ink: u32, under: u32, alpha: f32) -> u32 {
+    argb(if GLYPHS.get(i).is_some_and(|gl| gl.cut) { under } else { ink }, alpha)
+}
+
+/// The icon of page `i`, `s` px wide around (cx, cy): its glyph in `ink` over `under`.
+pub(super) unsafe fn icon(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, alpha: f32, ink: u32, under: u32) {
     unsafe {
         let Some(g) = canvas(dc) else { return };
-        if let Some(ink) = mono {
-            let k = s * 0.62 / 24.0;
-            let c = argb(ink, alpha);
-            glyph(g, i, cx - 12.0 * k, cy - 12.0 * k, k, c, c);
-        } else {
-            cube(g, i, cx - s / 2.0, cy - s / 2.0, s, alpha, press);
-        }
+        let k = s * 0.62 / 24.0;
+        glyph(g, i, cx - 12.0 * k, cy - 12.0 * k, k, argb(ink, alpha), lines(i, ink, under, alpha));
         GdipDeleteGraphics(g);
     }
 }
 
-/// The cube of page `i` in nine uneven pieces, `apart` 0 (whole) .. 1 (flown off and faded).
-pub(super) unsafe fn shatter(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, apart: f32) {
+/// The glyph of page `i` in `ink`, in nine uneven pieces, `apart` 0 (whole) .. 1 (flown off and faded).
+pub(super) unsafe fn shatter(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, apart: f32, ink: u32, under: u32) {
     unsafe {
         let Some(g) = canvas(dc) else { return };
         let (x, y) = (cx - s / 2.0, cy - s / 2.0);
+        let (k, alpha) = (s * 0.62 / 24.0, 1.0 - apart * apart * apart);
+        let (c, l) = (argb(ink, alpha), lines(i, ink, under, alpha));
         // the same crooked 3x3 grid every time, so the pieces glue back exactly
         let corner = |a: usize, b: usize| {
             let wobble = |k: usize| if k == 0 || k == 3 { 0.0 } else { ((a * 37 + b * 61 + i * 13) % 11) as f32 / 11.0 * 0.18 - 0.09 };
@@ -372,7 +335,7 @@ pub(super) unsafe fn shatter(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, apart:
             GdipCreatePath(FillModeAlternate, &mut clip);
             GdipAddPathPolygon(clip, q.as_ptr(), 4);
             GdipSetClipPath(g, clip, CombineModeReplace);
-            cube(g, i, x, y, s, 1.0 - apart * apart * apart, 0.0);
+            glyph(g, i, cx - 12.0 * k, cy - 12.0 * k, k, c, l);
             GdipDeletePath(clip);
         }
         GdipDeleteGraphics(g);

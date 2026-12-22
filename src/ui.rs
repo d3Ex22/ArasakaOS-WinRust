@@ -133,9 +133,9 @@ const MODE_CARDS: [usize; 2] = [ID_RECOMMENDED, ID_CUSTOM];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
 
-pub(crate) const HEAD: u32 = rgb(16, 16, 16); // header and title bar
-const SIDE: u32 = rgb(24, 24, 24); // the step list
-const ON_ACCENT: u32 = rgb(12, 12, 12); // text and ticks on the accent colour
+pub(crate) const HEAD: u32 = rgb(10, 10, 12); // header and title bar
+const SIDE: u32 = rgb(18, 18, 21); // the step list
+const ON_ACCENT: u32 = rgb(245, 240, 232); // text and ticks on the accent colour
 
 thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 options, 1 components, 2 working, 3 done
@@ -539,7 +539,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         1 => {
             let upd = UPD_ONLY.get();
             if upd {
-                title(&ui, t!("Обновление", "Update", ja: "更新", pt: "Atualização", zh: "更新"), t!("Отмеченное обновится из этой версии установщика. Настройки сохраняются.", "The ticked components are updated from this installer. Settings are kept.", ja: "チェックしたものをこのインストーラーから更新します。設定は保持されます。", pt: "Os marcados são atualizados a partir deste instalador. As configurações são mantidas.", zh: "勾选的组件将用此安装程序更新，设置会保留。"));
+                title(&ui, t!("Обновление", "Update", fr: "Mettre à jour", ja: "更新", pt: "Atualização", zh: "更新"), t!("Отмеченное обновится из этой версии установщика. Настройки сохраняются.", "The ticked components are updated from this installer. Settings are kept.", ja: "チェックしたものをこのインストーラーから更新します。設定は保持されます。", pt: "Os marcados são atualizados a partir deste instalador. As configurações são mantidas.", zh: "勾选的组件将用此安装程序更新，设置会保留。"));
             } else {
                 title(&ui, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Instalação personalizada", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que deve ficar instalado. Desmarcar um componente instalado o remove.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
             }
@@ -1081,7 +1081,7 @@ thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }
 thread_local! { static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
 const LANG_ANIM_MS: f32 = 160.0;
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
-const LANGS: [i18n::Lang; 12] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Es, i18n::Lang::De, i18n::Lang::Fr, i18n::Lang::Tr, i18n::Lang::ZhTw, i18n::Lang::Ko];
+const LANGS: [i18n::Lang; 12] = i18n::Lang::ALL;
 
 unsafe fn lang_scale() -> f32 {
     let dc = GetDC(null_mut());

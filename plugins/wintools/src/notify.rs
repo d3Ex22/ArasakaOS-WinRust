@@ -171,7 +171,7 @@ fn paint_card(dc: HDC, r: RECT, c: &Card) {
         let ink = draw::on(p.accent);
         let fill = if c.hot == Hot::Button { anim::mix(p.accent, ink, 0.14) } else { p.accent };
         draw::round(dc, &b, px(10), fill, None);
-        draw::text(dc, t!("Открыть", "Open"), b, ink, &Font::new("Segoe UI", 10, 600), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw::text(dc, t!("Открыть", "Open", fr: "Ouvrir"), b, ink, &Font::new("Segoe UI", 10, 600), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     // the time left, shrinking; it waits while the pointer is over the card
     let bar = RECT { top: r.bottom - px(3), ..r };
@@ -364,10 +364,10 @@ pub enum Entry {
 /// "2026-12-14" -> Today / Yesterday / 14.12.2026.
 pub fn date_label(date: &str, today: &str, yesterday: &str) -> String {
     if date == today {
-        return t!("Сегодня", "Today").into();
+        return t!("Сегодня", "Today", fr: "Aujourd'hui").into();
     }
     if date == yesterday {
-        return t!("Вчера", "Yesterday").into();
+        return t!("Вчера", "Yesterday", fr: "Hier").into();
     }
     let mut f = date.split('-');
     match (f.next(), f.next(), f.next()) {

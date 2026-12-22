@@ -1,0 +1,12 @@
+[package]
+name = "arasaka-inject"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+arasaka-winfx = { path = "../winfx" }
+windows-sys = { version = "0.61.2", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Etw", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

@@ -187,6 +187,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "arasaka-inject"
+version = "0.1.0"
+dependencies = [
+ "arasaka-winfx",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "arasaka-shell"
+version = "0.1.0"
+dependencies = [
+ "arasaka-ui",
+ "arasaka-winfx",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+ "winrust-common",
+]
+
+[[package]]
+name = "arasaka-ui"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-numerics",
+ "winrust-common",
+]
+
+[[package]]
+name = "arasaka-winfx"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "arasaka-winmod"
+version = "0.1.0"
+dependencies = [
+ "arasaka-winfx",
+ "windows",
+ "windows-numerics",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2364,6 +2410,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "render-bench"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.9.1",
+ "sha2",
+ "winrust-common",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2375,6 +2431,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "windows-sys 0.61.2",
+ "winrust-common",
 ]
 
 [[package]]
@@ -3030,8 +3087,10 @@ name = "topbar"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "image-webp",
  "rust-glass",
+ "sha2",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -3840,6 +3899,7 @@ name = "winrust-common"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.9.1",
+ "toml",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",

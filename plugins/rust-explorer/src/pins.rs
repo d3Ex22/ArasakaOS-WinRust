@@ -1,29 +1,32 @@
 //! Rust Explorer's ordered Quick access list, independent of the Windows Shell's pins.
-use std::{env, fs, io::{self, Write}, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::OnceLock};
+use std::{fs, io::{self, Write}, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::OnceLock};
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
 use windows_sys::Win32::{Foundation::*, Globalization::{CSTR_EQUAL, CompareStringOrdinal}, System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject}, UI::WindowsAndMessaging::RegisterWindowMessageW};
 use winrust_common::t;
 
 const HEADER: &str = "# WinRust Quick access v1";
 
-pub struct KnownFolder { pub path: PathBuf, pub label: &'static str, pub glyph: &'static str }
+pub struct KnownFolder { pub path: PathBuf, pub label: String, pub glyph: &'static str }
 
 pub fn known_folders() -> Vec<KnownFolder> {
+    // in Windows' own language, its own names; otherwise ours
+    let windows_names = !winrust_common::bench::on() && winrust_common::windows_speaks_ours();
     [
         (&FOLDERID_Desktop, t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de Trabalho", zh: "桌面", es: "Escritorio", fr: "Bureau", tr: "Masaüstü", tw: "桌面", ko: "바탕 화면"), "\u{E7F4}"),
         (&FOLDERID_Downloads, t!("Загрузки", "Downloads", ja: "ダウンロード", pt: "Downloads", zh: "下载", es: "Descargas", fr: "Téléchargements", tr: "İndirilenler", tw: "下載", ko: "다운로드"), "\u{E896}"),
-        (&FOLDERID_Documents, t!("Документы", "Documents", ja: "ドキュメント", pt: "Documentos", zh: "文档", es: "Documentos", de: "Dokumente", tr: "Belgeler", tw: "文件", ko: "문서"), "\u{E8A5}"),
+        (&FOLDERID_Documents, t!("Документы", "Documents", fr: "Documents", ja: "ドキュメント", pt: "Documentos", zh: "文档", es: "Documentos", de: "Dokumente", tr: "Belgeler", tw: "文件", ko: "문서"), "\u{E8A5}"),
         (&FOLDERID_Pictures, t!("Изображения", "Pictures", ja: "ピクチャ", pt: "Imagens", zh: "图片", es: "Imágenes", de: "Bilder", fr: "Images", tr: "Resimler", tw: "圖片", ko: "사진"), "\u{E91B}"),
         (&FOLDERID_Music, t!("Музыка", "Music", ja: "ミュージック", pt: "Música", zh: "音乐", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"), "\u{E8D6}"),
         (&FOLDERID_Videos, t!("Видео", "Videos", ja: "ビデオ", pt: "Vídeos", zh: "视频", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상"), "\u{E714}"),
     ].into_iter().filter_map(|(id, label, glyph)| {
         let path = crate::sh::known_dir(id).and_then(|p| normalize(&p))?;
+        let label = windows_names.then(|| crate::sh::known_name(id)).flatten().unwrap_or_else(|| label.into());
         path.is_dir().then_some(KnownFolder { path, label, glyph })
     }).collect()
 }
 
 fn file() -> io::Result<PathBuf> {
-    env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"WinRust\rust-explorer-pins.txt"))
+    winrust_common::env_dir("APPDATA").map(|a| a.join(r"WinRust\rust-explorer-pins.txt"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not available"))
 }
 
@@ -180,8 +183,8 @@ mod tests {
     use super::*;
 
     fn folders() -> [KnownFolder; 2] {
-        [KnownFolder { path: r"C:\Users\ex\Desktop".into(), label: "Desktop", glyph: "" },
-            KnownFolder { path: r"D:\My Pictures".into(), label: "Pictures", glyph: "" }]
+        [KnownFolder { path: r"C:\Users\ex\Desktop".into(), label: "Desktop".into(), glyph: "" },
+            KnownFolder { path: r"D:\My Pictures".into(), label: "Pictures".into(), glyph: "" }]
     }
 
     #[test]

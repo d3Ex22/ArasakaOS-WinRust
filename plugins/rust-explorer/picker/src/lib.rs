@@ -132,11 +132,11 @@ unsafe fn controls(h: HWND,v:&View, filters:&[(&str,&str)]) -> bool {
     let query = add(QUERY,"EDIT","",edit);
     SendMessageW(query,EM_SETCUEBANNER,1,w(search).as_ptr() as _);
     for (i,label) in [
-        t!("Главная","Home",ja:"ホーム",pt:"Início",zh:"主页"),
-        t!("Рабочий стол","Desktop",ja:"デスクトップ",pt:"Área de trabalho",zh:"桌面"),
-        t!("Загрузки","Downloads",ja:"ダウンロード",pt:"Downloads",zh:"下载"),
-        t!("Документы","Documents",ja:"ドキュメント",pt:"Documentos",zh:"文档"),
-        t!("Изображения","Pictures",ja:"画像",pt:"Imagens",zh:"图片"),
+        t!("Главная","Home", fr: "Accueil",ja:"ホーム",pt:"Início",zh:"主页"),
+        t!("Рабочий стол","Desktop", fr: "Bureau",ja:"デスクトップ",pt:"Área de trabalho",zh:"桌面"),
+        t!("Загрузки","Downloads", fr: "Téléchargements",ja:"ダウンロード",pt:"Downloads",zh:"下载"),
+        t!("Документы","Documents", fr: "Documents",ja:"ドキュメント",pt:"Documentos",zh:"文档"),
+        t!("Изображения","Pictures", fr: "Images",ja:"画像",pt:"Imagens",zh:"图片"),
     ].into_iter().enumerate() { add(PLACE+i as i32,"BUTTON",label,button); }
     let list=add(LIST,"LISTBOX","",WS_TABSTOP|WS_VSCROLL|WS_BORDER|(LBS_NODATA|LBS_OWNERDRAWFIXED|LBS_NOINTEGRALHEIGHT|LBS_NOTIFY) as u32);
     SendMessageW(list,LB_SETITEMHEIGHT,0,v.px(30) as _);
@@ -146,7 +146,7 @@ unsafe fn controls(h: HWND,v:&View, filters:&[(&str,&str)]) -> bool {
     let types=add(TYPES,"COMBOBOX","",WS_VSCROLL|WS_TABSTOP|CBS_DROPDOWNLIST as u32);
     for &(label,_) in filters { SendMessageW(types,CB_ADDSTRING,0,w(label).as_ptr() as _); }
     SendMessageW(types,CB_SETCURSEL,0,0);
-    add(IDOK,"BUTTON",t!("Открыть","Open",ja:"開く",pt:"Abrir",zh:"打开"),button);
+    add(IDOK,"BUTTON",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开"),button);
     add(IDCANCEL,"BUTTON",t!("Отмена","Cancel",ja:"キャンセル",pt:"Cancelar",zh:"取消"),button);
     add(NATIVE,"BUTTON",t!("Диалог Windows","Windows dialog",ja:"Windows ダイアログ",pt:"Diálogo do Windows",zh:"Windows 对话框"),button);
     for id in [NAME,QUERY,LOCATION] {
@@ -383,7 +383,7 @@ pub fn open(owner: HWND, folder: Option<&Path>, spec: &str, external: bool) -> C
         let dpi=owner_dpi(owner);
         let width=(860*dpi/96).min(r.right-r.left);
         let height=(570*dpi/96).min(r.bottom-r.top);
-        let title=format!("{}  ·  WinRust Explorer",t!("Открыть","Open",ja:"開く",pt:"Abrir",zh:"打开"));
+        let title=format!("{}  ·  WinRust Explorer",t!("Открыть","Open", fr: "Ouvrir",ja:"開く",pt:"Abrir",zh:"打开"));
         // Cross-process ownership attaches the input queues. Keep the host free
         // to process its hide request and its own validation messages.
         let (parent,host)=if external { (null_mut(),owner) } else { (owner,null_mut()) };

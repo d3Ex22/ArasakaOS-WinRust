@@ -166,6 +166,13 @@ pub(crate) unsafe fn run_box() {
     PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
 }
 
+/// Win+E: RustyFiles' home when it is the chosen file manager, else This PC in the replacement or Explorer.
+fn open_files() {
+    if !winrust_common::rustyfiles::open_home() {
+        unsafe { open(&wide(winrust_common::THIS_PC)) };
+    }
+}
+
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
 pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
@@ -318,7 +325,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
                     keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
                     match k.vkCode {
-                        0x45 => { std::thread::spawn(|| unsafe { open(&wide(winrust_common::THIS_PC)); }); }
+                        0x45 => { std::thread::spawn(open_files); }
                         0x44 => { std::thread::spawn(winrust_common::desktop::toggle); }
                         _ => { std::thread::spawn(|| winrust_common::settings::open("ms-settings:")); }
                     }

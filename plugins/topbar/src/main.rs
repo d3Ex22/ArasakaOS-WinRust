@@ -42,6 +42,7 @@ mod snip; // which capture hotkey the bar owns (pure: host-tested)
 mod shotcfg; // screenshot settings, names, upload arguments (pure: host-tested)
 mod shot;
 mod lang;
+mod icon_install;
 mod settings;
 mod shared; // the look files other programs may write
 mod second; // a bar on every other monitor
@@ -154,9 +155,7 @@ mod floating_bar_tests {
     }
 }
 
-const GOOD: u32 = winrust_common::style::GOOD;
-const BAD: u32 = winrust_common::style::BAD;
-const WARN: u32 = winrust_common::style::WARN;
+use winrust_common::style::{bad, good, warn};
 const CALLBACK: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -265,8 +264,8 @@ struct Cds {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, GroupClick, NoDragSnap, TrayIconPx, GpuWidget, RecycleBin, NoLang, NoStartPins, NoIconContrast, Spacing }
-pub(crate) const OPTS: [(Opt, &str); 50] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, GroupClick, NoDragSnap, TrayIconPx, GpuWidget, RecycleBin, NoLang, NoStartPins, NoIconContrast, Spacing, GameWinOff, ElevatedKeys, FilesOurs }
+pub(crate) const OPTS: [(Opt, &str); 53] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -317,6 +316,9 @@ pub(crate) const OPTS: [(Opt, &str); 50] = [
     (Opt::NoStartPins, "topbar-no-start-pins.txt"), // 1: hide the classic Start pinned section
     (Opt::NoIconContrast, "topbar-no-icon-contrast.txt"), // 1: draw icons with their own colours, no contrast correction (#533)
     (Opt::Spacing, "topbar-spacing.txt"), // room around the app icons: an index into SPACING_AIR
+    (Opt::GameWinOff, "topbar-game-win-off.txt"), // 1: the Windows key does not open Start in a fullscreen game (arasaka-shell)
+    (Opt::ElevatedKeys, "topbar-elevated-keys.txt"), // 1: arasaka-shell's administrator helper catches the keys of elevated games
+    (Opt::FilesOurs, winrust_common::rustyfiles::CHOICE),
 ];
 
 thread_local! {
@@ -1259,13 +1261,51 @@ fn main() {
             }
             return;
         }
+        // `topbar --settings`: the settings window alone, for a shell of its own (arasaka-shell) in place of the bar
+        if std::env::args().any(|a| a == "--settings") {
+            let bench = settings::bench::ask();
+            if bench.is_none() && settings::front() {
+                return;
+            }
+            SetProcessDPIAware();
+            let dc = GetDC(null_mut());
+            let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+            SCALE.set(s);
+            SCALE_BITS.store(s.to_bits(), Relaxed);
+            ReleaseDC(null_mut(), dc);
+            winrust_common::style::load_private_fonts();
+            winrust_common::look::load_fonts();
+            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+            fly::init(GetModuleHandleW(null()));
+            match &bench {
+                Some(b) if let Some(dir) = &b.dir => {
+                    // the same pixels on every machine
+                    SCALE.set(1.0);
+                    SCALE_BITS.store(1.0f32.to_bits(), Relaxed);
+                    return settings::bench::shoot(b, dir);
+                }
+                Some(b) => {
+                    settings::bar_settings();
+                    settings::bench::show(b);
+                }
+                None => settings::bar_settings(),
+            }
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
         // Atomic single-instance guard (FindWindow alone raced when two launchers started us at once); the handle lives until exit.
         let m = windows_sys::Win32::System::Threading::CreateMutexW(null(), 0, wide("Local\\topbar-single").as_ptr());
         if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS || !FindWindowW(wide("topbar").as_ptr(), null()).is_null() {
             return; // already running
         }
         // our Shell_TrayWnd up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
-        winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
+        winrust_common::settings::wait_for_explorer(winrust_common::settings::EXPLORER_WAIT);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
         // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
@@ -1461,10 +1501,10 @@ mod tests {
                 task_icon(dc, null_mut(), 8, 8, size, false, &[]);
                 assert_eq!(GetPixel(dc, x, y), 0);
                 task_icon(dc, null_mut(), 8, 8, size, true, &[]);
-                assert_eq!(GetPixel(dc, x, y), BAD);
+                assert_eq!(GetPixel(dc, x, y), bad());
                 assert_eq!(GetPixel(dc, 8 + size / 2, 8 + size / 2), 0);
                 // At 64px and 100% scale the three pixels outside the icon are the rim.
-                let edge = if size == 64 && scale == 1.0 { pal().bg } else { BAD };
+                let edge = if size == 64 && scale == 1.0 { pal().bg } else { bad() };
                 assert_eq!(GetPixel(dc, 8 + size, y), edge);
                 assert_eq!(GetPixel(dc, x, 7), edge);
                 assert_eq!(GetPixel(dc, 8 + size + shift, y), 0);

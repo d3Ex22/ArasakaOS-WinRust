@@ -1,7 +1,7 @@
 //! WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it
 //! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{fill, font, pal, sc, text, ui_face};
+use crate::ui::{dims, dp, fill, font, off, pal, sc, text, ui_face};
 use std::{cell::{Cell, RefCell}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
@@ -299,8 +299,8 @@ unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> i32 {
 }
 
 /// The dark theme frames a menu with a thin rectangle and square corners, and the theme paints it, so the only way to be
-/// rid of it is to take those pixels off the window: a round rectangle two pixels in, which swallows the frame and
-/// leaves the corners round. DWM also gets told the window has no border, in case the frame is its own.
+/// rid of it is to take those pixels off the window: the windows' own outline two pixels in, which swallows the frame.
+/// DWM also gets told the window has no border, in case the frame is its own.
 /// `DRAWITEMSTRUCT::hwndItem` holds the menu's `HMENU`, not a window, which is why the popups are looked up by class:
 /// every menu, submenus included, is a `#32768` window of this thread.
 unsafe fn shape() {
@@ -316,8 +316,7 @@ unsafe fn shape() {
         if w < 8 || h < 8 { continue }
         if SHAPED.with(|c| c.get()).iter().any(|s| s.hwnd == hwnd as usize && s.w == w && s.h == h) { continue }
         DwmSetWindowAttribute(hwnd, BORDER_COLOR, &COLOR_NONE as *const _ as *const _, size_of::<u32>() as u32);
-        let d = sc(16); // the corner diameter Windows 11 gives its own menus
-        let rgn = CreateRoundRectRgn(2, 2, w - 1, h - 1, d, d);
+        let rgn = winrust_common::caption::popup_region(RECT { left: 2, top: 2, right: w - 1, bottom: h - 1 });
         SetWindowRgn(hwnd, rgn, TRUE); // the window owns the region from then on, so it is not deleted
         SHAPED.with(|c| {
             let mut a = c.get();
@@ -334,11 +333,11 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         let mi = &mut *(lp as *mut MEASUREITEMSTRUCT);
         let Some(e) = ours(mi.CtlType, mi.itemData) else { return false };
         if e.sep {
-            (mi.itemWidth, mi.itemHeight) = (0, sc(9) as u32);
+            (mi.itemWidth, mi.itemHeight) = (0, dp(dims().menu_sep) as u32);
             return true;
         }
         let dc = GetDC(h);
-        let f = font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT;
+        let f = font(dims().body, if e.default { FW_SEMIBOLD } else { FW_NORMAL }, ui_face()) as HFONT;
         let old = SelectObject(dc, f);
         let (label, shortcut) = parts(e);
         let width = if e.shell {
@@ -351,7 +350,7 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         SelectObject(dc, old);
         DeleteObject(f);
         ReleaseDC(h, dc);
-        (mi.itemWidth, mi.itemHeight) = ((width + sc(76)) as u32, sc(34) as u32);
+        (mi.itemWidth, mi.itemHeight) = ((width + dp(dims().menu_room)) as u32, dp(dims().side_row) as u32);
         return true;
     }
     let di = &*(lp as *const DRAWITEMSTRUCT);
@@ -361,22 +360,22 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     fill(dc, r, pal().bg, 0);
     if e.sep {
         let y = (r.top + r.bottom) / 2;
-        fill(dc, RECT { left: r.left + sc(12), top: y, right: r.right - sc(12), bottom: y + 1 }, pal().line, 0);
+        fill(dc, RECT { left: r.left + dp(dims().margin), top: y, right: r.right - dp(dims().margin), bottom: y + 1 }, pal().line, 0);
         return true;
     }
     if di.itemState & ODS_SELECTED != 0 && !e.off {
-        fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(1), right: r.right - sc(4), bottom: r.bottom - sc(1) }, pal().hover, sc(8));
+        fill(dc, RECT { left: r.left + dp(dims().row_inset), top: r.top + dp(dims().row_edge) / 2, right: r.right - dp(dims().row_inset), bottom: r.bottom - dp(dims().row_edge) / 2 }, pal().hover, dp(dims().glow));
     }
     let disabled = di.itemState & (ODS_GRAYED | ODS_DISABLED) != 0;
     let (label, shortcut) = parts(e);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_glyph) = (font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
+    let (f_txt, f_glyph) = (font(dims().body, if e.default { FW_SEMIBOLD } else { FW_NORMAL }, ui_face()) as HFONT, font(dims().glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT);
     let old = SelectObject(dc, f_glyph);
-    let ink = if e.off { winrust_common::style::mix(pal().bg, pal().dim, 0.55) } else { pal().text };
-    let icon = RECT { left: r.left + sc(12), right: r.left + sc(36), ..r };
+    let ink = if e.off { off() } else { pal().text };
+    let icon = RECT { left: r.left + dp(dims().menu_glyph[0]), right: r.left + dp(dims().menu_glyph[1]), ..r };
     if !e.bitmap.is_null() { bitmap_icon(dc, e.bitmap, icon); }
     else { text(dc, e.glyph, icon, if e.off { ink } else { pal().dim }, DT_CENTER); }
-    let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
+    let right = RECT { left: r.right - dp(dims().menu_mark[0]), right: r.right - dp(dims().menu_mark[1]), ..r };
     let checked = e.checked || di.itemState & ODS_CHECKED != 0;
     let checkmark = e.checkmarks[checked as usize];
     if !checkmark.is_null() {
@@ -388,7 +387,7 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     if e.sub { text(dc, "\u{E76C}", right, pal().dim, DT_CENTER); }
 
     SelectObject(dc, f_txt);
-    let mut bounds = RECT { left: r.left + sc(44), right: r.right - sc(30), ..r };
+    let mut bounds = RECT { left: r.left + dp(dims().menu_text), right: r.right - dp(dims().menu_end), ..r };
     if !shortcut.is_empty() {
         let mut sr = bounds;
         SetTextColor(dc, pal().dim);

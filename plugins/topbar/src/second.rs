@@ -352,8 +352,8 @@ fn row(w: i32, n: i32, gap: i32, min: i32, max: i32, side: i32, left: bool) -> (
 /// (smallest, largest compact, largest labeled) button width in never-combine mode: the main bar's (`buttons::layout`),
 /// so both follow the chosen bar size.
 fn limits() -> (i32, i32, i32) {
-    let s = i18n::style::bar_size() as usize % 3;
-    (sc(16), sc(44 + [-6, 0, 8][s] + crate::spacing_delta()), sc(160 + [-12, 0, 20][s]))
+    let s = i18n::style::bar_size() as usize % 4;
+    (sc(16), sc(44 + [-6, 0, 8, -10][s] + crate::spacing_delta()), sc(160 + [-12, 0, 20, -20][s]))
 }
 
 /// The right group's width: the clock, the chevron and the `kept` tray icons this monitor shows (what `tray_x` draws).
@@ -444,9 +444,11 @@ unsafe fn choose(hwnd: HWND) {
     GetWindowRect(hwnd, &mut b);
     fly::menu((b.left + b.right) / 2, Some(head), items, move |i| {
         if let Some((key, _)) = all.get(i) {
-            let new = flipped(&kept_file(), monitor, key);
-            let _ = std::fs::write(tray_file(), &new);
-            KEPT.set(Some(new));
+            let Ok(file) = winrust_common::arasaka::read_for_change(&tray_file()) else { return };
+            let new = flipped(&file, monitor, key);
+            if winrust_common::arasaka::write_whole(&tray_file(), &new).is_ok() {
+                KEPT.set(Some(new));
+            }
             invalidate();
         }
     });

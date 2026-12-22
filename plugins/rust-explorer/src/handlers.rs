@@ -14,7 +14,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         // desktop mode has no tab bar / address bar: the null handles are harmless to every SendMessage below
         let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
         if !desk() {
-            ui::dark_title(h);
+            winrust_common::caption::attach(h);
             // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
             tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
@@ -42,21 +42,24 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
             CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             watch_desktop(h as isize);
+            watch_bin(h as isize);
+            follow_wallpaper(h);
+            watch_wallpaper(h as isize);
             SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
         } else {
-            SetTimer(h, 11, 1500, None); // refresh_if_changed
             THUMB_PX.store(ui::sc(saved_thumb_size()), Relaxed);
             let himl = ImageList_Create(thumb(), thumb(), ILC_COLOR32, 64, 64);
             put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
             let _ = TX.set(sh::start_thumbs(h as isize));
+            let _ = ICON_TX.set(start_icons(h as isize));
             let thumbs = thumbs_marker().exists();
             THUMBS.store(thumbs, Relaxed);
             ST.with_borrow_mut(|st| { st.himl = himl as isize; st.thumbs = thumbs; });
             // the same columns, in the same order, as Explorer's details view
-            col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360), false);
-            col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160), false);
-            col(list, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::sc(140), false);
-            col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(96), true);
+            col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::dp(ui::dims().cols[0]), false);
+            col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::dp(ui::dims().cols[1]), false);
+            col(list, 2, t!("Тип", "Type", fr: "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::dp(ui::dims().cols[2]), false);
+            col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::dp(ui::dims().cols[3]), true);
             ui::style_browser_list(list, edit);
             if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
             preview::attach(list);
@@ -95,7 +98,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             classic::start(h);
         } else {
             shellwin::navigated(&cur_dir());
-            shellwin::register(h as isize);
+            if !winrust_common::bench::on() { shellwin::register(h as isize); }
         }
         0
 }
@@ -108,13 +111,13 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             4 => nav(h, true),
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
-            7 => { clear_shares(); ui::nav_refresh(); reload(h) }
+            7 => { clear_shares(); ui::nav_refresh(); sh::rescan(&cur_dir()); reload(h) }
             8 => toggle_view(h),
             9 => search_focus(),
             10..=14 => {
                 let (list, dir, paths) = selected();
                 match wp {
-                    10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, wp == 10 && !in_zip()); } Err(e) => warn(h, &e) },
+                    10 | 11 if !paths.is_empty() => clip_paths(h, &paths, wp == 10 && !in_zip()),
                     12 if !this_pc(&dir) => { paste(h, &dir); reload(h); }
                     13 if !this_pc(&dir) && !in_zip() => {
                         let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -164,7 +167,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     if hdr { return 1; }
                 }
             }
-            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::status_dirty(h); if desk() { desk_alpha::request_render(list); } }
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::selection_dirty(h); if desk() { desk_alpha::request_render(list); } }
             // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
             LVN_ODFINDITEMW if nm.hwndFrom == list => {
                 let f = &*(lp as *const NMLVFINDITEMW);
@@ -201,7 +204,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                                 if labels.len() != n { labels.resize(n, String::new()); }
                                 if labels[i].is_empty() { labels[i] = ui::thumb_label(list, &shown_name(&r.name, false)); }
                                 labels[i].clone()
-                            }, 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
+                            }, 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => kind_text(dir, &r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
                         let u: Vec<u16> = s.encode_utf16().take(it.cchTextMax as usize - 1).collect();
                         ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
                         *it.pszText.add(u.len()) = 0;
@@ -228,7 +231,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 if let Some((cached, fetch, i, thumb_list)) = need_icon {
                     let sys = match fetch {
                         Some((dir, name, is_dir)) => {
-                            let idx = icon_of(&dir.join(&name), is_dir);
+                            let idx = listed_icon(&dir.join(&name), is_dir, i);
                             store_row_icon(&dir, i, &name, is_dir, idx);
                             idx
                         }
@@ -295,8 +298,10 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
             }
             LVN_BEGINDRAG => {
                 let (_, _, paths) = selected();
-                let paths = match real_paths(&paths) { Ok(p) => p, Err(e) => { warn(h, &e); return 0; } }; // out of a zip: real files first
-                drag_log(&format!("BEGINDRAG desk={} selected={}", desk(), paths.len()));
+                if let Some((arc, names)) = zip_names(&paths) {
+                    if let Err(e) = sh::drag_zip(h as _, &arc, &names) { warn(h, &e.message()); }
+                    return 0;
+                }
                 if desk() && paths.is_empty() { // only the Recycle Bin: no file for OLE (#261)
                     let p = (*(lp as *const NMLISTVIEW)).ptAction;
                     desk::drag_start((p.x, p.y));
@@ -310,11 +315,9 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         let px = ui::sc(desk_metrics::desktop_metrics(desktop_scale()).0).max(1);
                         (sys >= 0).then(|| desk_icons::make_drag_hbitmap(sys, px, paths.len()))
                     } else { None };
-                    let r = sh::drag(h, list as _, &paths, drag_bmp);
-                    drag_log(&format!("drag finished: {r:?}"));
+                    let _ = sh::drag(h, list as _, &paths, drag_bmp);
                     // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
                     let handled = desk() && desk::drag_end(h, list);
-                    drag_log(&format!("moved on the desktop: {handled}"));
                     if !handled { reload(h); }
                 }
             }
@@ -358,11 +361,11 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         return 0;
                     }
                     0x43 | 0x58 if ctrl && !paths.is_empty() => { // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
-                        match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, vk == 0x58 && !in_zip()); } Err(e) => warn(h, &e) }
+                        clip_paths(h, &paths, vk == 0x58 && !in_zip());
                         return 0;
                     }
                     0x2D if ctrl && !paths.is_empty() => { // Ctrl+Insert: copy (#670)
-                        match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, false); } Err(e) => warn(h, &e) }
+                        clip_paths(h, &paths, false);
                         return 0;
                     }
                     0x41 if ctrl => { // Ctrl+A: select all (state mask LVIS_SELECTED, item -1 = every row)
@@ -384,7 +387,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         return 0;
                     }
                     0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
-                    0x74 => if showing_drives() { ui::nav_refresh(); }, // F5: reload below
+                    0x74 => { sh::rescan(&dir); if showing_drives() { ui::nav_refresh(); } } // F5: reload below, and a network folder asks again at once
                     0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
                     // Ctrl+Shift+1..4 / 6: Explorer's extra large, large, medium, small icons / details; on the desktop 2, 3, 4 =
                     // large, medium, small icons

@@ -418,6 +418,9 @@ pub fn mem_info() -> MemInfo {
 }
 
 pub fn uptime_secs() -> u64 {
+    if winrust_common::bench::on() {
+        return crate::bench::UPTIME;
+    }
     unsafe { winapi::um::sysinfoapi::GetTickCount64() / 1000 }
 }
 

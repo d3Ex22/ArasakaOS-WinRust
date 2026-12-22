@@ -3,12 +3,11 @@
 // Click a folder: go in. Right click / Backspace: up. Click a file: show it in Explorer. Tab: next drive. F5: rescan. Esc: quit.
 // Needs admin (raw volume); starts itself elevated (UAC) when it is not.
 // shortcuts: one level of the tree at a time, the 300 biggest items; a folder's own index size is not counted (see common/src/mft.rs).
-use winrust_common::{t, tf};
+use winrust_common::{caption, t, tf};
 use winrust_common::mft::*;
 use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Dwm::*,
     Graphics::Gdi::*,
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
@@ -139,19 +138,13 @@ fn rescan(hwnd: HWND, drive: char) {
     });
 }
 
-/// A dark caption on the dark styles (#301).
-unsafe fn title_bar(hwnd: HWND) {
-    let dark = !winrust_common::style::style().light() as i32;
-    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as _, 4) };
-}
-
 unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (w, h) = (rc.right, rc.bottom);
+        let c = caption::content(hwnd);
+        let (w, h) = (c.right - c.left, c.bottom - c.top);
+        let rc = RECT { left: 0, top: 0, right: w, bottom: h };
         let mem = CreateCompatibleDC(dc);
         let bmp = CreateCompatibleBitmap(dc, w, h);
         let old = SelectObject(mem, bmp);
@@ -207,10 +200,11 @@ unsafe fn paint(hwnd: HWND) {
             text(&head, RECT { left: (12.0 * k) as i32, top: 0, right: w - 12, bottom: top }, pal.accent, one);
             text(&foot, RECT { left: (12.0 * k) as i32, top: h - bot, right: w - 12, bottom: h }, pal.dim, one);
         });
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        BitBlt(dc, c.left, c.top, w, h, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp as _);
         DeleteDC(mem);
+        caption::paint(hwnd, dc);
         EndPaint(hwnd, &ps);
     }
 }
@@ -227,10 +221,12 @@ fn up(hwnd: HWND) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = caption::message(hwnd, msg, wp, lp) {
+            return r;
+        }
+        let lp = caption::content_lp(hwnd, msg, lp);
         if msg == winrust_common::style::msg() {
-            winrust_common::style::reload(); // the style changed in the bar's menu
-            title_bar(hwnd);
-            winrust_common::icons::apply(hwnd, 1);
+            winrust_common::icons::apply(hwnd, 1); // caption::message has read the style again
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
@@ -401,7 +397,7 @@ fn main() {
         let p = winrust_common::place::centered(1280, 800);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         winrust_common::icons::apply(hwnd, 1);
-        title_bar(hwnd);
+        caption::attach(hwnd);
         rescan(hwnd, drive);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

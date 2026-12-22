@@ -331,14 +331,15 @@ unsafe fn restyle(h: HWND) {
     for f in ss(|s| std::mem::replace(&mut s.fonts, fonts)) {
         DeleteObject(f as _);
     }
-    let (round, dark, border) = (if style().square() { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
-    DwmSetWindowAttribute(h, 33, &round as *const _ as _, 4);
-    DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
-    DwmSetWindowAttribute(h, 34, &border as *const _ as _, 4);
+    winrust_common::look::frame(h, rgb(c_bg()), true);
     winrust_common::icons::apply(h, 1);
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == winrust_common::fg::WM_FORCE {
+        winrust_common::fg::take_foreground(h);
+        return 0;
+    }
     if m == winrust_common::style::msg() {
         winrust_common::style::reload(); // style or language switched: whichever window gets it first must not paint stale
         restyle(h);

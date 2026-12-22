@@ -307,8 +307,9 @@ pub(super) fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
             for (era, hw, dir, names) in rx {
                 let stale = || GEN.load(Relaxed) != era;
                 if stale() { continue; }
-                // Probing the volume can block. Keep it off the UI thread.
-                if jobs::seek_penalty(&dir) { continue; }
+                // Probing the volume can block. Keep it off the UI thread. On a USB key the walk would take the drive's
+                // whole bandwidth, and opening a file would wait.
+                if !on_fixed_disk(&dir) || jobs::seek_penalty(&dir) { continue; }
                 let mut budget = 32;
                 for name in names {
                     if stale() { break; }

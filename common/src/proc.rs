@@ -124,6 +124,34 @@ pub fn cmdline(pid: u32) -> Option<String> {
     }
 }
 
+/// Asks the top-level windows of `pids` to close, as their close button would, and waits up to `wait` for the processes
+/// to end. true when they all ended.
+pub fn close_windows(pids: &[u32], wait: std::time::Duration) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, WAIT_OBJECT_0},
+        System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE},
+    };
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
+        let pids = unsafe { &*(l as *const Vec<u32>) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if pids.contains(&pid) && unsafe { IsWindowVisible(h) } != 0 {
+            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+        }
+        1
+    }
+    let handles: Vec<_> = pids.iter().map(|&p| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) }).filter(|h| !h.is_null()).collect();
+    let list = pids.to_vec();
+    unsafe { EnumWindows(Some(each), &list as *const Vec<u32> as LPARAM) };
+    let until = std::time::Instant::now() + wait;
+    let ended = handles.iter().all(|&h| unsafe { WaitForSingleObject(h, until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32) } == WAIT_OBJECT_0);
+    for h in handles {
+        unsafe { CloseHandle(h) };
+    }
+    ended
+}
+
 pub fn kill(pid: u32) {
     unsafe {
         let h = OpenProcess(1, 0, pid); // PROCESS_TERMINATE
@@ -162,16 +190,23 @@ pub fn kill_shell_explorers() -> usize {
 
 /// Whether this process runs with an elevated (administrator) token.
 pub fn elevated() -> bool {
-    use windows_sys::Win32::{Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
-    let (mut t, mut e, mut n) = (null_mut(), TOKEN_ELEVATION { TokenIsElevated: 0 }, 0u32);
+    use windows_sys::Win32::{Security::TOKEN_QUERY, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    let mut t = null_mut();
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
             return false;
         }
-        let ok = GetTokenInformation(t, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n);
+        let e = token_elevated(t);
         CloseHandle(t);
-        ok != 0 && e.TokenIsElevated != 0
+        e
     }
+}
+
+/// Whether token `t`, opened with TOKEN_QUERY, is elevated.
+pub(crate) fn token_elevated(t: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
+    let (mut e, mut n) = (TOKEN_ELEVATION { TokenIsElevated: 0 }, 0u32);
+    unsafe { GetTokenInformation(t, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n) != 0 && e.TokenIsElevated != 0 }
 }
 
 /// Starts Explorer as the shell with the user's normal token. From an elevated caller (the installer's uninstall, the bar)

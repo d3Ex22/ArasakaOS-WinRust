@@ -6,15 +6,13 @@ use super::*;
 
 pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
         if let Some(src) = APP.with_borrow(|a| a.drag) {
-            let (mut rc, dpi) = (std::mem::zeroed::<RECT>(), APP.with_borrow(|a| a.dpi));
-            GetClientRect(hwnd, &mut rc);
+            let (rc, dpi) = (content_size(hwnd), APP.with_borrow(|a| a.dpi));
             let (l, r) = track(rc.right, dpi);
             audio::set_volume(src, slider_value((lp & 0xFFFF) as i16 as i32, l, r));
             InvalidateRect(hwnd, null(), 0);
         }
         if APP.with_borrow(|a| a.arr.is_some()) {
-            let mut rc = std::mem::zeroed::<RECT>();
-            GetClientRect(hwnd, &mut rc);
+            let rc = content_size(hwnd);
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
             APP.with_borrow_mut(|a| {
                 let Some(bx) = arr_box(a, rc.right) else { return };
@@ -30,8 +28,7 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
         TrackMouseEvent(&mut te);
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        let rc = content_size(hwnd);
         let over = APP.with_borrow_mut(|a| {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             let pk = a.pick.as_mut()?;
@@ -66,8 +63,7 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
 }
 
 pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        let rc = content_size(hwnd);
         // an open list takes the click: an item is chosen, anywhere else only closes it
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
             let search = GetDlgItem(hwnd, APP_SEARCH);
@@ -204,8 +200,7 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 SetFocus(search);
             }
             k @ (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN | VK_SPACE) if APP.with_borrow(|a| a.home && a.pending == 0 && a.prompt.is_none()) => {
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
+                let rc = content_size(hwnd);
                 let open = APP.with_borrow_mut(|a| {
                     let (n, cols) = (a.pages.len(), home::columns(rc.right, a.dpi));
                     let Some(at) = a.focus else {

@@ -78,7 +78,7 @@ impl Default for Settings {
 }
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = winrust_common::env_dir("APPDATA").unwrap_or_else(std::env::temp_dir);
     base.join("rtaskmgr")
 }
 
@@ -179,7 +179,7 @@ pub fn load() -> Settings {
 
 pub fn save(s: &Settings) {
     let _ = fs::create_dir_all(dir());
-    let _ = fs::write(dir().join("settings.ini"), render(s));
+    let _ = winrust_common::arasaka::write_whole(&dir().join("settings.ini"), &render(s));
 }
 
 // ---------- история: одна строка в минуту, поля через ';' ----------

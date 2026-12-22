@@ -183,16 +183,17 @@ pub(super) fn pin_dir() -> PathBuf {
 
 pub(super) fn set_manager_unpinned(unpin: bool) -> bool {
     let file = unpinned_file();
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let Ok(text) = winrust_common::arasaka::read_for_change(&file) else { return false };
     if text.lines().any(|l| l == file_manager::UNPINNED) == unpin {
         return false;
     }
     let mut text: String = text.lines().filter(|l| *l != file_manager::UNPINNED).map(|l| format!("{l}\n")).collect();
     if unpin { text.push_str(file_manager::UNPINNED); text.push('\n'); }
-    std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok() && std::fs::write(file, text).is_ok()
+    std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok() && winrust_common::arasaka::write_whole(&file, &text).is_ok()
 }
 
 pub(super) unsafe fn unpin(i: usize) {
+    let Ok(mut t) = winrust_common::arasaka::read_for_change(&unpinned_file()) else { return };
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
     if p.file_manager {
         // Leave the original shortcuts usable in Windows and if replacement is disabled.
@@ -204,11 +205,10 @@ pub(super) unsafe fn unpin(i: usize) {
     // remembered, or the next start would bring it back from the Windows taskbar's list
     let key = pin_key(&p.lnk);
     if !key.0.is_empty() {
-        let mut t = std::fs::read_to_string(unpinned_file()).unwrap_or_default();
         t.push_str(&key_line(&key));
         t.push('\n');
         let _ = std::fs::create_dir_all(appdata_file("topbar-taskband"));
-        let _ = std::fs::write(unpinned_file(), t);
+        let _ = winrust_common::arasaka::write_whole(&unpinned_file(), &t);
     }
     let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
     DestroyIcon(p.icon);
@@ -286,7 +286,7 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
         // pinned again: no longer on the unpinned list
         let line = key_line(&(exe.to_string(), args.to_lowercase()));
         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
-            let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
+            let _ = winrust_common::arasaka::write_whole(&unpinned_file(), &t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
         }
         let icon = lnk_icon(&lnk, exe);
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));

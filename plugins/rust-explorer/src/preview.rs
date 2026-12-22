@@ -28,7 +28,7 @@ thread_local! {
 
 /// The marker's presence turns the preview off.
 pub fn off_marker() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\no-hover-preview")
+    winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"rust-explorer\no-hover-preview")
 }
 
 fn is_media(p: &Path) -> bool {

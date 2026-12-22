@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn reads_description_and_icon_of_a_system_file() {
-        let r = load(r"C:\Windows\System32\notepad.exe");
+        let r = load(&format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap()));
         assert!(!r.desc.is_empty(), "описание файла должно читаться");
         assert!(r.company.to_lowercase().contains("microsoft"));
         assert_ne!(r.icon, 0, "иконка должна извлекаться");

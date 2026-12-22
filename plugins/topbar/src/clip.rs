@@ -123,7 +123,10 @@ unsafe fn paint(hw: HWND) {
         if rr > l && b > t {
             BitBlt(hdc, l, t, rr - l, b - t, mem, l, t, SRCCOPY);
         }
-        FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, GetStockObject(WHITE_BRUSH) as HBRUSH);
+        let edge = CreateSolidBrush(winrust_common::style::pal().accent);
+        FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, edge);
+        FrameRect(hdc, &RECT { left: r.left - 2, top: r.top - 2, right: r.right + 2, bottom: r.bottom + 2 }, edge);
+        DeleteObject(edge);
     }
     SelectObject(mem, old);
     DeleteDC(mem);

@@ -46,28 +46,63 @@ pub(super) fn wstr(p: *const u16) -> String {
 pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 
 /// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
-pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 {
-    if is_bin(p) {
-        use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
+pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 { icon(p, dir, false).0 }
+
+/// `icon_of`; with `quick`, nothing is read from the disk: a file or folder that may carry its own icon gets its type's,
+/// and true says its own is still to be read.
+fn icon(p: &PathBuf, dir: bool, quick: bool) -> (i32, bool) {
+    use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SIID_SERVER, SHGetStockIconInfo};
+    let stock = |id| {
         let mut si: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
         si.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-        // the stock empty / full bin by what follow_bin last saw; not known yet: empty
-        let id = if BIN_FULL.load(Relaxed) == 2 { SIID_RECYCLERFULL } else { SIID_RECYCLER };
         unsafe { SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut si) };
-        return si.iSysImageIndex;
-    }
+        si.iSysImageIndex
+    };
+    // the stock empty / full bin by what follow_bin last saw; not known yet: empty
+    if is_bin(p) { return (stock(if BIN_FULL.load(Relaxed) == 2 { SIID_RECYCLERFULL } else { SIID_RECYCLER }), false); }
+    // a computer of the Network folder before the scan has brought its own icon (a cached row)
+    if sh::is_network(p) { return (stock(SIID_SERVER), false); }
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // a folder customized by desktop.ini is marked read-only or system: only those need the disk (#629)
-    let custom = dir && {
+    let custom = dir && !quick && {
         let a = unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(w(&p.to_string_lossy()).as_ptr()) };
         a != u32::MAX && a & 0x5 != 0 // READONLY | SYSTEM
     };
-    let own = custom || (!dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr"));
+    let own_file = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
+    let own = custom || own_file && !quick;
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
     let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
     unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
-    fi.iIcon
+    (fi.iIcon, quick && (dir || own_file))
+}
+
+/// The drive holding `p` is a fixed disk: reading it is quick enough for the window's own thread.
+pub(super) fn on_fixed_disk(p: &Path) -> bool {
+    p.ancestors().last().is_some_and(|root| unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) } == 3)
+}
+
+/// `icon_of` for row `i` of the listing: off a fixed disk, a file or folder that may carry its own icon gets its type's
+/// for now, and its own from the icon thread (WM_ICON).
+pub(super) fn listed_icon(p: &PathBuf, dir: bool, i: usize) -> i32 {
+    let tx = ICON_TX.get().filter(|_| !on_fixed_disk(p));
+    let (icon, later) = icon(p, dir, tx.is_some());
+    if let Some(tx) = tx.filter(|_| later) { let _ = tx.send((GEN.load(Relaxed), i, p.clone(), dir, icon)); }
+    icon
+}
+
+/// Reads the icons files and folders carry inside them on a thread, for drives that are slow to read (USB keys, shares).
+pub(super) fn start_icons(main: isize) -> std::sync::mpsc::Sender<IconAsk> {
+    let (tx, rx) = std::sync::mpsc::channel::<IconAsk>();
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        for (era, row, path, dir, quick) in rx {
+            if era != GEN.load(Relaxed) { continue; }
+            let icon = icon_of(&path, dir);
+            if icon != quick { unsafe { PostMessageW(main as HWND, WM_ICON, Box::into_raw(Box::new((era, row, icon))) as usize, 0) }; }
+        }
+    });
+    tx
 }
 
 fn apply_row_icon(st: &mut State, dir: &std::path::Path, i: usize, name: &str, is_dir: bool, icon: i32) {
@@ -105,7 +140,7 @@ fn row_icon_with(cell: &RefCell<State>, i: usize, resolve: impl FnOnce(&PathBuf,
 
 /// Returns the cached system icon index for row `i`, resolving it outside `ST`'s borrow so Shell COM re-entrancy cannot panic (#722).
 pub(super) fn row_icon(i: usize) -> i32 {
-    ST.with(|c| row_icon_with(c, i, icon_of))
+    ST.with(|c| row_icon_with(c, i, |p, dir| listed_icon(p, dir, i)))
 }
 
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.

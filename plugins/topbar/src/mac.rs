@@ -1000,7 +1000,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     // by its ink, not its cell: the speaker starts where the layout says and stands level with its neighbours
-    SetTextColor(dc, if muted { BAD } else { ink });
+    SetTextColor(dc, if muted { bad() } else { ink });
     let vw = wide(vg);
     windows_sys::Win32::Graphics::Gdi::TextOutW(dc, tb.left + st.vol - vink[0], mid - vink[3] / 2 - vink[2], vw.as_ptr(), vw.len() as i32 - 1);
     let (pct, ac) = BAT.get();
@@ -1017,7 +1017,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, o);
             GdipDeletePen(pen);
             GdipDeletePath(o);
-            let col = if ac { GOOD } else if pct <= 15 { BAD } else { ink };
+            let col = if ac { good() } else if pct <= 15 { bad() } else { ink };
             let fw = ((bw - sc(4)) as f32 * pct as f32 / 100.0).max(sc(2) as f32);
             let f = round_path(x as f32 + sc(2) as f32, by as f32 + sc(2) as f32, fw, (bh - sc(4)) as f32, sc(1) as f32 + 0.5);
             let mut br: *mut GpSolidFill = null_mut();

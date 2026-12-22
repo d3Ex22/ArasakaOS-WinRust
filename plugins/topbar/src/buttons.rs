@@ -382,7 +382,7 @@ pub(super) fn key_for_button(button: &Btn) -> Option<DragButton> {
 pub(super) fn save_button_order() {
     BUTTON_ORDER.with_borrow(|order| {
         let pins = order.iter().filter_map(|key| match key { DragButton::Pin(path) => Some(std::path::Path::new(&wstr_of(path)).file_name().unwrap_or_default().to_string_lossy().into_owned()), _ => None }).collect::<Vec<_>>().join("\n");
-        let _ = std::fs::write(appdata_file("topbar-pin-order.txt"), pins);
+        let _ = winrust_common::arasaka::write_whole(&appdata_file("topbar-pin-order.txt"), &pins);
     });
 }
 
@@ -459,10 +459,10 @@ pub(super) fn layout(w: i32) -> Layout {
     let sl = i18n::style::start_left();
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
-    let sz_idx = i18n::style::bar_size() as usize % 3;
+    let sz_idx = i18n::style::bar_size() as usize % 4;
     if show_labels() {
         let labeled: Vec<bool> = BTNS.with_borrow(|b| b.iter().take(primary_n()).enumerate().map(|(i, b)| i > 0 && !b.wins.is_empty()).collect());
-        let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8][sz_idx] + spacing_delta()), sc(160 + [-12, 0, 20][sz_idx]));
+        let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8, -10][sz_idx] + spacing_delta()), sc(160 + [-12, 0, 20, -20][sz_idx]));
         let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
         let compact_n = lead + i32::from(!sl) + idle_pins;

@@ -4,7 +4,7 @@
 // Keys: Enter open, Backspace up, F2 rename, Del / Ctrl+D recycle, Ctrl+Z undo, Ctrl+Y redo, Ctrl+C/X/V copy/cut/paste,
 // Ctrl+N new folder, Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
 // Ctrl+F or "? terms" in the bar = instant search through the rs service, right click / Menu key = shell context menu.
-// Look: topbar's palette, painted tabs / toolbar / address pill and status line (src/ui.rs), dark title bar and list.
+// Look: topbar's palette, painted tabs / toolbar / address pill and status line (src/ui.rs), own title bar (winrust-common's caption) and dark list.
 // Clipboard is the system one (Ctrl+C/X/V interoperate with Explorer). Also: Alt+Left/Right back/forward, Alt+Up up,
 // Alt+Enter properties, F5 refresh, Ctrl+H hidden files, click a column header to sort, right click on empty space = folder menu,
 // middle click on a folder = open it in a new tab. Like Explorer: Ctrl+wheel steps the thumbnail size (below the smallest:
@@ -21,9 +21,9 @@
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 #![windows_subsystem = "windows"]
-use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
-use winrust_common::{t, tf, THIS_PC, is_this_pc_address};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
+use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed}};
+use winrust_common::{lang, Lang, t, tf, THIS_PC, is_this_pc_address};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
 
 mod handlers;
 use handlers::*;
@@ -34,7 +34,8 @@ mod classic; // the desktop hands Explorer's own folder windows (explorer.exe /s
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
-mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod arasaka; // the Arasaka shell's palette and typeface: the one place colours and face come from
+mod ui; // the look: painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
@@ -55,6 +56,10 @@ mod navigate;
 mod finding;
 mod edits;
 mod clipcue; // the cue on files waiting on the clipboard: cut = dimmed icon, copy = outline (#681)
+mod bench; // the render bench's snapshots of the window and the bin
+mod mount; // disk images mounted without Explorer
+mod ns; // shell: and ::{CLSID} addresses, Control Panel pages, without Explorer
+mod watch; // the open folder follows its changes (shell notifications; a poll where they cannot be had)
 use places::*;
 use desktop::*;
 use listing::*;
@@ -68,6 +73,9 @@ use edits::*;
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
+/// Closed while a job ran: the window stays, says so in the status line (Esc still cancels) and goes away when the job
+/// ends (WM_JOB), not mid-file.
+static CLOSING: AtomicBool = AtomicBool::new(false);
 const CLR_NONE: isize = 0xFFFF_FFFF; // list background / text background: let the parent's wallpaper show through
 thread_local! { static WALL: std::cell::Cell<(isize, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) }; } // (HBITMAP, w, h)
 /// The virtual screen (every monitor): x, y, width, height. The desktop window covers it so each monitor gets its wallpaper.
@@ -109,6 +117,10 @@ fn thumb_icon(himl: isize, sys: i32) -> Option<i32> {
 }
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
+const WM_ICON: u32 = WM_APP + 13; // worker -> UI: wp = Box<(era, row, system image index)>
+/// A row's icon to read off the window's thread: (era, row, path, is a folder, the icon shown meanwhile).
+type IconAsk = (u32, usize, PathBuf, bool, i32);
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<IconAsk>> = std::sync::OnceLock::new();
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -118,6 +130,10 @@ const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 /// Whether the bin holds anything: 0 not known yet, 1 empty, 2 full. Asked off the UI thread (a big bin is slow to count).
 static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 thread_local! { static BIN_SHOWN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+const WM_BINCHANGED: u32 = WM_APP + 14; // bin watcher -> desktop: BIN_FULL was counted again
+const WM_WALLCHANGED: u32 = WM_APP + 15; // registry watcher -> desktop: the wallpaper's key was written; wp 1 = its BMP is made
+const WM_FROMZIP: u32 = WM_APP + 16; // from_zip worker -> UI: wp = Box<(Result<Vec<PathBuf>, String>, FromZip)>
+const WM_NETDONE: u32 = WM_APP + 17; // network scan worker -> UI: the Network folder's list is in
 struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool, grp: i8 } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index; grp: date group 0..7
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
@@ -186,6 +202,8 @@ const MENU_MORE: u32 = 0x9017;
 const MENU_WALLPAPER: u32 = 0x9018;
 const MENU_LOCATION: u32 = 0x9019;
 const MENU_OPEN_TAB: u32 = 0x901A;
+const MENU_DOCK: u32 = 0x900A;
+const MENU_GROUP: u32 = 0x900B;
 
 
 #[cfg(test)]
@@ -228,8 +246,8 @@ mod wall {
     /// The BMP for the whole virtual screen (vx, vy, cw x ch): scaled with "fill" onto each monitor on its own, so a second
     /// monitor of another size or aspect gets a whole picture too. 0 = no wallpaper file.
     pub fn load(vx: i32, vy: i32, cw: i32, ch: i32) -> isize {
-        let Ok(base) = std::env::var("LOCALAPPDATA") else { return 0 };
-        let path: Vec<u16> = format!(r"{base}\rs-shell\wallpaper.bmp").encode_utf16().chain([0]).collect();
+        let Some(base) = winrust_common::env_dir("LOCALAPPDATA") else { return 0 };
+        let path: Vec<u16> = format!(r"{}\rs-shell\wallpaper.bmp", base.display()).encode_utf16().chain([0]).collect();
         unsafe {
             let src = LoadImageW(std::ptr::null_mut(), path.as_ptr(), IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE);
             if src.is_null() { return 0; }
@@ -278,7 +296,7 @@ mod wall {
 
 /// Shell integration through COM (windows crate): file operations, context menu, drag and drop.
 mod sh {
-    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
+    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
     use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
     #[derive(Clone, Copy)]
@@ -368,6 +386,23 @@ mod sh {
         }
     }
 
+    /// A known folder's name in Windows' own language, from its definition: a folder that lost its desktop.ini shows
+    /// its plain file name ("Downloads") in its display name.
+    pub fn known_name(id: &GUID) -> Option<String> {
+        unsafe {
+            let m: IKnownFolderManager = CoCreateInstance(&KnownFolderManager, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut d = KNOWNFOLDER_DEFINITION::default();
+            m.GetFolder(id).ok()?.GetFolderDefinition(&mut d).ok()?;
+            let mut buf = [0u16; MAX_PATH as usize];
+            let s = (!d.pszLocalizedName.is_null() && SHLoadIndirectString(PCWSTR(d.pszLocalizedName.0), &mut buf, None).is_ok())
+                .then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]));
+            for p in [d.pszName, d.pszDescription, d.pszRelativePath, d.pszParsingName, d.pszTooltip, d.pszLocalizedName, d.pszIcon, d.pszSecurity] {
+                CoTaskMemFree(Some(p.0 as *const c_void));
+            }
+            s.filter(|s| !s.is_empty())
+        }
+    }
+
     pub fn init() { unsafe { let _ = OleInitialize(None); } }
 
     // ---------- phones, cameras and other portable (MTP) devices ----------
@@ -381,7 +416,8 @@ mod sh {
         static ITEMS: RefCell<std::collections::HashMap<PathBuf, IShellItem>> = RefCell::new(std::collections::HashMap::new());
     }
 
-    pub fn is_portable(p: &PathBuf) -> bool { p.starts_with(PORTABLE) }
+    /// A folder with no path on disk, listed through the shell: a phone or the Network folder.
+    pub fn is_portable(p: &PathBuf) -> bool { p.starts_with(PORTABLE) || is_network(p) }
 
     unsafe fn name_of(it: &IShellItem, sigdn: SIGDN) -> Option<String> {
         unsafe {
@@ -392,18 +428,22 @@ mod sh {
         }
     }
 
-    /// None when the folder cannot be opened (the device is gone).
-    unsafe fn children(parent: &IShellItem) -> Option<Vec<IShellItem>> { unsafe {
+    /// The items of a folder, and the error that cut the listing short (None: it ended by itself). Err when it cannot be opened.
+    unsafe fn enumerate(parent: &IShellItem) -> Result<(Vec<IShellItem>, Option<Error>)> { unsafe {
         let mut out = vec![];
-        let en: IEnumShellItems = parent.BindToHandler(None, &BHID_EnumItems).ok()?;
+        let en: IEnumShellItems = parent.BindToHandler(None, &BHID_EnumItems)?;
         loop {
             let mut got = [None];
             let mut n = 0;
-            if en.Next(&mut got, Some(&mut n)).is_err() || n == 0 { break; }
+            if let Err(e) = en.Next(&mut got, Some(&mut n)) { return Ok((out, Some(e))); }
+            if n == 0 { break; }
             if let Some(it) = got[0].take() { out.push(it); }
         }
-        Some(out)
+        Ok((out, None))
     } }
+
+    /// None when the folder cannot be opened (the device is gone).
+    unsafe fn children(parent: &IShellItem) -> Option<Vec<IShellItem>> { unsafe { enumerate(parent).ok().map(|(items, _)| items) } }
 
     /// The devices under This PC that are not drives (no file-system path): phones, cameras, media players.
     pub fn portable_devices() -> Vec<String> {
@@ -423,10 +463,11 @@ mod sh {
         }
     }
 
-    /// The rows of a portable-device folder: (name, is folder). None when the device is gone.
-    pub fn portable_rows(dir: &PathBuf) -> Option<Vec<(String, bool)>> {
+    /// The rows of a portable-device folder: (name, is folder, icon index or -1 for "not known"). None when the device is gone.
+    pub fn portable_rows(dir: &PathBuf) -> Option<Vec<(String, bool, i32)>> {
+        if is_network(dir) { return Some(network_rows()); }
         if dir.as_os_str() == PORTABLE {
-            return Some(portable_devices().into_iter().map(|n| (n, true)).collect());
+            return Some(portable_devices().into_iter().map(|n| (n, true, -1)).collect());
         }
         let it = ITEMS.with_borrow(|m| m.get(dir).cloned()).or_else(|| { portable_devices(); ITEMS.with_borrow(|m| m.get(dir).cloned()) })?;
         unsafe {
@@ -435,8 +476,126 @@ mod sh {
                 use windows::Win32::System::SystemServices::SFGAO_FOLDER;
                 let folder = c.GetAttributes(SFGAO_FOLDER).is_ok_and(|a| a.0 & SFGAO_FOLDER.0 != 0);
                 ITEMS.with_borrow_mut(|m| m.insert(dir.join(&shown), c.clone()));
-                Some((shown, folder))
+                Some((shown, folder, -1))
             }).collect())
+        }
+    }
+
+    // ---------- the network: the computers the shell finds ----------
+    // The shell's Network folder has no path on disk either: "Network" lists the computers found, and one of them opens as
+    // `\\host` (its shares, listed by open_path). Asking the network takes seconds: a worker thread does it, the list shows
+    // the last answer (kept on disk between runs), the status line says it is asking, and the window reloads when a new one
+    // is in.
+
+    use winrust_common::t;
+
+    pub const NETWORK: &str = "Network";
+
+    /// A computer as the last scan saw it: the name shown, the address to open it with, the shell's icon index.
+    struct NetRow { name: String, addr: String, icon: i32 }
+    /// The last answer: how long ago, whether one is under way.
+    struct NetScan { at: Option<Instant>, scanning: bool, rows: Vec<NetRow> }
+    static NET: Mutex<Option<NetScan>> = Mutex::new(None);
+
+    pub fn is_network(p: &Path) -> bool { p.starts_with(NETWORK) }
+
+    /// `\\host` for a "Network\name" folder: the address the scan found, else `\\name`. None for anything else.
+    pub fn computer_address(dir: &Path) -> Option<PathBuf> {
+        let name = dir.strip_prefix(NETWORK).ok()?.components().next()?.as_os_str().to_string_lossy().into_owned();
+        let found = NET.lock().unwrap().as_ref().and_then(|n| n.rows.iter().find(|r| r.name == name).map(|r| r.addr.clone()));
+        Some(PathBuf::from(found.filter(|a| a.starts_with(r"\\")).unwrap_or_else(|| format!(r"\\{name}"))))
+    }
+
+    /// What the last scan found (nothing before the first answer): (name, is folder, icon index or -1).
+    fn network_rows() -> Vec<(String, bool, i32)> {
+        NET.lock().unwrap().as_ref().map_or_else(Vec::new, |n| n.rows.iter().map(|r| (r.name.clone(), true, r.icon)).collect())
+    }
+
+    fn scanning() -> bool { NET.lock().unwrap().as_ref().is_none_or(|n| n.scanning) }
+
+    /// What the status line says while the network is being asked.
+    pub fn network_status(in_network: bool) -> Option<String> {
+        (in_network && scanning()).then(|| t!("Поиск в сети…", "Searching the network…", fr: "Recherche sur le réseau…", ja: "ネットワークを検索中…", pt: "Procurando na rede…", zh: "正在搜索网络…").to_string())
+    }
+
+    /// What the empty Network folder says (title, hint): the scan is under way or found nothing. None: not that folder.
+    pub fn network_note(dir: &Path) -> Option<(&'static str, &'static str)> {
+        if !is_network(dir) { return None; }
+        Some(if scanning() {
+            (t!("Поиск в сети…", "Searching the network…", fr: "Recherche sur le réseau…", ja: "ネットワークを検索中…", pt: "Procurando na rede…", zh: "正在搜索网络…"), "")
+        } else {
+            (t!("Компьютеры не найдены", "No computers found", fr: "Aucun ordinateur trouvé", ja: "コンピューターが見つかりません", pt: "Nenhum computador encontrado", zh: "未找到计算机"),
+                t!("Возможно, сетевое обнаружение отключено. F5: повторить поиск", "Network discovery may be turned off. Press F5 to search again", fr: "La découverte du réseau est peut-être désactivée. Appuyez sur F5 pour relancer la recherche", ja: "ネットワーク探索が無効の可能性があります。F5 で再検索します", pt: "A descoberta de rede pode estar desativada. Pressione F5 para procurar de novo", zh: "网络发现可能已关闭。按 F5 重新搜索"))
+        })
+    }
+
+    /// The next scan asks the network again instead of trusting the last answer (F5 in the Network folder).
+    pub fn rescan(dir: &Path) {
+        if is_network(dir) && let Some(n) = NET.lock().unwrap().as_mut() { n.at = None; }
+    }
+
+    /// Where the last answer is kept between runs: one `name<TAB>address` line per computer.
+    fn cache_file() -> PathBuf { super::place_file().with_file_name("network.txt") }
+
+    fn load_cache() -> NetScan {
+        let rows = std::fs::read_to_string(cache_file()).unwrap_or_default().lines()
+            .filter_map(|l| l.split_once('\t')).map(|(name, addr)| NetRow { name: name.into(), addr: addr.into(), icon: -1 }).collect();
+        NetScan { at: None, scanning: false, rows }
+    }
+
+    fn save_cache(rows: &[NetRow]) {
+        let text: String = rows.iter().map(|r| format!("{}\t{}\r\n", r.name, r.addr)).collect();
+        let file = cache_file();
+        if let Some(parent) = file.parent() { let _ = std::fs::create_dir_all(parent); }
+        let _ = winrust_common::arasaka::write_whole(&file, &text);
+    }
+
+    /// Asks the network in the background unless the last answer is younger than 10 s; `main` gets WM_NETDONE when it is in.
+    pub fn scan_network(main: isize) {
+        let mut net = NET.lock().unwrap();
+        let n = net.get_or_insert_with(load_cache); // the last run's answer shows at once
+        if n.scanning || n.at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { return; }
+        n.scanning = true;
+        drop(net);
+        std::thread::spawn(move || {
+            let found = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let found = list_network();
+                CoUninitialize();
+                found
+            };
+            if let Ok(rows) = &found { save_cache(rows); }
+            if let Some(n) = NET.lock().unwrap().as_mut() {
+                if let Ok(rows) = found { n.rows = rows; }
+                (n.at, n.scanning) = (Some(Instant::now()), false);
+            }
+            unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), super::WM_NETDONE, WPARAM(0), LPARAM(0)); }
+        });
+    }
+
+    /// The computers of the shell's Network folder: name and address of each. Blocks: for worker threads.
+    unsafe fn list_network() -> Result<Vec<NetRow>> {
+        use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+        unsafe {
+            let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?;
+            let (items, cut) = enumerate(&folder)?;
+            if let (true, Some(e)) = (items.is_empty(), cut) { return Err(e); }
+            Ok(items.iter().filter_map(|it| {
+                if it.GetAttributes(SFGAO_FOLDER).ok()?.0 & SFGAO_FOLDER.0 == 0 { return None; }
+                Some(NetRow { name: name_of(it, SIGDN_NORMALDISPLAY)?, addr: name_of(it, SIGDN_DESKTOPABSOLUTEPARSING)?, icon: icon_index(it) })
+            }).collect())
+        }
+    }
+
+    /// The shell's small-icon index of an item: the icon Explorer draws for that computer or NAS. -1 when it has none.
+    unsafe fn icon_index(it: &IShellItem) -> i32 {
+        use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW};
+        unsafe {
+            let Ok(pidl) = SHGetIDListFromObject(it) else { return -1 };
+            let mut fi: SHFILEINFOW = std::mem::zeroed();
+            let ok = SHGetFileInfoW(pidl as *const u16, 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON) != 0;
+            CoTaskMemFree(Some(pidl as *const c_void));
+            if ok { fi.iIcon } else { -1 }
         }
     }
 
@@ -921,6 +1080,60 @@ mod sh {
         }
     }
 
+    const MENU_EJECT: u32 = 0x9100;
+
+    /// The letter of `paths` when it is a single drive root on a USB disk.
+    fn usb_disk(paths: &[PathBuf]) -> Option<char> {
+        let [p] = paths else { return None };
+        let s = p.to_string_lossy();
+        let letter = s.chars().next().filter(|c| c.is_ascii_alphabetic() && s[1..].trim_end_matches('\\') == ":")?.to_ascii_uppercase();
+        winrust_common::usb::drives().into_iter().any(|d| d.letters.contains(&letter)).then_some(letter)
+    }
+
+    /// Puts our Eject in place of the shell's, under the shell's own words: its verb ejects the medium only, which can
+    /// leave writes behind in the cache. False when the menu has none.
+    unsafe fn take_eject(cm: &IContextMenu, menu: HMENU) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemID, GetMenuStringW, InsertMenuW, MF_BYPOSITION, MF_STRING};
+        unsafe {
+            for i in 0..GetMenuItemCount(Some(menu)).max(0) {
+                let id = GetMenuItemID(menu, i);
+                if id == 0 || id > 0x7FFF {
+                    continue;
+                }
+                let mut verb = [0u16; 32];
+                if cm.GetCommandString(id as usize - 1, GCS_VERBW, None, PSTR(verb.as_mut_ptr() as *mut u8), verb.len() as u32).is_err() {
+                    continue;
+                }
+                if !String::from_utf16_lossy(&verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)]).eq_ignore_ascii_case("eject") {
+                    continue;
+                }
+                let mut text = [0u16; 128];
+                let n = GetMenuStringW(menu, i as u32, Some(&mut text), MF_BYPOSITION).max(0) as usize;
+                let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
+                let _ = InsertMenuW(menu, i as u32, MF_BYPOSITION | MF_STRING, MENU_EJECT as usize, PCWSTR(text[..=n.min(127)].as_ptr()));
+                return true;
+            }
+            false
+        }
+    }
+
+    /// Hands the device to arasaka-shell, which removes it and says how it went; without it, removes it on a thread
+    /// (Windows may take a few seconds) and says so.
+    fn eject(h: isize, letter: char) {
+        use winrust_common::usb;
+        if usb::ask_shell(letter) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let text = match usb::eject(letter) {
+                Ok(()) => winrust_common::tf!("{}: можно безопасно извлечь.", "{}: can be safely removed.", fr: "{} : peut être retiré en toute sécurité.", ja: "{}: を安全に取り外すことができます。", pt: "{}: pode ser removido com segurança.", zh: "{}: 可以安全移除。", letter),
+                Err(usb::Kept::Gone) => winrust_common::tf!("{}: больше не подключён.", "{}: is no longer connected.", fr: "{} : n'est plus connecté.", ja: "{}: は接続されていません。", pt: "{}: não está mais conectado.", zh: "{}: 已不再连接。", letter),
+                Err(usb::Kept::InUse) => winrust_common::t!("Устройство используется. Закройте открытые на нём файлы и повторите.", "The device is in use. Close the files open on it and try again.", fr: "Le périphérique est utilisé. Fermez les fichiers ouverts dessus et réessayez.", ja: "デバイスは使用中です。開いているファイルを閉じてから再試行してください。", pt: "O dispositivo está em uso. Feche os arquivos abertos nele e tente novamente.", zh: "设备正在使用中。请关闭其上打开的文件后重试。").to_string(),
+            };
+            super::warn(h as _, &text);
+        });
+    }
+
     unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         unsafe { (*(lp.0 as *mut Vec<isize>)).push(h.0 as isize); }
         TRUE
@@ -1024,6 +1237,7 @@ mod sh {
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
             strip_system_zip(menu);
             if extra.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
+            let usb = usb_disk(paths).filter(|_| take_eject(&cm, menu));
             if !extra.is_empty() {
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
                 for (id, text) in extra.iter().rev() {
@@ -1040,6 +1254,10 @@ mod sh {
             drop(_guard);
             if id == 0 || extra.iter().any(|e| e.0 as i32 == id) {
                 return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
+            }
+            if let (Some(letter), MENU_EJECT) = (usb, id as u32) {
+                eject(hwnd.0 as isize, letter);
+                return Ok(MenuChoice::Dismissed);
             }
             if id > 0 {
                 let verb = if undoable { command_verb(&cm, id) } else { None };
@@ -1182,6 +1400,7 @@ mod sh {
 
                 strip_system_zip(menu);
                 if extra_owned.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
+                let usb = usb_disk(&paths_owned).filter(|_| take_eject(&cm, menu));
                 if !extra_owned.is_empty() {
                     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
                     for (id, text) in extra_owned.iter().rev() {
@@ -1199,6 +1418,11 @@ mod sh {
                 let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
                 drop(_guard);
 
+                if let (Some(letter), MENU_EJECT) = (usb, id as u32) {
+                    signal(Ok(MenuChoice::Dismissed));
+                    eject(main_raw, letter);
+                    return;
+                }
                 if id == 0 || extra_owned.iter().any(|e| e.0 as i32 == id) {
                     if !desktop && GetForegroundWindow() == host {
                         let _ = SetForegroundWindow(HWND(main_raw as *mut c_void));
@@ -1365,6 +1589,323 @@ mod sh {
         }
     }
 
+    /// Drags things inside the archive `arc` out as virtual files (ZipData): nothing is unpacked before a target reads it.
+    pub fn drag_zip(h: *mut c_void, arc: &Path, names: &[String]) -> Result<()> {
+        let items = super::zipx::pick_some(arc, names).map_err(|e| Error::new(E_FAIL, e))?;
+        descriptors(&items)?; // a path too long for a descriptor fails here, not at the drop
+        let data: IDataObject = ZipData { h: h as isize, arc: arc.to_path_buf(), names: names.to_vec(), items, real: RefCell::new(None), kept: RefCell::new(vec![]) }.into();
+        unsafe { SHDoDragDrop(Some(HWND(h)), &data, None, DROPEFFECT_COPY)?; }
+        Ok(())
+    }
+
+    fn clip_format(name: PCWSTR) -> u16 { unsafe { RegisterClipboardFormatW(name) as u16 } }
+
+    fn format(cf: u16, tymed: TYMED, lindex: i32) -> FORMATETC {
+        FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex, tymed: tymed.0 as u32 }
+    }
+
+    fn global_medium(bytes: &[u8]) -> Result<STGMEDIUM> {
+        unsafe {
+            let hg = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), GlobalLock(hg) as *mut u8, bytes.len());
+            let _ = GlobalUnlock(hg);
+            Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) })
+        }
+    }
+
+    /// The FileGroupDescriptorW of `items`: folders as directory entries, files with their size and time, paths with
+    /// backslashes, so a target makes the folders and puts each file under its own.
+    fn descriptors(items: &[super::zipx::Picked]) -> Result<Vec<u8>> {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+        let mut out = (items.len() as u32).to_le_bytes().to_vec();
+        for it in items {
+            let mut d = FILEDESCRIPTORW::default();
+            let name: Vec<u16> = it.rel.replace('/', "\\").encode_utf16().collect();
+            let mut file_name = [0u16; 260]; // the struct is packed: filled here, then copied in
+            if name.len() >= file_name.len() { return Err(Error::new(E_FAIL, format!("{}: the path is too long to drag out", it.rel))); }
+            file_name[..name.len()].copy_from_slice(&name);
+            d.cFileName = file_name;
+            let ft = super::zipx::dos_to_filetime(it.time);
+            d.dwFlags = (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0) as u32;
+            if !it.dir { d.dwFlags |= FD_FILESIZE.0 as u32; }
+            if ft != 0 { d.dwFlags |= FD_WRITESTIME.0 as u32; }
+            d.dwFileAttributes = if it.dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
+            d.ftLastWriteTime = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+            (d.nFileSizeHigh, d.nFileSizeLow) = ((it.size >> 32) as u32, it.size as u32);
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<FILEDESCRIPTORW>()) });
+        }
+        Ok(out)
+    }
+
+    /// Things inside a .zip dragged out as virtual files (FileGroupDescriptorW + FileContents, a copy): the target reads each
+    /// file through an EntryStream. A target that only takes real files asks for CF_HDROP instead: they are unpacked to the
+    /// temp folder then, once, on a worker while this thread keeps serving messages and COM calls.
+    #[implement(IDataObject)]
+    struct ZipData {
+        h: isize,
+        arc: PathBuf,
+        names: Vec<String>,
+        items: Vec<super::zipx::Picked>,
+        real: RefCell<Option<IDataObject>>,
+        kept: RefCell<Vec<(FORMATETC, STGMEDIUM)>>, // what the drag helper stores on it (the drag image)
+    }
+
+    impl Drop for ZipData {
+        fn drop(&mut self) {
+            for (_, m) in self.kept.get_mut() { unsafe { ReleaseStgMedium(m) }; }
+        }
+    }
+
+    impl ZipData {
+        fn formats(&self) -> Vec<FORMATETC> {
+            let mut v = vec![
+                format(clip_format(CFSTR_FILEDESCRIPTORW), TYMED_HGLOBAL, -1),
+                format(clip_format(CFSTR_FILECONTENTS), TYMED_ISTREAM, -1),
+                format(clip_format(CFSTR_PREFERREDDROPEFFECT), TYMED_HGLOBAL, -1),
+            ];
+            if self.hdrop() { v.push(format(CF_HDROP.0, TYMED_HGLOBAL, -1)); }
+            v.extend(self.kept.borrow().iter().map(|k| k.0));
+            v
+        }
+
+        /// Real files are offered for a small selection only: some targets ask for them on hover, and a big one would be
+        /// unpacked to the temp folder just for that.
+        fn hdrop(&self) -> bool {
+            const HDROP_MAX: u64 = 200 << 20;
+            self.items.iter().map(|it| it.size).sum::<u64>() < HDROP_MAX
+        }
+
+        /// The shell's data object for a temp-folder copy of the selection, made at the first ask. Esc stops the unpacking.
+        fn real(&self) -> Result<IDataObject> {
+            if let Some(o) = self.real.borrow().clone() { return Ok(o); }
+            let (arc, names) = (self.arc.clone(), self.names.clone());
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let t = std::thread::spawn({ let stop = stop.clone(); move || super::materialize(&arc, &names, &stop) });
+            // the drop target waits for this answer: the window keeps painting meanwhile
+            let done = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&t));
+            loop {
+                match unsafe { CoWaitForMultipleHandles((COWAIT_DISPATCH_WINDOW_MESSAGES.0 | COWAIT_DISPATCH_CALLS.0) as u32, 100, &[done]) } {
+                    Err(e) if e.code() == RPC_S_CALLPENDING => {
+                        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+                        if unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0 { stop.store(true, std::sync::atomic::Ordering::Relaxed); }
+                    }
+                    _ => break,
+                }
+            }
+            let paths = t.join().map_err(|_| Error::from(E_FAIL))?.map_err(|e| Error::new(E_FAIL, e))?;
+            let o: IDataObject = ui(HWND(self.h as *mut c_void), &paths)?;
+            *self.real.borrow_mut() = Some(o.clone());
+            Ok(o)
+        }
+    }
+
+    impl IDataObject_Impl for ZipData_Impl {
+        fn GetData(&self, f: *const FORMATETC) -> Result<STGMEDIUM> {
+            let f = unsafe { *f };
+            let has = |t: TYMED| f.tymed & t.0 as u32 != 0;
+            if f.cfFormat == clip_format(CFSTR_FILEDESCRIPTORW) && has(TYMED_HGLOBAL) { return global_medium(&descriptors(&self.items)?); }
+            if f.cfFormat == clip_format(CFSTR_FILECONTENTS) && has(TYMED_ISTREAM) {
+                let it = usize::try_from(f.lindex).ok().and_then(|i| self.items.get(i)).ok_or(Error::from(DV_E_LINDEX))?;
+                let entry = it.entry.clone().ok_or(Error::from(DV_E_LINDEX))?;
+                let s: IStream = EntryStream { arc: self.arc.clone(), entry, size: it.size, rx: RefCell::new(None), chunk: RefCell::new((vec![], 0)), pos: std::cell::Cell::new(0) }.into();
+                return Ok(STGMEDIUM { tymed: TYMED_ISTREAM.0 as u32, u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(s)) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) });
+            }
+            if f.cfFormat == clip_format(CFSTR_PREFERREDDROPEFFECT) && has(TYMED_HGLOBAL) { return global_medium(&DROPEFFECT_COPY.0.to_le_bytes()); }
+            if f.cfFormat == CF_HDROP.0 && has(TYMED_HGLOBAL) && self.hdrop() { return unsafe { self.real()?.GetData(&f) }; }
+            if let Some((_, m)) = self.kept.borrow().iter().find(|k| k.0.cfFormat == f.cfFormat && has(TYMED_HGLOBAL)) {
+                let copy = unsafe { OleDuplicateData(HANDLE(m.u.hGlobal.0), CLIPBOARD_FORMAT(f.cfFormat), GMEM_MOVEABLE) };
+                if copy.is_invalid() { return Err(E_OUTOFMEMORY.into()); }
+                return Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(copy.0) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) });
+            }
+            Err(DV_E_FORMATETC.into())
+        }
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
+            let f = unsafe { *f };
+            if self.formats().iter().any(|k| k.cfFormat == f.cfFormat && k.tymed & f.tymed != 0) { S_OK } else { DV_E_FORMATETC }
+        }
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+            unsafe { (*out).ptd = std::ptr::null_mut() };
+            E_NOTIMPL
+        }
+        fn SetData(&self, f: *const FORMATETC, m: *const STGMEDIUM, release: BOOL) -> Result<()> {
+            let (f, m) = unsafe { (*f, &*m) };
+            if m.tymed != TYMED_HGLOBAL.0 as u32 { return Err(E_NOTIMPL.into()); }
+            let mine = if release.as_bool() {
+                m.clone() // ours to release from here
+            } else {
+                let copy = unsafe { OleDuplicateData(HANDLE(m.u.hGlobal.0), CLIPBOARD_FORMAT(f.cfFormat), GMEM_MOVEABLE) };
+                if copy.is_invalid() { return Err(E_OUTOFMEMORY.into()); }
+                STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(copy.0) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) }
+            };
+            let mut kept = self.kept.borrow_mut();
+            if let Some(i) = kept.iter().position(|k| k.0.cfFormat == f.cfFormat) { unsafe { ReleaseStgMedium(&mut kept.remove(i).1) }; }
+            kept.push((f, mine));
+            Ok(())
+        }
+        fn EnumFormatEtc(&self, dir: u32) -> Result<IEnumFORMATETC> {
+            if dir != DATADIR_GET.0 as u32 { return Err(E_NOTIMPL.into()); }
+            unsafe { SHCreateStdEnumFmtEtc(&self.formats()) }
+        }
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<'_, IAdviseSink>) -> Result<u32> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+        fn DUnadvise(&self, _: u32) -> Result<()> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+        fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+    }
+
+    /// One file of a zip drag, unpacked on a worker as the target reads it. Forward only: the data is never all in memory.
+    #[implement(IStream)]
+    struct EntryStream {
+        arc: PathBuf,
+        entry: super::zipx::Entry,
+        size: u64,
+        rx: RefCell<Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>, // None = the entry could not be unpacked
+        chunk: RefCell<(Vec<u8>, usize)>,
+        pos: std::cell::Cell<u64>,
+    }
+
+    /// Unpacks `entry` on a worker into a small bounded queue; it stops when the reader goes away.
+    fn unpack_entry(arc: PathBuf, entry: super::zipx::Entry) ->std::sync::mpsc::Receiver<Option<Vec<u8>>> {
+        struct Chunks(std::sync::mpsc::SyncSender<Option<Vec<u8>>>);
+        impl std::io::Write for Chunks {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.send(Some(b.to_vec())).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        std::thread::spawn(move || {
+            let mut w = std::io::BufWriter::with_capacity(1 << 18, Chunks(tx.clone()));
+            if super::zipx::read_entry(&arc, &entry, &mut w).is_err(){ let _ = tx.send(None); }
+        });
+        rx
+    }
+
+    impl ISequentialStream_Impl for EntryStream_Impl {
+        fn Read(&self, pv: *mut c_void, cb: u32, read: *mut u32) -> HRESULT {
+            let mut rx = self.rx.borrow_mut();
+            let rx = rx.get_or_insert_with(|| unpack_entry(self.arc.clone(), self.entry.clone()));
+            let mut chunk = self.chunk.borrow_mut();
+            let out = unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, cb as usize) };
+            let mut n = 0;
+            while n < out.len() {
+                if chunk.1 == chunk.0.len() {
+                    match rx.recv() {
+                        Ok(Some(v)) => *chunk = (v, 0),
+                        Ok(None) => return E_FAIL,
+                        Err(_) => break, // all of it was read
+                    }
+                    continue;
+                }
+                let k = (chunk.0.len() - chunk.1).min(out.len() - n);
+                out[n..n + k].copy_from_slice(&chunk.0[chunk.1..chunk.1 + k]);
+                chunk.1 += k;
+                n += k;
+            }
+            self.pos.set(self.pos.get() + n as u64);
+            if !read.is_null() { unsafe { *read = n as u32 }; }
+            if n < out.len() { S_FALSE } else { S_OK }
+        }
+        fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT { STG_E_ACCESSDENIED }
+    }
+
+    impl IStream_Impl for EntryStream_Impl {
+        fn Seek(&self, mv: i64, origin: STREAM_SEEK, new: *mut u64) -> Result<()> {
+            let pos = self.pos.get();
+            let to = match origin { STREAM_SEEK_SET => mv, STREAM_SEEK_CUR => pos as i64 + mv, STREAM_SEEK_END => self.size as i64 + mv, _ => -1 };
+            if to != pos as i64 { return Err(STG_E_INVALIDFUNCTION.into()); }
+            if !new.is_null() { unsafe { *new = pos }; }
+            Ok(())
+        }
+        fn SetSize(&self, _: u64) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn CopyTo(&self, to: Ref<'_, IStream>, cb: u64, read: *mut u64, written: *mut u64) -> Result<()> {
+            let to = to.ok()?;
+            let (mut buf, mut total) = (vec![0u8; 1 << 16], 0u64);
+            while total < cb {
+                let mut n = 0u32;
+                ISequentialStream_Impl::Read(self, buf.as_mut_ptr() as _, (cb - total).min(buf.len() as u64) as u32, &mut n).ok()?;
+                if n == 0 { break; }
+                unsafe { to.Write(buf.as_ptr() as _, n, None).ok()? };
+                total += n as u64;
+            }
+            for p in [read, written] { if !p.is_null() { unsafe { *p = total }; } }
+            Ok(())
+        }
+        fn Commit(&self, _: &STGC) -> Result<()> { Ok(()) }
+        fn Revert(&self) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> Result<()> { Err(STG_E_INVALIDFUNCTION.into()) }
+        fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> Result<()> { Err(STG_E_INVALIDFUNCTION.into()) }
+        fn Stat(&self, s: *mut STATSTG, _: &STATFLAG) -> Result<()> {
+            unsafe {
+                *s = std::mem::zeroed();
+                (*s).r#type = STGTY_STREAM.0 as u32;
+                (*s).cbSize = self.size;
+            }
+            Ok(())
+        }
+        fn Clone(&self) -> Result<IStream> { Err(E_NOTIMPL.into()) }
+    }
+
+    /// The items of a FileGroupDescriptorW: name (a relative path), folder or not, size and time when given.
+    fn parse_descriptors(b: &[u8]) -> Vec<super::jobs::Incoming> {
+        let Some(n) = b.get(..4).map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize) else { return vec![] };
+        let size = size_of::<FILEDESCRIPTORW>();
+        (0..n).map_while(|i| b.get(4 + i * size..4 + (i + 1) * size)).map(|raw| {
+            let d: FILEDESCRIPTORW = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const _) };
+            let name = d.cFileName;
+            let has = |f: FD_FLAGS| d.dwFlags & f.0 as u32 != 0;
+            let ticks = (d.ftLastWriteTime.dwHighDateTime as u64) << 32 | d.ftLastWriteTime.dwLowDateTime as u64;
+            super::jobs::Incoming {
+                name: String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]),
+                dir: has(FD_ATTRIBUTES) && d.dwFileAttributes & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                size: has(FD_FILESIZE).then_some((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64),
+                time: ticks.checked_sub(116_444_736_000_000_000).filter(|_| has(FD_WRITESTIME)).map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(t * 100)),
+            }
+        }).collect()
+    }
+
+    fn read_descriptors(o: &IDataObject) -> Result<Vec<super::jobs::Incoming>> {
+        unsafe {
+            let mut m = o.GetData(&format(clip_format(CFSTR_FILEDESCRIPTORW), TYMED_HGLOBAL, -1))?;
+            let p = GlobalLock(m.u.hGlobal) as *const u8;
+            let bytes = if p.is_null() { vec![] } else { std::slice::from_raw_parts(p, windows::Win32::System::Memory::GlobalSize(m.u.hGlobal)).to_vec() };
+            let _ = GlobalUnlock(m.u.hGlobal);
+            ReleaseStgMedium(&mut m);
+            Ok(parse_descriptors(&bytes))
+        }
+    }
+
+    /// An IStream as io::Read, for the worker that writes a virtual-file drop.
+    struct StreamRead(IStream);
+    impl std::io::Read for StreamRead {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let mut n = 0u32;
+            let hr = unsafe { self.0.Read(b.as_mut_ptr() as _, b.len() as u32, Some(&mut n)) };
+            if hr.is_err() { Err(std::io::Error::other(hr.message())) } else { Ok(n as usize) }
+        }
+    }
+
+    /// The data of virtual file `i`, as a stream or a memory block (the two media sources give).
+    fn contents(o: &IDataObject, i: usize) -> std::io::Result<Box<dyn std::io::Read>> {
+        unsafe {
+            let fmt = format(clip_format(CFSTR_FILECONTENTS), TYMED(TYMED_ISTREAM.0 | TYMED_HGLOBAL.0), i as i32);
+            let mut m = o.GetData(&fmt).map_err(|e| std::io::Error::other(e.message()))?;
+            let r: std::io::Result<Box<dyn std::io::Read>> = if m.tymed == TYMED_ISTREAM.0 as u32 && let Some(s) = (*m.u.pstm).clone() {
+                let _ = s.Seek(0, STREAM_SEEK_SET, None); // some sources hand it over at its end
+                Ok(Box::new(StreamRead(s)))
+            } else if m.tymed == TYMED_HGLOBAL.0 as u32 {
+                let p = GlobalLock(m.u.hGlobal) as *const u8;
+                let v = if p.is_null() { vec![] } else { std::slice::from_raw_parts(p, windows::Win32::System::Memory::GlobalSize(m.u.hGlobal)).to_vec() };
+                let _ = GlobalUnlock(m.u.hGlobal);
+                Ok(Box::new(std::io::Cursor::new(v)))
+            } else {
+                Err(std::io::Error::other("the source gives this item in a form that cannot be saved"))
+            };
+            ReleaseStgMedium(&mut m);
+            r
+        }
+    }
+
     fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
         unsafe {
             let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
@@ -1447,6 +1988,36 @@ mod sh {
             if super::desk() { unsafe { super::desk_alpha::request_render(list) }; }
         }
 
+        /// Virtual files (Outlook attachments, browser downloads, files inside an archive) written into `to` by a job.
+        /// false = none offered, or a job already runs.
+        fn receive_virtual(&self, o: &IDataObject, to: &std::path::Path) -> bool {
+            let Ok(items) = read_descriptors(o) else { return false };
+            if items.is_empty() || super::jobs::busy() { return false; }
+            unsafe {
+                use windows::Win32::System::Com::{Marshal::CoMarshalInterThreadInterfaceInStream, StructuredStorage::CoGetInterfaceAndReleaseStream};
+                let Ok(s) = CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, o) else { return false };
+                // a source that can wait is told the drop goes on after Drop returns, so it keeps its data meanwhile
+                let wait = o.cast::<IDataObjectAsyncCapability>().ok().filter(|a| a.GetAsyncMode().is_ok_and(|m| m.as_bool()) && a.StartOperation(None).is_ok()).is_some();
+                let s = s.into_raw() as usize;
+                super::jobs::receive(self.main, to.to_path_buf(), items, move |write| {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let s = IStream::from_raw(s as *mut c_void);
+                    let o = CoGetInterfaceAndReleaseStream::<_, IDataObject>(&s);
+                    std::mem::forget(s); // released by the call above
+                    let r = match &o {
+                        Ok(o) => write(&mut |i| contents(o, i)),
+                        Err(e) => Err(e.message()),
+                    };
+                    if wait && let Ok(a) = o.as_ref().map(|o| o.cast::<IDataObjectAsyncCapability>()) && let Ok(a) = a {
+                        let _ = a.EndOperation(if r.is_ok() { S_OK } else { E_FAIL }, None, DROPEFFECT_COPY.0);
+                    }
+                    drop(o);
+                    CoUninitialize();
+                    r
+                })
+            }
+        }
+
         fn unlight(&self) {
             if self.own == super::ui::nav_window() { super::ui::nav_hot(-1); super::ui::nav_pin_hot(false); } else { self.light(-1); }
         }
@@ -1477,7 +2048,9 @@ mod sh {
 
     impl IDropTarget_Impl for DropT_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-            let paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            // virtual files (out of a zip): asking for their CF_HDROP would unpack them just for this hover
+            let paths = o.ok().ok().filter(|o| unsafe { o.QueryGetData(&format(clip_format(CFSTR_FILEDESCRIPTORW), TYMED_HGLOBAL, -1)) } != S_OK)
+                .and_then(|o| hdrop_paths(o).ok()).unwrap_or_default();
             self.pin_ok.set(!paths.is_empty() && paths.iter().all(|p| p.is_dir()));
             *self.dragged.borrow_mut() = paths;
             unsafe {
@@ -1530,6 +2103,18 @@ mod sh {
                 self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             };
+            if !super::is_bin(&to) && super::jobs::busy() && read_descriptors(o.ok()?).is_ok_and(|i| !i.is_empty()) {
+                super::jobs::note(super::arasaka::tr("An operation is in progress, drop again once it has finished", "Une opération est en cours, redéposez quand elle sera terminée"));
+                unsafe { *e = DROPEFFECT_NONE };
+                self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                return Ok(());
+            }
+            // virtual files first: a source that offers both (our own zip drag) would otherwise unpack to the temp folder
+            if !super::is_bin(&to) && self.receive_virtual(o.ok()?, &to) {
+                unsafe { *e = DROPEFFECT_COPY };
+                self.notify_drop(&o, pt, DROPEFFECT_COPY);
+                return Ok(());
+            }
             let paths = hdrop_paths(o.ok()?)?;
             if super::is_bin(&to) {
                 // onto the Recycle Bin icon: into the bin, undoable, like Explorer
@@ -1810,6 +2395,74 @@ mod sh {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        /// What a drop reads from a FileGroupDescriptorW: names, folders, sizes and times, and nothing past a short block.
+        #[test]
+        fn descriptors_read_back() {
+            use super::super::zipx::Picked;
+            let p = |rel: &str, dir: bool, size: u64, time: (u16, u16)| Picked { rel: rel.into(), entry: None, dir, size, time };
+            let bytes = super::descriptors(&[p("dir", true, 0, (0, 0x21)), p("dir/sub/a.txt", false, 5_000_000_000, (0x6000, 0x5A21))]).unwrap();
+            let got = super::parse_descriptors(&bytes);
+            assert_eq!(got.iter().map(|i| (i.name.as_str(), i.dir, i.size)).collect::<Vec<_>>(), [("dir", true, None), (r"dir\sub\a.txt", false, Some(5_000_000_000))]);
+            assert!(got[0].time.is_none() && got[1].time.is_some());
+            assert_eq!(super::parse_descriptors(&bytes[..bytes.len() - 1]).len(), 1, "a cut-off block gives what is whole");
+            assert!(super::parse_descriptors(&[1, 0]).is_empty());
+        }
+
+        /// A zip drag as a target sees it: the descriptors, and each file's data read through its stream.
+        #[test]
+        fn a_zip_drag_hands_over_virtual_files() {
+            use super::*;
+            let d = std::env::temp_dir().join(format!("rx-zipdrag-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect(); // more than one queued chunk
+            std::fs::write(d.join("big.bin"), &big).unwrap();
+            std::fs::write(d.join("s.txt"), "small").unwrap();
+            let z = d.join("a.zip");
+            let mut w = super::super::zipx::Writer::new(std::fs::File::create(&z).unwrap());
+            w.add_prepared(super::super::zipx::prepare("dir/sub/big.bin".into(), &d.join("big.bin")).unwrap()).unwrap();
+            w.add_prepared(super::super::zipx::prepare("dir/s.txt".into(), &d.join("s.txt")).unwrap()).unwrap();
+            w.finish().unwrap();
+            let items = super::super::zipx::pick_some(&z, &["dir".to_string()]).unwrap();
+            let data: IDataObject = ZipData { h: 0, arc: z.clone(), names: vec!["dir".into()], items, real: RefCell::new(None), kept: RefCell::new(vec![]) }.into();
+            unsafe {
+                let mut m = data.GetData(&format(clip_format(CFSTR_FILEDESCRIPTORW), TYMED_HGLOBAL, -1)).unwrap();
+                let p = GlobalLock(m.u.hGlobal) as *const u8;
+                let n = *(p as *const u32) as usize;
+                let fds = std::slice::from_raw_parts(p.add(4) as *const FILEDESCRIPTORW, n);
+                let got: Vec<(String, bool, u64)> = fds.iter().map(|f| {
+                    let name = f.cFileName;
+                    let len = name.iter().position(|&c| c == 0).unwrap();
+                    (String::from_utf16_lossy(&name[..len]), f.dwFileAttributes & 0x10 != 0, (f.nFileSizeHigh as u64) << 32 | f.nFileSizeLow as u64)
+                }).collect();
+                let _ = GlobalUnlock(m.u.hGlobal);
+                ReleaseStgMedium(&mut m);
+                assert_eq!(got, [("dir".into(), true, 0), (r"dir\s.txt".into(), false, 5), (r"dir\sub".into(), true, 0), (r"dir\sub\big.bin".into(), false, 3_000_000)]);
+                let read_all = |i: i32| -> Vec<u8> {
+                    let mut m = data.GetData(&format(clip_format(CFSTR_FILECONTENTS), TYMED_ISTREAM, i)).unwrap();
+                    let s = (*m.u.pstm).clone().unwrap();
+                    let (mut out, mut buf) = (vec![], vec![0u8; 100_000]);
+                    loop {
+                        let mut n = 0u32;
+                        s.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n)).ok().unwrap();
+                        if n == 0 { break; }
+                        out.extend_from_slice(&buf[..n as usize]);
+                    }
+                    ReleaseStgMedium(&mut m);
+                    out
+                };
+                assert_eq!(read_all(1), b"small");
+                assert!(read_all(3) == big, "the big file comes out whole");
+                assert!(data.GetData(&format(clip_format(CFSTR_FILECONTENTS), TYMED_ISTREAM, 0)).is_err(), "a folder has no contents");
+                assert_eq!(data.QueryGetData(&format(CF_HDROP.0, TYMED_HGLOBAL, -1)), S_OK, "real files on request");
+                let huge = vec![super::super::zipx::Picked { rel: "huge.bin".into(), entry: None, dir: false, size: 300 << 20, time: (0, 0x21) }];
+                let big: IDataObject = ZipData { h: 0, arc: z.clone(), names: vec!["huge.bin".into()], items: huge, real: RefCell::new(None), kept: RefCell::new(vec![]) }.into();
+                assert_ne!(big.QueryGetData(&format(CF_HDROP.0, TYMED_HGLOBAL, -1)), S_OK, "no temp copy of a big selection");
+                assert!(big.GetData(&format(CF_HDROP.0, TYMED_HGLOBAL, -1)).is_err());
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
@@ -1838,7 +2491,7 @@ mod desk {
     }
 
     pub fn pos_file() -> PathBuf {
-        PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\desktop-icons.txt")
+        winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"rust-explorer\desktop-icons.txt")
     }
 
     /// Saved icon positions: name -> (x, y), from the top left of the primary monitor's icon area.
@@ -2044,7 +2697,7 @@ mod desk {
         let Some(at) = at else { return false };
         let mut pt = POINT { x: at.0, y: at.1 };
         unsafe { ScreenToClient(list, &mut pt) };
-        let (_, dir, paths) = selected();
+        let (_, _, paths) = selected();
         let mut sel = vec![];
         let mut i = -1isize;
         loop {
@@ -2059,7 +2712,6 @@ mod desk {
         if tgt >= 0 && !sel.contains(&(tgt as usize)) {
             let target = ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.dir || r.name == BIN).map(|r| st.dir.join(&r.name)));
             if let Some(t) = target.filter(|_| !paths.is_empty()) {
-                let _ = dir;
                 if is_bin(&t) { delete_in_background(h, &paths); } // onto the Recycle Bin icon: into the bin
                 else { move_to(h, &paths, &t); }
                 unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
@@ -2255,20 +2907,24 @@ mod desk {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if m == winrust_common::fg::WM_FORCE { winrust_common::fg::take_foreground(h); return 0; }
+        if !desk() && let Some(r) = winrust_common::caption::message(h, m, wp, lp) { return r; }
         if !desk() && m != WM_NULL && m == pins::changed_msg() {
             if wp != h as usize { ui::nav_refresh_pins(); }
             return 0;
         }
-        if !desk() && m == WM_ACTIVATE && (wp & 0xffff) != WA_INACTIVE as usize {
-            ui::nav_refresh_pins();
+        if !desk() && m == WM_ACTIVATE {
+            let active = (wp & 0xffff) != WA_INACTIVE as usize;
+            if active { ui::nav_refresh_pins(); }
+            watch::activated(h, active);
         }
         let style_changed = m == winrust_common::style::msg();
         let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
             && winrust_common::style::refresh_windows_look();
         if style_changed || windows_changed {
             // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
-            if style_changed { winrust_common::style::reload(); }
-            if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); winrust_common::icons::apply(h, 1); }
+            if style_changed && desk() { winrust_common::style::reload(); } // a folder window's caption::message read it
+            if desk() { refit_desktop(h); InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); winrust_common::icons::apply(h, 1); }
             return 0;
         }
         match m {
@@ -2289,9 +2945,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ui::restyle(h);
                     let r = &*(lp as *const RECT);
                     SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                    let mut client = RECT::default();
-                    GetClientRect(h, &mut client);
-                    ui::layout_children(client.right, client.bottom);
+                    ui::layout_children(h);
                     // Layout normally fills the Name column; across a DPI change, scale the user's actual widths instead.
                     for (i, width) in widths.into_iter().enumerate() {
                         put(main_list, LVM_SETCOLUMNWIDTH, i, (width * dpi + old / 2) / old);
@@ -2312,6 +2966,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 } else if wp == SPI_SETWORKAREA as usize {
                     place_desk_list(ST.with_borrow(|st| st.list));
                 }
+                refit_desktop(h);
                 0
             }
             // mouse buttons 4 / 5 (and keyboard media keys) arrive as APPCOMMAND_BROWSER_BACKWARD / _FORWARD
@@ -2333,21 +2988,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_SIZE => {
                 let list = ST.with_borrow(|st| st.list);
-                let (cw, ch) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
+                if !desk() { watch::sized(h, wp == SIZE_MINIMIZED as usize); }
                 if desk() {
+                    let (cw, ch) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
                     place_desk_list(list);
                     desk::size_workerw(cw, ch);
                     desk::check_live(h, list);
                 } else {
-                    ui::layout_children(cw, ch);
+                    ui::layout_children(h);
                     InvalidateRect(h, ptr::null(), 0);
                 }
                 0
             }
-            WM_PAINT if !desk() => { ui::paint_status(h); 0 }
+            WM_PAINT | WM_PRINTCLIENT if !desk() => { ui::paint_main(h, winrust_common::look::printed(m, wp)); 0 }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-                if c.dwData != TAB_MAGIC || c.lpData.is_null() { return 0; }
+                if c.dwData != TAB_MAGIC || c.lpData.is_null() || CLOSING.load(Relaxed) { return 0; } // closing: the sender opens its own window
                 let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 // later: a slow folder must not hold up the sender
                 PostMessageW(h, WM_TAB, Box::into_raw(Box::new(String::from_utf16_lossy(&s))) as usize, 0);
@@ -2367,6 +3023,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             ui::WM_UI => on_ui(h, wp, lp),
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): debounce so bus resets don't stall (#186)
             0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { SetTimer(h, 9, 400, None); 1 }
+            0x0219 if desk() && matches!(wp, 0x8000 | 0x8004) => { winrust_common::recycle::rescan(); 1 } // the bin watch follows the drives
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);
@@ -2390,6 +3047,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); 0 }
             WM_RETRY => { retry_rename(h); 0 }
+            WM_NETDONE => {
+                if sh::is_network(&cur_dir()) { reload(h); }
+                ui::status_dirty(h);
+                0
+            }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             WM_NET => {
                 let (p, ok) = *Box::from_raw(wp as *mut (PathBuf, bool));
@@ -2399,13 +3061,25 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
+            WM_FROMZIP => {
+                match *Box::from_raw(wp as *mut (Result<Vec<PathBuf>, String>, FromZip)) {
+                    (Err(e), _) => warn(h, &e),
+                    (Ok(mut v), FromZip::Open) => activate(h, v.remove(0), false),
+                    (Ok(v), FromZip::Copy) => { let _ = sh::clip_set(h, &v, false); }
+                }
+                0
+            }
             WM_JOB => {
                 let done = *Box::from_raw(wp as *mut jobs::JobDone);
                 if done.invalidate_undo { record_unsupported(); }
                 else if let Some(undo) = done.undo { record(undo); }
-                reload(h);
-                ui::status_dirty(h);
+                let closing = CLOSING.load(Relaxed);
+                if !closing {
+                    reload(h);
+                    ui::status_dirty(h);
+                }
                 if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
+                if closing { DestroyWindow(h); }
                 0
             }
             WM_NAV => {
@@ -2427,6 +3101,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if era == GEN.load(Relaxed) {
                     let (list, row) = ST.with_borrow_mut(|st| (st.list, st.rows.iter_mut().position(|r| r.dir && r.name == name).inspect(|&i| st.rows[i].size = n)));
                     if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
+                }
+                0
+            }
+            WM_ICON => {
+                let (era, row, icon) = *Box::from_raw(wp as *mut (u32, usize, i32));
+                if era == GEN.load(Relaxed) {
+                    let list = ST.with_borrow_mut(|st| { if let Some(r) = st.rows.get_mut(row) { r.icon = icon; } st.list });
+                    put(list, LVM_REDRAWITEMS, row, row as isize);
                 }
                 0
             }
@@ -2454,7 +3136,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_GO => {
                 let (edit, list) = ST.with_borrow(|st| (st.edit, st.list));
-                if wp == 13 {
+                if wp == VK_RETURN as usize {
                     let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
                     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) as usize;
                     let text = String::from_utf16_lossy(&buf[..n]);
@@ -2487,7 +3169,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_CLIPBOARDUPDATE => { PostMessageW(h, clipcue::WM_CLIPCUE, 0, 0); 0 }
             clipcue::WM_CLIPCUE => { clipcue::refresh(); 0 }
             WM_TIMER if wp == MOVE_TIMER => { finish_move(h); 0 }
-            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == watch::POLL_TIMER => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == watch::SETTLE_TIMER => { watch::settle(h); 0 }
+            watch::WM_FOLDERCHANGED if !desk() => { watch::changed(h, wp, lp); 0 }
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
                 if !desk::dragging() && put(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) == 0 {
@@ -2504,19 +3188,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
-            WM_TIMER if desk() && wp == 7 => {
-                follow_wallpaper(h);
-                let list = ST.with_borrow(|st| st.list);
-                if set_desktop_spacing(list) { reload(h); }
-                desk::check_live(h, list);
-                follow_bin(list);
-                0
-            }
+            WM_TIMER if desk() && wp == 7 => { desk::check_live(h, ST.with_borrow(|st| st.list)); 0 }
+            WM_BINCHANGED => { follow_bin(ST.with_borrow(|st| st.list)); 0 }
+            WM_WALLCHANGED => { if wp == 1 { show_new_wall(h) } else { follow_wallpaper(h) } 0 }
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
             WM_CLOSE if defer_move_close() => 0,
-            WM_DESTROY => { GEN.fetch_add(1, Relaxed); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_CLOSE if jobs::busy() => {
+                CLOSING.store(true, Relaxed);
+                ui::status_dirty(h);
+                0
+            }
+            WM_DESTROY => { GEN.fetch_add(1, Relaxed); if !desk() { watch::stop(h); } if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -2534,6 +3218,33 @@ fn namespace_target() -> Option<String> {
 /// `--bin`, or the Recycle Bin's own address (`::{645FF040-...}`, `shell:RecycleBinFolder`) from Start, search or a shortcut.
 fn bin_wanted() -> bool {
     env::args().any(|a| a == "--bin") || namespace_target().is_some_and(|t| { let l = t.to_lowercase(); l.contains("645ff040-5081-101b-9f08-00aa002f954e") || l.ends_with("recyclebinfolder") })
+}
+
+/// Mounts the disk image `p` and opens its drive in the file manager. An attach that needs an administrator asks
+/// through UAC; an image attached already keeps its drive and is opened as it is.
+fn mount_open(p: &Path) {
+    let attached = match mount::attach(p) {
+        Err(e) if mount::needs_admin(e) => runas_wait(&format!("--mount \"{}\"", p.display())) == Some(0),
+        _ => true,
+    };
+    match attached.then(|| mount::letter(p)).flatten() {
+        Some(l) => { let _ = std::process::Command::new(winrust_common::file_manager().unwrap_or_else(|| env::current_exe().unwrap_or_default())).arg(format!("{l}:\\")).spawn(); }
+        None => warn(ptr::null_mut(), t!("Образ диска не удалось подключить", "The disk image could not be mounted", fr: "L'image disque n'a pas pu être montée")),
+    }
+}
+
+/// This exe with `args` as administrator (UAC asks), waited for: its exit code, None when refused.
+fn runas_wait(args: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    let (f, a, v) = (w(&env::current_exe().ok()?.to_string_lossy()), w(args), w("runas"));
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.lpParameters = a.as_ptr(); sei.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut sei) } == 0 || sei.hProcess.is_null() { return None; }
+    let mut code = 1;
+    unsafe { WaitForSingleObject(sei.hProcess, INFINITE); GetExitCodeProcess(sei.hProcess, &mut code); CloseHandle(sei.hProcess); }
+    Some(code)
 }
 
 fn focus_is_text_input(root: HWND) -> bool {
@@ -2572,26 +3283,36 @@ unsafe fn toggle_fullscreen(h: HWND) { unsafe {
 }}
 
 fn main() {
+    // an elevated copy asked by mount_open: it attaches the image and ends
+    if env::args().nth(1).as_deref() == Some("--mount") {
+        let code = env::args().nth(2).map_or(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER, |p| mount::attach(Path::new(&p)).err().unwrap_or(0));
+        std::process::exit(code as i32);
+    }
+    // the copy gets the user's own environment: under the render bench it would leave the sandbox
+    if !winrust_common::bench::on() && winrust_common::launch::drop_admin() {
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--settings") {
         return winrust_common::settings::open_and_wait(&env::args().nth(2).unwrap_or_default());
     }
+    // a disk image handed over (RustyFiles' double click, a shortcut): mounted here, not by shell32's verb
+    if let Some(img) = env::args().nth(1).map(PathBuf::from).filter(|p| p.is_file() && mount::kind(p).is_some()) {
+        return mount_open(&img);
+    }
     let bin = bin_wanted();
     if let Some(t) = namespace_target().filter(|t| !bin && !is_this_pc_address(t)) {
-        // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)
-        // Only the "open" verb of folders is ours: control.exe and explorer.exe <address> both come back here through it
-        // (an endless control.exe <-> rust-explorer loop, flickering cursor). The "explore" verb still has Explorer's own
-        // handler, so it shows the panel / Recycle Bin in a real Explorer window. The hop mark stops any loop that remains.
-        if env::var_os("RX_NS_HOP").is_none() {
-            let addr = if t.starts_with("::") { format!("shell:{t}") } else { t };
-            unsafe { env::set_var("RX_NS_HOP", "1") }; // inherited by whatever the shell starts from here
-            let (f, v) = (w(&addr), w("explore"));
-            let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-            sei.fMask = 0x0000_0100 | 0x0000_0400; // SEE_MASK_NOASYNC (we exit right after) | SEE_MASK_FLAG_NO_UI
-            sei.lpVerb = v.as_ptr();
-            sei.lpFile = f.as_ptr();
-            sei.nShow = SW_SHOWNORMAL;
-            unsafe { ShellExecuteExW(&mut sei) };
+        sh::init();
+        let me = env::current_exe().unwrap_or_default();
+        const HOP: &str = "RX_NS_HOP";
+        match ns::guard(ns::resolve(&t), env::var_os(HOP).is_some()) {
+            ns::Place::Folder(p) => { let _ = std::process::Command::new(me).arg(p).spawn(); }
+            ns::Place::Ours(arg) => { let _ = std::process::Command::new(me).arg(arg).spawn(); }
+            ns::Place::Settings(uri) => winrust_common::settings::open_and_wait(uri),
+            ns::Place::Applet(cpl) => { let _ = std::process::Command::new("rundll32.exe").arg(format!("shell32.dll,Control_RunDLL {cpl}")).env(HOP, "1").spawn(); }
+            ns::Place::Link(uri) => {
+                unsafe { env::set_var(HOP, "1") }; // inherited by what the shell starts for it; this process ends here
+                unsafe { ShellExecuteW(ptr::null_mut(), ptr::null(), w(uri).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+            }
         }
         return;
     }
@@ -2611,6 +3332,7 @@ fn main() {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
         ui::gdiplus_start();
+        arasaka::load_fonts();
         ui::dark_mode();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
         if bin { sh::init(); return recycle::run(); } // OLE: for dragging out
@@ -2618,7 +3340,7 @@ fn main() {
         let cls = w("RustExplorer");
         if desktop {
             // a Progman window of ours up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
-            winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
+            winrust_common::settings::wait_for_explorer(winrust_common::settings::EXPLORER_WAIT);
         }
         // desktop without a wallpaper file shows black, not window white
         // desktop: COLOR_BACKGROUND, the user's solid colour when there is no picture, never black (#108, #111)
@@ -2645,9 +3367,10 @@ fn main() {
                 SORT_ASC.store(a, Relaxed);
             }
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
-            let p = winrust_common::place::centered(ui::sc(1000), ui::sc(660));
+            let p = winrust_common::place::centered(ui::dp(ui::dims().window[0]), ui::dp(ui::dims().window[1]));
             let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, 0 as _, 0 as _, inst, ptr::null());
             winrust_common::icons::apply(win, 1);
+            if let Some(out) = winrust_common::bench::snapshot_dir() { return bench::shoot(win, &out); }
             match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
@@ -2766,6 +3489,16 @@ mod tests {
             (PathBuf::new(), Some("Cargo.toml".into())));
     }
     #[test]
+    fn the_network_folder_is_virtual() {
+        use std::path::{Path, PathBuf};
+        use super::sh::{computer_address, is_network};
+        assert!(is_network(Path::new("Network")) && !is_network(Path::new(r"C:\Network")));
+        assert_eq!(computer_address(Path::new(r"Network\NAS")), Some(PathBuf::from(r"\\NAS")));
+        assert_eq!(computer_address(Path::new("Network")), None);
+        assert_eq!(computer_address(Path::new(r"C:\NAS")), None);
+    }
+
+    #[test]
     fn a_tab_request_names_the_folder_and_the_file() {
         assert_eq!(super::parse_tab("C:\\a\0b.txt"), Some(("C:\\a".into(), Some("b.txt".into()))));
         assert_eq!(super::parse_tab("C:\\a\0"), Some(("C:\\a".into(), None)));
@@ -2879,9 +3612,11 @@ mod tests {
         assert_eq!(names(&z.join("inner")), ["f.txt"]);
         assert!(rows_of(&d.join("nothing.zip")).is_none());
         let paths = [z.join("inner").join("f.txt"), z.join("top.txt")];
-        let real = real_paths(&paths).unwrap();
+        let (arc, inner) = zip_names(&paths).unwrap();
+        let real = materialize(&arc, &inner, &AtomicBool::new(false)).unwrap();
+        assert!(materialize(&arc, &inner, &AtomicBool::new(true)).is_err(), "stopped");
         assert!(real.iter().all(|p| p.is_file() && fs::read_to_string(p).unwrap() == "hello"), "{real:?}");
-        assert_eq!(real_paths(&[d.join("f.txt")]).unwrap(), [d.join("f.txt")], "ordinary files stay as they are");
+        assert!(zip_names(&[d.join("f.txt")]).is_none(), "ordinary files stay as they are");
         assert!(zip_names(&[z.join("top.txt"), d.join("f.txt")]).is_none(), "mixed selections are not archive selections");
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(real[0].parent().unwrap());

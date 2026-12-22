@@ -183,7 +183,7 @@ pub struct App {
     pub icon_big: nwg::Icon,
     pub data: RefCell<Data>,
     pub ui: RefCell<Ui>,
-    pub fonts: Fonts,
+    pub fonts: RefCell<Fonts>,
     pub scale: f64,
     pub edit_brush: Cell<isize>,
     pub search_rect: Cell<R>,
@@ -227,26 +227,45 @@ impl App {
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
         let s = g.s;
         let px = |v: f64| (v * s).round() as i32;
-        let nav_w = px(if ui.nav_open { NAV_W_OPEN } else { NAV_W });
+        let nav_w = px(if ui.nav_open { rail_open() } else { rail_w() });
         let nav = R::new(0, 0, nav_w, h);
-        let nav_toggle = R::new(0, px(6.0), px(NAV_W), px(6.0 + 44.0));
-        let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, px(56.0 + i as f64 * 44.0), nav_w, px(56.0 + i as f64 * 44.0 + 44.0))).collect();
-        let band = R::new(nav_w, 0, w, px(BAND_H));
-        let title = R::new(band.l + px(20.0), 0, band.l + px(320.0), band.b);
+        let (pitch, first) = (steps(&[S7, S4, S5]), steps(&[S7, S4, S7]));
+        let nav_toggle = R::new(0, px(steps(&[S3])), px(rail_w()), px(steps(&[S3]) + pitch));
+        let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, px(first + i as f64 * pitch), nav_w, px(first + (i + 1) as f64 * pitch))).collect();
+        let band = R::new(nav_w, 0, w, px(band_h()));
+        let title = R::new(band.l + px(steps(&[S6, S2])), 0, band.r, band.b);
         // кнопки справа налево
-        let mut buttons = vec![];
-        let mut right = band.r - px(12.0);
-        for (btn, label, glyph) in page_buttons(ui.page).into_iter().rev() {
-            let bw = if label.is_empty() { px(36.0) } else { g.text_w(label, Font::Ui) + px(48.0) };
-            let r = R::new(right - bw, px(10.0), right, px(10.0 + 32.0));
-            buttons.push((r, btn, label, glyph));
-            right -= bw + px(4.0);
+        let place = |labels: bool| {
+            let mut buttons = vec![];
+            let mut right = band.r - px(steps(&[S5]));
+            for (btn, label, glyph) in page_buttons(ui.page).into_iter().rev() {
+                let label = if labels { label } else { "" };
+                let bw = if label.is_empty() { px(steps(&[S7, S4, S2])) } else { g.text_w(label, Font::Ui) + px(steps(&[S7, S4, S6])) };
+                let r = R::new(right - bw, px(steps(&[S4, S1])), right, px(steps(&[S7, S4, S4, S1])));
+                buttons.push((r, btn, label, glyph));
+                right -= bw + px(steps(&[S2]));
+            }
+            buttons.reverse();
+            buttons
+        };
+        let left_of = |b: &[(R, Btn, &str, char)]| b.first().map_or(band.r, |b| b.0.l);
+        // the field holds its whole hint beside its glyph, whatever the font
+        let least = px(search_min()).max(g.text_w(search_hint(), Font::Ui) + px(steps(&[S7, S4, S6])));
+        // a wide font widens the buttons: past the room the field needs they keep their glyphs only
+        let mut buttons = place(true);
+        if ui.page_has_search() && left_of(&buttons) - px(steps(&[S5])) - (title.l + px(190.0)) < least {
+            buttons = place(false);
         }
-        buttons.reverse();
-        let btn_left = buttons.first().map_or(band.r, |b| b.0.l);
-        let sw = px(440.0).min((btn_left - title.l - px(220.0)).max(px(160.0)));
-        let sx = (band.l + btn_left) / 2 - sw / 2 + px(60.0);
-        let search = R::new(sx.max(title.l + px(190.0)), px(10.0), (sx.max(title.l + px(190.0))) + sw, px(10.0 + 32.0));
+        let btn_left = left_of(&buttons);
+        let (room_l, room_r) = (title.l + px(190.0), btn_left - px(steps(&[S5])));
+        let sw = px(440.0).min(room_r - room_l).max(least);
+        let centred = (band.l + btn_left) / 2 - sw / 2 + px(steps(&[S7, S4, S7, S2]));
+        // the field stands after the whole title when there is room, never past the buttons, its hint whole
+        let after_title = title.l + g.text_w(page_title(ui.page), Font::Title) + px(steps(&[S5]));
+        let sl = centred.max(after_title).min(room_r - sw).max(room_l);
+        let search = R::new(sl, px(steps(&[S4, S1])), sl + sw.min(room_r - sl).max(px(steps(&[S7, S4, S7, S4, S6]))), px(steps(&[S7, S4, S4, S1])));
+        // the title ends with an ellipsis before the field or the buttons
+        let title = R::new(title.l, 0, if ui.page_has_search() { sl } else { btn_left } - px(steps(&[S3])), band.b);
         let body = R::new(nav_w, band.b, w, h);
         let mut lay = Lay {
             client: R::new(0, 0, w, h),
@@ -278,13 +297,35 @@ impl App {
             let hh = px(if ui.page == Page::Processes { 56.0 } else { 36.0 });
             lay.header = R::new(body.l, body.t, body.r, body.t + hh);
             lay.rows_area = R::new(body.l, body.t + hh, body.r, body.b);
-            let fixed: f64 = (0..cols.len()).map(|i| col_width(&d.cfg, ui.page, i, cols[i].w)).sum();
-            let rest = (body.w() as f64 - fixed * s).max(px(140.0) as f64);
+            let least = px(140.0);
+            let mut ws: Vec<i32> = (0..cols.len()).map(|i| px(col_width(&d.cfg, ui.page, i, cols[i].w))).collect();
+            let flexible = cols.iter().any(|c| c.w == 0.0);
+            // a text column the user has not resized widens to its widest cell from the flexible column's room, or the
+            // free room past the last column; the columns that nearly fit come first
+            let mut spare = body.w() - ws.iter().sum::<i32>() - if flexible { least } else { 0 };
+            let pad = 2 * px(steps(&[S4]));
+            let mut grows: Vec<(i32, usize)> = cols
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|&(i, c)| c.w > 0.0 && c.align == Align::Left && c.metric.is_none() && col_width(&d.cfg, ui.page, i, c.w) == c.w)
+                .map(|(i, c)| {
+                    let mut seen = HashSet::new();
+                    let cells = ui.rows.iter().filter_map(|r| r.cells.get(i)).filter(|t| seen.insert(t.as_str())).map(|t| g.text_w(t, Font::Ui));
+                    (cells.chain([g.text_w(c.title, Font::Semibold)]).max().unwrap_or(0) + pad - ws[i], i)
+                })
+                .collect();
+            grows.sort_unstable();
+            for (grow, i) in grows {
+                let grow = grow.clamp(0, spare.max(0));
+                ws[i] += grow;
+                spare -= grow;
+            }
+            let rest = (body.w() - ws.iter().sum::<i32>()).max(least);
             let mut x = body.l;
             lay.col_x.push(x);
-            for (i, c) in cols.iter().enumerate() {
-                let w = col_width(&d.cfg, ui.page, i, c.w);
-                x += if c.w == 0.0 { rest as i32 } else { px(w) };
+            for (c, w) in cols.iter().zip(ws) {
+                x += if c.w == 0.0 { rest } else { w };
                 lay.col_x.push(x);
             }
             lay.vbar = lay.rows_area;
@@ -294,19 +335,19 @@ impl App {
                 // «Сводка графиков»: список ресурсов убран, график занимает всю страницу
                 if d.cfg.summary {
                     lay.perf_list = R::new(body.l, body.t, body.l, body.b);
-                    lay.perf_main = R::new(body.l + px(16.0), body.t + px(8.0), body.r - px(16.0), body.b - px(8.0));
+                    lay.perf_main = R::new(body.l + px(steps(&[S6])), body.t + px(steps(&[S4])), body.r - px(steps(&[S6])), body.b - px(steps(&[S4])));
                 } else {
                     lay.perf_list = R::new(body.l, body.t, body.l + px(268.0), body.b);
                     let n = perf_kinds(d).len().max(1) as i32;
-                    let item_h = px(76.0).min((body.h() - px(16.0)) / n); // при множестве устройств пункты сжимаются
-                    lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l + px(6.0), body.t + px(8.0) + i * item_h, lay.perf_list.r - px(6.0), body.t + px(8.0) + (i + 1) * item_h)).collect();
-                    lay.perf_main = R::new(lay.perf_list.r + px(24.0), body.t + px(16.0), body.r - px(24.0), body.b - px(12.0));
+                    let item_h = px(steps(&[S7, S4, S7, S4, S5])).min((body.h() - px(steps(&[S6]))) / n); // при множестве устройств пункты сжимаются
+                    lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l + px(steps(&[S3])), body.t + px(steps(&[S4])) + i * item_h, lay.perf_list.r - px(steps(&[S3])), body.t + px(steps(&[S4])) + (i + 1) * item_h)).collect();
+                    lay.perf_main = R::new(lay.perf_list.r + px(steps(&[S7])), body.t + px(steps(&[S6])), body.r - px(steps(&[S7])), body.b - px(steps(&[S5])));
                 }
             }
             Page::Settings => {
                 let ids = [SettingId::Theme, SettingId::Tray, SettingId::Autostart, SettingId::Etw, SettingId::GpuTemp];
-                let cw = (body.w() - px(48.0)).min(px(900.0));
-                lay.setting_cards = ids.iter().enumerate().map(|(i, id)| (R::new(body.l + px(24.0), body.t + px(16.0) + i as i32 * px(76.0), body.l + px(24.0) + cw, body.t + px(16.0) + i as i32 * px(76.0) + px(66.0)), *id)).collect();
+                let cw = (body.w() - px(steps(&[S7, S4, S6]))).min(px(900.0));
+                lay.setting_cards = ids.iter().enumerate().map(|(i, id)| (R::new(body.l + px(steps(&[S7])), body.t + px(steps(&[S6])) + i as i32 * px(steps(&[S7, S4, S7, S4, S5])), body.l + px(steps(&[S7])) + cw, body.t + px(steps(&[S6])) + i as i32 * px(steps(&[S7, S4, S7, S4, S5])) + px(steps(&[S7, S4, S7, S4, S1]))), *id)).collect();
             }
             _ => {}
         }
@@ -332,30 +373,30 @@ impl App {
     fn content_height(&self, g: &G, ui: &Ui, lay: &Lay, d: &Data) -> f64 {
         match ui.page {
             Page::Insights => {
-                let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
-                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(32.0)) + g.px(34.0)) as f64).sum::<f64>() + g.px(32.0) as f64
+                let w = (lay.body.w() - g.sp(&[S7, S4, S6])).min(g.px(900.0));
+                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.sp(&[S7, S4])) + g.sp(&[S7, S4, S1])) as f64).sum::<f64>() + g.sp(&[S7, S4]) as f64
             }
-            _ => ui.rows.len() as f64 * g.px(ROW_H) as f64,
+            _ => ui.rows.len() as f64 * g.px(row_h()) as f64,
         }
     }
 
     // ================= рисование =================
-    pub fn paint(&self, hwnd: HWND) {
+    pub fn paint(&self, hwnd: HWND, printed: winapi::shared::windef::HDC) {
         let (Ok(d), Ok(mut ui)) = (self.data.try_borrow(), self.ui.try_borrow_mut()) else {
             unsafe { InvalidateRect(hwnd, null(), 0) };
             return;
         };
         unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let (w, h) = (rc.right, rc.bottom);
+            let p = winrust_common::look::Painting::new(hwnd as _, printed as _);
+            let hdc = p.dc as winapi::shared::windef::HDC;
+            let c = winrust_common::caption::content(hwnd as _);
+            let (w, h) = (c.right - c.left, c.bottom - c.top);
             if w > 0 && h > 0 {
                 let mem = winapi::um::wingdi::CreateCompatibleDC(hdc);
                 let bmp = winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h);
                 let old = winapi::um::wingdi::SelectObject(mem, bmp as *mut _);
-                let g = G { dc: mem, s: self.scale, th: ui.th, fonts: &self.fonts };
+                let fonts = self.fonts.borrow();
+                let g = G { dc: mem, s: self.scale, th: ui.th, fonts: &fonts };
                 let lay = self.compute_layout(&g, &ui, &d, w, h);
                 // прокрутка не должна выходить за содержимое
                 let area_h = if ui.has_table() { lay.rows_area.h() } else { lay.body.h() } as f64;
@@ -372,26 +413,31 @@ impl App {
                 self.draw_nav(&g, &ui, &lay);
                 self.draw_overlay(&g, &ui, lay.client);
                 self.draw_run_dialog(&g, &ui, &lay);
-                winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
+                winapi::um::wingdi::BitBlt(hdc, c.left, c.top, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
                 winapi::um::wingdi::SelectObject(mem, old);
                 winapi::um::wingdi::DeleteObject(bmp as *mut _);
                 winapi::um::wingdi::DeleteDC(mem);
                 if let Some(path) = layout_log_path() {
                     // только для автотестов: где лежат кнопки, шапка и первая строка (физические пиксели клиентской области)
-                    let mut t = format!("scale={}\nrow0={:?}\nheader={:?}\n", self.scale, (lay.rows_area.l, lay.rows_area.t, lay.rows_area.r, lay.rows_area.b), (lay.header.l, lay.header.t, lay.header.r, lay.header.b));
+                    let at = |r: &R| (r.l + c.left, r.t + c.top, r.r + c.left, r.b + c.top);
+                    let mut t = format!("scale={}\nrow0={:?}\nheader={:?}\n", self.scale, at(&lay.rows_area), at(&lay.header));
                     for (r, b, _, _) in &lay.buttons {
-                        t += &format!("{:?}={},{},{},{}\n", b, r.l, r.t, r.r, r.b);
+                        let (l, tp, rr, bt) = at(r);
+                        t += &format!("{:?}={l},{tp},{rr},{bt}\n", b);
                     }
                     for (i, r) in lay.nav_items.iter().enumerate() {
-                        t += &format!("nav{i}={},{},{},{}\n", r.l, r.t, r.r, r.b);
+                        let (l, tp, rr, bt) = at(r);
+                        t += &format!("nav{i}={l},{tp},{rr},{bt}\n");
                     }
-                    t += &format!("toggle={},{},{},{}\ncols={:?}\n", lay.nav_toggle.l, lay.nav_toggle.t, lay.nav_toggle.r, lay.nav_toggle.b, lay.col_x);
-                    t += &format!("run={},{},{},{}\nrunok={},{},{},{}\n", lay.run_panel.l, lay.run_panel.t, lay.run_panel.r, lay.run_panel.b, lay.run_ok.l, lay.run_ok.t, lay.run_ok.r, lay.run_ok.b);
+                    let (l, tp, rr, bt) = at(&lay.nav_toggle);
+                    t += &format!("toggle={l},{tp},{rr},{bt}\ncols={:?}\n", lay.col_x.iter().map(|x| x + c.left).collect::<Vec<_>>());
+                    let ((l, tp, rr, bt), (ol, ot, or, ob)) = (at(&lay.run_panel), at(&lay.run_ok));
+                    t += &format!("run={l},{tp},{rr},{bt}\nrunok={ol},{ot},{or},{ob}\n");
                     let _ = std::fs::write(path, t);
                 }
+                winrust_common::caption::paint(hwnd as _, hdc as _);
                 ui.lay = Some(lay);
             }
-            EndPaint(hwnd, &ps);
         }
         drop(ui);
         self.place_search();
@@ -407,9 +453,13 @@ impl App {
         let r = lay.search;
         if self.search_rect.get() != r || self.search.visible() != show {
             self.search_rect.set(r);
-            let lg = |v: i32| (v as f64 / s).round() as i32;
-            self.search.set_position(lg(r.l) + 10, lg(r.t) + 7);
-            self.search.set_size((lg(r.w()) - 44).max(40) as u32, 20);
+            // in pixels: nwg's own positions follow the system DPI, not the window's scale
+            let p = |v: f64| (v * s).round() as i32;
+            let c = self.content();
+            let eh = p(steps(&[S6, S2]));
+            if let Some(e) = self.search.handle.hwnd() {
+                unsafe { SetWindowPos(e, std::ptr::null_mut(), r.l + c.l + p(steps(&[S4, S1])), r.t + c.t + (r.h() - eh) / 2, (r.w() - p(steps(&[S7, S4, S5]))).max(p(steps(&[S7, S4, S4]))), eh, SWP_NOZORDER | SWP_NOACTIVATE) };
+            }
             self.search.set_visible(show);
         }
     }
@@ -473,6 +523,14 @@ impl App {
         }
     }
 
+    /// The client area under the caption, in pixels.
+    fn content(&self) -> R {
+        self.win.handle.hwnd().map_or(R::new(0, 0, 0, 0), |h| {
+            let c = winrust_common::caption::content(h as _);
+            R::new(c.left, c.top, c.right, c.bottom)
+        })
+    }
+
     /// Ставит поле ввода поверх нарисованной рамки (как `place_search` для панели поиска).
     pub fn place_run_input(&self) {
         let ui = self.ui.borrow();
@@ -482,9 +540,12 @@ impl App {
         let r = lay.run_input;
         if self.run_rect.get() != r || self.run_input.visible() != show {
             self.run_rect.set(r);
-            let lg = |v: i32| (v as f64 / s).round() as i32;
-            self.run_input.set_position(lg(r.l) + 2, lg(r.t) + 4);
-            self.run_input.set_size((lg(r.w()) - 4).max(40) as u32, 22);
+            // in pixels, under the caption: as `place_search`
+            let p = |v: f64| (v * s).round() as i32;
+            let c = self.content();
+            if let Some(e) = self.run_input.handle.hwnd() {
+                unsafe { SetWindowPos(e, std::ptr::null_mut(), r.l + c.l + p(2.0), r.t + c.t + p(4.0), (r.w() - p(4.0)).max(p(40.0)), p(22.0), SWP_NOZORDER | SWP_NOACTIVATE) };
+            }
             self.run_input.set_visible(show);
         }
     }
@@ -534,19 +595,19 @@ impl App {
                     return (0..cols.len()).find(|&i| x >= lay.col_x[i] && x < lay.col_x[i + 1]).map_or(Hit::None, Hit::Header);
                 }
                 if lay.rows_area.contains(x, y) {
-                    let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
-                    if content > lay.rows_area.h() as f64 && x >= lay.rows_area.r - (10.0 * self.scale) as i32 {
+                    let content = ui.rows.len() as f64 * (row_h() * self.scale).round();
+                    if content > lay.rows_area.h() as f64 && x >= lay.rows_area.r - (steps(&[S4, S1]) * self.scale) as i32 {
                         return Hit::VBar;
                     }
-                    let i = ((y - lay.rows_area.t) as f64 + ui.scroll) / (ROW_H * self.scale).round();
+                    let i = ((y - lay.rows_area.t) as f64 + ui.scroll) / (row_h() * self.scale).round();
                     let i = i.floor() as usize;
                     if i < ui.rows.len() {
                         let r = &ui.rows[i];
                         if r.header {
                             return Hit::None; // a section heading is no row to select
                         }
-                        let chev_x = lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
-                        if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (4.0 * self.scale) as i32 && x < chev_x + (22.0 * self.scale) as i32 {
+                        let chev_x = lay.col_x[0] + (steps(&[S5]) * self.scale) as i32 + r.depth as i32 * (steps(&[S6, S3]) * self.scale) as i32;
+                        if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (steps(&[S2]) * self.scale) as i32 && x < chev_x + (steps(&[S6, S3]) * self.scale) as i32 {
                             return Hit::Chevron(i);
                         }
                         return Hit::Row(i);
@@ -601,10 +662,10 @@ impl App {
         ui.hit = hit;
         if let Some((sy, s0)) = ui.drag
             && let Some(lay) = ui.lay.clone() {
-                let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
+                let content = ui.rows.len() as f64 * (row_h() * self.scale).round();
                 let area = lay.rows_area.h() as f64;
                 if content > area {
-                    let thumb = ((area / content) * area).max(24.0 * self.scale);
+                    let thumb = ((area / content) * area).max(steps(&[S7]) * self.scale);
                     ui.scroll = (s0 + (y - sy) as f64 * (content - area) / (area - thumb)).clamp(0.0, content - area);
                     redraw = true;
                 }
@@ -785,7 +846,7 @@ impl App {
 
     pub fn on_wheel(&self, delta: i16) {
         let mut ui = self.ui.borrow_mut();
-        ui.scroll -= delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale).round();
+        ui.scroll -= delta as f64 / 120.0 * 3.0 * (row_h() * self.scale).round();
         ui.tip = None;
         drop(ui);
         self.invalidate();
@@ -831,7 +892,8 @@ impl App {
     }
 
     fn to_screen(&self, hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
-        let mut p = winapi::shared::windef::POINT { x, y };
+        let c = winrust_common::caption::content(hwnd as _);
+        let mut p = winapi::shared::windef::POINT { x: x + c.left, y: y + c.top };
         unsafe { ClientToScreen(hwnd, &mut p) };
         (p.x, p.y)
     }
@@ -866,7 +928,7 @@ impl App {
             let ui = self.ui.borrow();
             ui.sel.as_ref().and_then(|k| ui.rows.iter().position(|r| &r.key == k))
         };
-        let step = ((self.ui.borrow().lay.as_ref().map_or(10, |l| l.rows_area.h()) as f64 / (ROW_H * self.scale).round()) as usize).max(1);
+        let step = ((self.ui.borrow().lay.as_ref().map_or(10, |l| l.rows_area.h()) as f64 / (row_h() * self.scale).round()) as usize).max(1);
         let target = match vk as i32 {
             VK_DOWN => Some(cur.map_or(0, |c| (c + 1).min(n - 1))),
             VK_UP => Some(cur.map_or(0, |c| c.saturating_sub(1))),
@@ -906,7 +968,7 @@ impl App {
             ui.sel = Some(ui.rows[t].key.clone());
             // держим выбранную строку в видимой области
             if let Some(lay) = ui.lay.clone() {
-                let rh = (ROW_H * self.scale).round();
+                let rh = (row_h() * self.scale).round();
                 let (top, bot) = (t as f64 * rh, (t as f64 + 1.0) * rh);
                 if top < ui.scroll {
                     ui.scroll = top;
@@ -938,6 +1000,7 @@ impl App {
             let mut d = self.data.borrow_mut();
             match p {
                 Page::Startup => d.load_startup(),
+                Page::Boost => crate::boost::refresh(),
                 Page::History => d.load_history(),
                 _ => {}
             }
@@ -1087,7 +1150,7 @@ impl App {
         match id {
             SettingId::Theme => {
                 let ctl_l = r.r - (200.0 * self.scale) as i32;
-                let seg = ((x - ctl_l) / (((200.0 * self.scale) as i32 - (16.0 * self.scale) as i32) / 3).max(1)).clamp(0, 2);
+                let seg = ((x - ctl_l) / (((200.0 * self.scale) as i32 - (steps(&[S6]) * self.scale) as i32) / 3).max(1)).clamp(0, 2);
                 self.do_act(Act::SetTheme(seg as u8));
             }
             SettingId::Tray => self.do_act(Act::ToggleTray),
@@ -1578,7 +1641,7 @@ impl App {
     }
 
     fn confirm(&self, text: &str) -> bool {
-        let p = nwg::MessageParams { title: t!("Подтверждение", "Confirmation", ja: "確認", pt: "Confirmação", zh: "确认", es: "Confirmación", de: "Bestätigung", tr: "Onay", tw: "確認"), content: text, buttons: nwg::MessageButtons::YesNo, icons: nwg::MessageIcons::Warning };
+        let p = nwg::MessageParams { title: t!("Подтверждение", "Confirmation", fr: "Confirmation", ja: "確認", pt: "Confirmação", zh: "确认", es: "Confirmación", de: "Bestätigung", tr: "Onay", tw: "確認"), content: text, buttons: nwg::MessageButtons::YesNo, icons: nwg::MessageIcons::Warning };
         nwg::modal_message(&self.win, &p) == nwg::MessageChoice::Yes
     }
 
@@ -1627,10 +1690,14 @@ impl App {
                 _ => sys::system_dark(),
             }
         };
-        let th = theme(dark);
+        let th = theme();
         self.ui.borrow_mut().th = th;
+        *self.fonts.borrow_mut() = Fonts::new(self.scale);
+        if let Some(e) = self.search.handle.hwnd() {
+            unsafe { SendMessageW(e, WM_SETFONT, self.fonts.borrow().get(Font::Ui) as usize, 1) };
+        }
         if let Some(h) = self.win.handle.hwnd() {
-            sys::set_titlebar(h, th);
+            unsafe { winrust_common::caption::attach(h as _) };
         }
         unsafe {
             let old = self.edit_brush.replace(winapi::um::wingdi::CreateSolidBrush(th.panel.c()) as isize);
@@ -1701,7 +1768,7 @@ impl App {
     pub fn ask_tray(&self) -> Option<bool> {
         let text = t!(
             "Оставить диспетчер задач работать в трее при закрытии окна?\n\nВ трее он продолжает собирать историю и применять правила. Изменить это можно в настройках или в меню значка в трее.",
-            "Keep Task Manager running in the tray when you close the window?\n\nIn the tray it keeps collecting history and applying rules. You can change this later in Settings or in the tray icon's menu.",
+            "Keep Task Manager running in the tray when you close the window?\n\nIn the tray it keeps collecting history and applying rules. You can change this later in Settings or in the tray icon's menu.", fr: "Garder le Gestionnaire des tâches dans la zone de notification quand vous fermez la fenêtre ?\n\nIl continue d'y collecter l'historique et d'appliquer les règles. Vous pourrez changer cela dans les Paramètres ou le menu de son icône.",
             ja: "ウィンドウを閉じたときにタスク マネージャーをトレイで動作させたままにしますか?\n\nトレイでは履歴の収集とルールの適用を続けます。この設定は後で [設定] またはトレイ アイコンのメニューで変更できます。",
             pt: "Manter o Gerenciador de Tarefas em execução na bandeja ao fechar a janela?\n\nNa bandeja ele continua coletando o histórico e aplicando as regras. Você pode mudar isso depois em Configurações ou no menu do ícone da bandeja.",
             zh: "关闭窗口时让任务管理器继续在托盘中运行吗？\n\n在托盘中它会继续收集历史记录并执行规则。以后可以在设置或托盘图标的菜单中更改。", es: "¿Mantener el Administrador de tareas en la bandeja al cerrar la ventana?\n\nEn la bandeja sigue guardando el historial y aplicando las reglas. Puedes cambiarlo después en Configuración o en el menú del icono de la bandeja.", de: "Task-Manager im Infobereich weiterlaufen lassen, wenn Sie das Fenster schließen?\n\nIm Infobereich sammelt er weiter den Verlauf und wendet Regeln an. Sie können das später in den Einstellungen oder im Menü des Symbols im Infobereich ändern.", fr: "Garder le Gestionnaire des tâches actif dans la zone de notification après la fermeture de la fenêtre ?\n\nDans la zone de notification, il continue à collecter l’historique et à appliquer les règles. Vous pourrez modifier ce choix plus tard dans Paramètres ou dans le menu de l’icône de notification.", tr: "Pencereyi kapattığında Görev Yöneticisi tepside çalışmaya devam etsin mi?\n\nTepside geçmiş toplamayı ve kuralları uygulamayı sürdürür. Bunu sonra Ayarlar'dan veya tepsi simgesinin menüsünden değiştirebilirsin.", tw: "關閉視窗時，讓工作管理員繼續在系統匣中執行嗎？\n\n在系統匣中它會持續收集歷程記錄並套用規則。您之後可於「設定」或系統匣圖示的右鍵選單中變更此選項。"

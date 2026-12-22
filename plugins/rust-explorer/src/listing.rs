@@ -78,12 +78,12 @@ pub(super) fn flip_marker(k: &Path) {
 /// One window, every folder a tab of it (#313).
 pub(super) fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
 
-pub(super) fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
+pub(super) fn mixed_marker() -> PathBuf { winrust_common::env_dir("APPDATA").unwrap_or_default().join("rust-explorer").join("folders-mixed") }
 
-pub(super) fn group_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date") }
+pub(super) fn group_marker() -> PathBuf { winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"rust-explorer\group-by-date") }
 
 /// The user turned date grouping off in Downloads (the menu switch there): without this Downloads is grouped like Explorer's.
-pub(super) fn group_off_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date-off") }
+pub(super) fn group_off_marker() -> PathBuf { winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"rust-explorer\group-by-date-off") }
 
 pub(super) fn downloads_dir() -> Option<PathBuf> {
     thread_local!(static DIR: std::cell::OnceCell<Option<PathBuf>> = const { std::cell::OnceCell::new() });
@@ -278,10 +278,18 @@ pub(super) fn type_text(name: &str, dir: bool) -> String {
     match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", es: "Archivo {}", de: "{}-Datei", fr: "{} fichier", tr: "{} dosyası", tw: "{} 檔案", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件", es: "Archivo", de: "Datei", fr: "Fichier", tr: "Dosya", tw: "檔案").into() }
 }
 
-/// Explorer shows file sizes in KB; the bigger ones read better in MB / GB.
+/// The Type column: in the Network folder a row is a computer, in a `\\server` folder a share.
+pub(super) fn kind_text(dir: &Path, name: &str, is_dir: bool) -> String {
+    if sh::is_network(dir) { t!("Компьютер", "Computer", fr: "Ordinateur", ja: "コンピューター", pt: "Computador", zh: "计算机").into() }
+    else if unc_server(dir).is_some() { t!("Сетевая папка", "Network share", fr: "Partage réseau", ja: "ネットワーク共有", pt: "Compartilhamento de rede", zh: "网络共享").into() }
+    else { type_text(name, is_dir) }
+}
+
+/// Explorer shows file sizes in KB; the bigger ones read better in MB / GB. French writes Ko, Mo, Go and a decimal comma.
 pub(super) fn size_text(b: u64) -> String {
     const MB: u64 = 1 << 20;
-    if b < MB { format!("{} KB", b.div_ceil(1024)) } else if b < 1 << 30 { format!("{:.1} MB", b as f64 / MB as f64) } else { format!("{:.2} GB", b as f64 / (1u64 << 30) as f64) }
+    let s = if b < MB { format!("{} KB", b.div_ceil(1024)) } else if b < 1 << 30 { format!("{:.1} MB", b as f64 / MB as f64) } else { format!("{:.2} GB", b as f64 / (1u64 << 30) as f64) };
+    if lang!() == Lang::Fr { s.replace('.', ",").replace("KB", "Ko").replace("MB", "Mo").replace("GB", "Go") } else { s }
 }
 
 pub(super) fn date_text(ft: u64) -> String {
@@ -291,7 +299,7 @@ pub(super) fn date_text(ft: u64) -> String {
         let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
         let (mut u, mut l): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
         if FileTimeToSystemTime(&f, &mut u) == 0 || SystemTimeToTzSpecificLocalTime(ptr::null(), &u, &mut l) == 0 { return String::new(); }
-        format!("{:04}-{:02}-{:02} {:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute)
+        if lang!() == Lang::Fr { format!("{:02}/{:02}/{:04} {:02}:{:02}", l.wDay, l.wMonth, l.wYear, l.wHour, l.wMinute) } else { format!("{:04}-{:02}-{:02} {:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute) }
     }
 }
 
@@ -306,7 +314,7 @@ pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     }
     let grouped = group_on(dir);
     if sh::is_portable(dir) {
-        let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
+        let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder, icon)| Row { name, dir: folder, size: 0, time: 0, icon, thumb: -2, hdr: false, grp: -1 }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), false);
         return Some(rows);
     }
@@ -317,6 +325,7 @@ pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
             return Some(rows);
         }
     }
+    zipx::forget_directory(); // out of the archive: its directory need not stay in memory
     let mut dirs = vec![dir.clone()];
     if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
     // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
@@ -337,24 +346,27 @@ pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
 /// Loads `dir` into the file list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 pub(super) fn changed_at(dir: &Path) -> Option<std::time::SystemTime> {
-    if unc_server(dir).is_some() { return None; } // bare \\server: not a file-system folder, do not wait on the network
+    if unc_server(dir).is_some() || sh::is_network(dir) { return None; } // \\server, the Network folder: no file-system folder, do not wait on the network
     fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
-/// A local folder's write time moves when something in it appears, vanishes or is renamed; polled, so no handle is held
-/// that would block renaming a parent or ejecting a drive.
-// shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
+/// The poll where the shell cannot watch the folder (`watch`): a local folder's write time moves when something in it
+/// appears, vanishes or is renamed.
+// shortcut: FAT drives (no folder times) still need F5 there
 pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
-    let (list, dir, paths) = selected();
-    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
-    let root: PathBuf = dir.components().take(2).collect();
-    if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
-    if changed_at(&dir) == SEEN_CHANGE.get() { return; }
-    // not under a drag, an open menu or a name box: the next tick
-    let busy = !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null()
+    let dir = cur_dir();
+    if ui::searching() || !watch::followed(&dir) || changed_at(&dir) == SEEN_CHANGE.get() { return; }
+    refresh_now(h);
+}}
+
+/// Reloads the folder and keeps its selection; false while a search, a drag, an open menu or a name box is on (later then).
+pub(super) unsafe fn refresh_now(h: HWND) -> bool { unsafe {
+    let (list, _, paths) = selected();
+    let busy = ui::searching()
+        || !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null()
         || IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) != 0
         || put(list, LVM_GETEDITCONTROL, 0, 0) != 0;
-    if busy { return; }
+    if busy { return false; }
     reload(h);
     let list = ST.with_borrow(|st| st.list);
     let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
@@ -363,6 +375,7 @@ pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
         (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
         put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
     }
+    true
 }}
 
 /// The group list folds its groups itself: read the folded ones back into `State.collapsed` before it is cleared or left.
@@ -429,7 +442,7 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
             put(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);
         }
         put(list, LVM_ENABLEGROUPVIEW, 1, 0);
-        ui::fit_group_metrics(list); // every heading row (folded or not) is one ROW_H tall
+        ui::fit_group_metrics(list); // every heading row (folded or not) is one row_h tall
         for b in 0..8usize {
             if collapsed & (1 << b) == 0 { continue; }
             let mut g: LVGROUP = std::mem::zeroed();
@@ -449,6 +462,12 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
 }
 
 pub(super) fn load(h: HWND, dir: PathBuf) {
+    // a computer of the Network folder lists its shares as `\\server` does: asked on a worker first
+    if let Some(addr) = sh::computer_address(&dir) { return open_path(h, addr); }
+    if sh::is_network(&dir) {
+        sh::scan_network(h as isize); // the rows below are what the last scan found
+        unsafe { ui::status_dirty(h) };
+    }
     let from = cur_dir(); // going up from it selects the folder we were in (#879)
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     if !desk() { ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
@@ -461,7 +480,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     let mut hidden: [Vec<Row>; 8] = std::array::from_fn(|_| Vec::new());
     if grouped && !grouped_icons { hidden = insert_headers(&mut rows, collapsed); }
     SEEN_CHANGE.set(seen);
-    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
+    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&bench::shown(&dir))).as_ptr()) }; }
     // before the rows change: anything below may repaint the list, and a picture asked for then under the old
     // listing's number was dropped on arrival while its row stayed "asked", blank until Refresh
     reset_thumbs();
@@ -473,14 +492,13 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
         (st.list, st.main_list, st.glist, st.tab, st.edit, st.active, st.rows.len())
     });
+    if !desk() && !same { watch::follow(h, &dir); } // after the switch: a zip is told by the folder now shown
     if !desk() {
         unsafe {
             if grouped_icons { ShowWindow(main_list, SW_HIDE); ShowWindow(glist, SW_SHOW); }
             else { ShowWindow(glist, SW_HIDE); ShowWindow(main_list, SW_SHOW); }
             if old_active != list && GetFocus() == old_active { SetFocus(list); }
-            let mut cr: RECT = std::mem::zeroed();
-            GetClientRect(h, &mut cr);
-            ui::layout_children(cr.right, cr.bottom);
+            ui::layout_children(h);
         }
     }
     unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };

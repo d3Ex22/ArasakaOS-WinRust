@@ -326,9 +326,9 @@ fn create(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            LIST.set(list(h, 1, &[(t!("Диск / раздел", "Disk / partition"), 260), (t!("Буква", "Letter"), 60), (t!("Метка", "Label"), 150), (t!("Файловая система", "File system"), 110), (t!("Размер", "Size"), 90), (t!("Свободно", "Free"), 90)]) as isize);
-            menu(h, &[(t!("Действие", "Action"), &[
-                (1, t!("Открыть", "Open")),
+            LIST.set(list(h, 1, &[(t!("Диск / раздел", "Disk / partition"), 260), (t!("Буква", "Letter"), 60), (t!("Метка", "Label"), 150), (t!("Файловая система", "File system"), 110), (t!("Размер", "Size", fr: "Taille"), 90), (t!("Свободно", "Free"), 90)]) as isize);
+            menu(h, &[(t!("Действие", "Action", fr: "Action"), &[
+                (1, t!("Открыть", "Open", fr: "Ouvrir")),
                 (2, t!("Изменить метку…", "Change label…")),
                 (3, t!("Изменить букву…", "Change letter…")),
                 (0, ""),

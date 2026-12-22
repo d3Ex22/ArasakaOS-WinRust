@@ -43,7 +43,7 @@ fn source() -> Option<PathBuf> {
 }
 
 fn copy_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("rs-shell").join("wallpaper.bmp"))
+    crate::env_dir("LOCALAPPDATA").map(|b| b.join("rs-shell").join("wallpaper.bmp"))
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {

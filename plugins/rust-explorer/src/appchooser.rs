@@ -337,7 +337,7 @@ pub(super) unsafe fn choose(h: HWND, file: &Path) {
     let (inst, class) = (GetModuleHandleW(ptr::null()), w("RxChooseApp"));
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
     let owner = if desk() { ptr::null_mut() } else { GetAncestor(h, GA_ROOT) };
-    let (ui_font, glyph_font) = (ui::font(14, 400, ui_face()), ui::font(16, 400, winrust_common::style::icon_face()));
+    let (ui_font, glyph_font) = (ui::font(ui::dims().body, FW_NORMAL, ui_face()), ui::font(ui::dims().glyph, FW_NORMAL, winrust_common::style::icon_face()));
     let pill = CreateSolidBrush(ui::pill()) as isize;
     let mut ch = Ch { win: ptr::null_mut(), edit: ptr::null_mut(), apps: first.clone(), shown: vec![], q: String::new(), sel: 0, top: 0, hot: -1, tracking: false, loading: true, icons: HashMap::new(), fonts: (ui_font, glyph_font), pill, inbox: inbox.clone(), out: None, done: false };
     ch.refilter(1, false);

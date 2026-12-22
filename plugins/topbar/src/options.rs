@@ -6,7 +6,7 @@ use super::*;
 pub(super) static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 pub(super) fn appdata_file(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(name)
+    winrust_common::env_dir("APPDATA").unwrap_or_default().join(name)
 }
 
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
@@ -70,7 +70,7 @@ pub(crate) unsafe fn win_title(w: HWND) -> String {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let _ = if v == 0 { std::fs::remove_file(f) } else { winrust_common::arasaka::write_whole(&f, &v.to_string()) };
 }
 
 /// Launches of the app called `name` (lower case). Shared with the search card, which counts its launches too.

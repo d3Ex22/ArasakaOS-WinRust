@@ -15,13 +15,13 @@ pub(super) fn search_rect(cw: i32, dpi: i32) -> (RECT, RECT) {
 
 pub(super) unsafe fn open_app_search(hwnd: HWND) {
     unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        let rc = content_size(hwnd);
         let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
         let (_, e) = search_rect(rc.right, dpi);
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
-        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, APP_SEARCH as HMENU, GetModuleHandleW(null()), null());
+        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, 0, 0, 0, 0, hwnd, APP_SEARCH as HMENU, GetModuleHandleW(null()), null());
         if ed.is_null() { return; }
+        place_edit(hwnd, ed, e);
         SendMessageW(ed, WM_SETFONT, font as usize, 0);
         SendMessageW(ed, EM_LIMITTEXT, 256, 0);
         EDIT_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
@@ -81,15 +81,15 @@ pub(super) unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
             Prompt::HotPass => 63,
             _ => 128,
         };
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        let rc = content_size(hwnd);
         let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
         let (_, e) = bar(rc.right, rc.bottom, dpi);
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | if key { ES_PASSWORD as u32 } else { 0 };
-        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, null_mut(), GetModuleHandleW(null()), null());
+        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, 0, 0, 0, 0, hwnd, null_mut(), GetModuleHandleW(null()), null());
         if ed.is_null() {
             return;
         }
+        place_edit(hwnd, ed, e);
         SendMessageW(ed, WM_SETFONT, font as usize, 0);
         SendMessageW(ed, EM_LIMITTEXT, limit, 0);
         SendMessageW(ed, EM_SETMARGINS, 3, (6 * dpi / 96 * 0x10001) as isize); // left and right
@@ -237,7 +237,8 @@ pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
             let m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, on.as_ptr());
             AppendMenuW(m, MF_STRING, 2, remove.as_ptr());
-            let mut pt = POINT { x, y };
+            let c = caption::content(hwnd);
+            let mut pt = POINT { x: x + c.left, y: y + c.top };
             ClientToScreen(hwnd, &mut pt);
             let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
             DestroyMenu(m);
@@ -260,7 +261,8 @@ pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
         let m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, 1, if n.connected { off.as_ptr() } else { on.as_ptr() });
         AppendMenuW(m, MF_STRING, 2, forget.as_ptr());
-        let mut pt = POINT { x, y };
+        let c = caption::content(hwnd);
+        let mut pt = POINT { x: x + c.left, y: y + c.top };
         ClientToScreen(hwnd, &mut pt);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
         DestroyMenu(m);

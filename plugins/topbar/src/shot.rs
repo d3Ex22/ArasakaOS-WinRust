@@ -66,7 +66,11 @@ pub(crate) fn cfg() -> shotcfg::Cfg {
 
 /// The folder screenshots go to.
 pub(crate) fn folder(c: &shotcfg::Cfg) -> PathBuf {
-    if c.folder.is_empty() { PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(r"Pictures\Screenshots") } else { PathBuf::from(&c.folder) }
+    if !c.folder.is_empty() {
+        return PathBuf::from(&c.folder);
+    }
+    let pictures = winrust_common::arasaka::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Pictures);
+    pictures.unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")).join("Screenshots")
 }
 
 /// Saves a screen bitmap to the folder, puts it on the clipboard (which then owns it) and uploads it, each as the

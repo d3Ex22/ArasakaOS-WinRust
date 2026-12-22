@@ -1644,7 +1644,7 @@ unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
         slider(y, b as f32 / 100.0, "\u{E706}", soft, None);
         y += 44;
     }
-    slider(y, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, if muted { BAD } else { pal().text }, Some(Act::Mute));
+    slider(y, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, if muted { bad() } else { pal().text }, Some(Act::Mute));
     // where the sound goes: the device's name in a capsule, a click lists the others to switch to
     if let Some(row) = at(Act::Outputs) {
         wash(dc, row, if hot(Act::Outputs) { 0.17 } else { 0.08 }, (row.bottom - row.top) / 2);
@@ -1694,7 +1694,7 @@ unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
         let pill = r(QM, h - QM - 36, QM + 94, h - QM);
         wash(dc, pill, 0.09, sc(18));
         SelectObject(dc, f_glyph);
-        text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(QM + 10, h - QM - 36, QM + 38, h - QM), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
+        text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(QM + 10, h - QM - 36, QM + 38, h - QM), if ac { good() } else if pct <= 15 { bad() } else { pal().text }, DT_CENTER);
         SelectObject(dc, f_semi);
         text(dc, &format!("{pct}%"), r(QM + 44, h - QM - 36, QM + 90, h - QM), pal().text, DT_LEFT);
     }
@@ -1865,7 +1865,7 @@ unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
         let Act::Power(p) = *a else { continue };
         let armed = CONFIRM.get() == p as i32;
         if armed {
-            fill(dc, *rc, BAD, sc(10));
+            fill(dc, *rc, bad(), sc(10));
         } else {
             crate::mac::wash(dc, *rc, if hot(*a) { 0.1 } else { 0.0 }, sc(10));
         }
@@ -1926,7 +1926,7 @@ unsafe fn mac_menu_rows(dc: HDC, rs: &[(RECT, Act)], hot: &dyn Fn(Act) -> bool, 
             }
             let lit = hot(*a) || hot(Act::MenuClose(i));
             if lit {
-                fill(dc, rc, if it.danger { BAD } else { pal().accent }, sc(10));
+                fill(dc, rc, if it.danger { bad() } else { pal().accent }, sc(10));
             }
             let ink = |c: u32| if lit { rgb(255, 255, 255) } else { c };
             let mut lx = rc.left + if checks { sc(26) } else { sc(12) };
@@ -1951,7 +1951,7 @@ unsafe fn mac_menu_rows(dc: HDC, rs: &[(RECT, Act)], hot: &dyn Fn(Act) -> bool, 
                 text(dc, &it.hint, RECT { left: lx, right: rx, ..rc }, if lit { mix(rgb(255, 255, 255), pal().accent, 0.25) } else { pal().dim }, DT_RIGHT);
             }
             SelectObject(dc, f_txt);
-            let col = if it.danger { BAD } else { pal().text };
+            let col = if it.danger { bad() } else { pal().text };
             text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..rc }, ink(col), DT_LEFT);
         }
     });

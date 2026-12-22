@@ -51,7 +51,7 @@ pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
+    let ours = matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "topbar" | "ArasakaBar");
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
     if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex) && app_style(ex) && !skipped {
         (*(lp as *mut Vec<HWND>)).push(h);
@@ -550,7 +550,7 @@ pub(super) fn pin_order_file() -> PathBuf {
 pub(super) unsafe fn save_pin_order() {
     let text: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}
 ", std::path::Path::new(&wstr_of(&x.lnk)).file_name().unwrap_or_default().to_string_lossy())).collect());
-    let _ = std::fs::write(pin_order_file(), text);
+    let _ = winrust_common::arasaka::write_whole(&pin_order_file(), &text);
 }
 
 /// What makes two pins the same app: the target exe and its arguments, or the app id of a Store app (no file target).

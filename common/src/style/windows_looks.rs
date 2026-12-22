@@ -25,16 +25,16 @@ impl WindowsLooks {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Look {
     pub style: Style,
-    pub colors: [u32; 7],
     pub opacity: u8,
+    pub look: crate::theme::Setup,
 }
 
 impl From<&Theme> for Look {
     fn from(value: &Theme) -> Self {
-        Self { style: value.style, colors: value.colors, opacity: value.opacity }
+        Self { style: value.style, opacity: value.opacity, look: value.look.clone() }
     }
 }
 
@@ -50,13 +50,17 @@ impl Selection {
             None // a process's existing preview override takes priority
         } else {
             let names = windows_looks();
-            if names.light.is_empty() || names.dark.is_empty() { None } else { find_pair(&names, &themes()) }
+            if names.light.is_empty() || names.dark.is_empty() { None } else { find_pair(&names, &themes().unwrap_or_default()) }
         };
         Self { light: pair.is_some() && windows_is_light(), pair }
     }
 
+    fn shown(&self) -> Option<&Look> {
+        self.pair.as_ref().map(|pair| &pair[usize::from(!self.light)])
+    }
+
     fn active(&self) -> Option<Look> {
-        self.pair.map(|pair| pair[usize::from(!self.light)])
+        self.shown().cloned()
     }
 }
 
@@ -80,8 +84,13 @@ pub(super) fn active() -> Option<Look> {
     STATE.lock().unwrap().active()
 }
 
+/// Reads one field of the look on screen without copying it: `style()` and `bar_opacity()` run in paint paths.
+pub(super) fn active_with<R>(f: impl FnOnce(&Look) -> R) -> Option<R> {
+    STATE.lock().unwrap().shown().map(f)
+}
+
 pub fn following_windows() -> bool {
-    active().is_some()
+    STATE.lock().unwrap().pair.is_some()
 }
 
 pub(super) fn reload() -> bool {
@@ -98,7 +107,11 @@ pub fn refresh_windows_look() -> bool {
     let before = state.active();
     if before.is_none() { return false; }
     state.light = windows_is_light();
-    state.active() != before
+    let changed = state.active() != before;
+    if changed {
+        super::GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    changed
 }
 
 fn save(names: &WindowsLooks) -> io::Result<()> {
@@ -108,6 +121,7 @@ fn save(names: &WindowsLooks) -> io::Result<()> {
 pub fn set_windows_looks(names: &WindowsLooks) -> io::Result<()> {
     save(names)?;
     reload();
+    super::GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     super::broadcast();
     Ok(())
 }
@@ -125,13 +139,14 @@ mod tests {
 
     #[test]
     fn switches_between_named_looks_and_requires_both_to_exist() {
+        let day = crate::theme::migrate(Style::Road, [u32::MAX; 7]);
         let themes = [
-            Theme { name: "Day = ivory".into(), style: Style::Road, colors: [1; 7], opacity: 100 },
-            Theme { name: "Night = ink".into(), style: Style::Dock, colors: [2; 7], opacity: 85 },
+            Theme { name: "Day = ivory".into(), style: Style::Road, colors: [1; 7], opacity: 100, look: day.clone() },
+            Theme { name: "Night = ink".into(), style: Style::Dock, colors: [2; 7], opacity: 85, look: crate::theme::migrate(Style::Dock, [u32::MAX; 7]) },
         ];
         let names = WindowsLooks::parse("light=Day = ivory\r\ndark=Night = ink\r\n");
         let pair = find_pair(&names, &themes).unwrap();
-        assert_eq!(Selection { pair: Some(pair), light: true }.active().unwrap().colors, [1; 7]);
+        assert_eq!(Selection { pair: Some(pair.clone()), light: true }.active().unwrap().look, day);
         assert_eq!(Selection { pair: Some(pair), light: false }.active().unwrap().opacity, 85);
         assert!(find_pair(&names, &themes[..1]).is_none());
         assert!(find_pair(&WindowsLooks::default(), &themes).is_none());

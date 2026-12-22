@@ -341,9 +341,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let sub = ctl(h, "STATIC", "", 1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0, SUBTITLE);
             send(sub, WM_SETFONT, font("Segoe UI", 16) as usize, 1);
             menu(h, &[
-                (t!("Файл", "File"), &[(3, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")), (20, t!("Сохранить список…", "Save playlist…"))]),
+                (t!("Файл", "File", fr: "Fichier"), &[(3, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")), (20, t!("Сохранить список…", "Save playlist…"))]),
                 (t!("Вид", "View"), &[(21, t!("Во весь экран\tF11", "Full screen\tF11")), (22, t!("Список воспроизведения\tL", "Playlist\tL"))]),
-                (t!("Скорость", "Speed"), &[(30, "0.5×"), (31, "0.75×"), (32, "1×"), (33, "1.25×"), (34, "1.5×"), (35, "2×")]),
+                (t!("Скорость", "Speed", fr: "Vitesse"), &[(30, "0.5×"), (31, "0.75×"), (32, "1×"), (33, "1.25×"), (34, "1.5×"), (35, "2×")]),
                 (t!("Субтитры", "Subtitles"), &[(23, t!("Загрузить .srt…", "Load .srt…")), (24, t!("Выключить", "Off"))]),
             ]);
             unsafe {

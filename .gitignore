@@ -6,3 +6,8 @@ target/
 .claude/
 CLAUDE.md
 .agent-notes/
+# downloaded from the Settings, never shipped in the repo
+/arasaka/icon-sets/*
+!/arasaka/icon-sets/catalog.json
+# render-bench approve writes these from the machine it runs on
+/tools/render-bench/baseline/

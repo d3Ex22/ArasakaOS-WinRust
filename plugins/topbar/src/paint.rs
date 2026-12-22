@@ -134,7 +134,7 @@ pub(super) unsafe fn task_icon(dc: HDC, icon: HICON, x: i32, y: i32, size: i32, 
         let top = (y - shift).max(0);
         let r = RECT { left: right - d, top, right, bottom: top + d };
         fill(dc, r, pal().bg, d);
-        fill(dc, RECT { left: r.left + rim, top: r.top + rim, right: r.right - rim, bottom: r.bottom - rim }, BAD, d - 2 * rim);
+        fill(dc, RECT { left: r.left + rim, top: r.top + rim, right: r.right - rim, bottom: r.bottom - rim }, bad(), d - 2 * rim);
     }
 }
 
@@ -185,7 +185,7 @@ pub(super) unsafe fn count_badge(dc: HDC, x: i32, y: i32, size: i32, label: &str
     let l = x + size - w / 2 - sc(2);
     let t = (y - h / 3).max(0);
     fill(dc, RECT { left: l - 1, top: t - 1, right: l + w + 1, bottom: t + h + 1 }, pal().bg, h + 2);
-    fill(dc, RECT { left: l, top: t, right: l + w, bottom: t + h }, BAD, h);
+    fill(dc, RECT { left: l, top: t, right: l + w, bottom: t + h }, bad(), h);
     let font = CreateFontW(-sc(10).max(7), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
     let prev = SelectObject(dc, font as HGDIOBJ);
     let old = GetTextColor(dc);
@@ -296,10 +296,10 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let y1 = y0 + sc(SYS_WIFI);
-    text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { bad() } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+        let col = if ac { good() } else if pct <= 15 { bad() } else { pal().text };
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
@@ -670,11 +670,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let xv = x + sc(SYS_WIFI);
-    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { bad() } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let x = xv + sc(SYS_VOL);
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+        let col = if ac { good() } else if pct <= 15 { bad() } else { pal().text };
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let by = mid - bh / 2;
         fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline

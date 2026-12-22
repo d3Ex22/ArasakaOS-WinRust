@@ -240,10 +240,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let search = ctl(h, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 5);
             send(search, EM_SETCUEBANNER, 1, w(t!("Поиск: источник, код, текст", "Search: source, id, text")).as_ptr() as isize);
             send(combo, CB_SETCURSEL, 0, 0);
-            let list = list(h, 2, &[(t!("Уровень", "Level"), 130), (t!("Время", "Time"), 150), (t!("Источник", "Source"), 340), (t!("Код", "ID"), 70)]);
+            let list = list(h, 2, &[(t!("Уровень", "Level"), 130), (t!("Время", "Time", fr: "Heure"), 150), (t!("Источник", "Source"), 340), (t!("Код", "ID"), 70)]);
             let text = ctl(h, "EDIT", "", WS_VSCROLL | (ES_MULTILINE | ES_READONLY) as u32, WS_EX_CLIENTEDGE, 3);
             CTL.set([combo as isize, list as isize, text as isize, level as isize, search as isize]);
-            menu(h, &[(t!("Действие", "Action"), &[(2, t!("Обновить\tF5", "Refresh\tF5")), (6, t!("Экспорт в .evtx…", "Export as .evtx…")), (7, t!("Очистить журнал…", "Clear log…")), (3, t!("Перезапустить от администратора", "Restart as administrator"))])]);
+            menu(h, &[(t!("Действие", "Action", fr: "Action"), &[(2, t!("Обновить\tF5", "Refresh\tF5")), (6, t!("Экспорт в .evtx…", "Export as .evtx…")), (7, t!("Очистить журнал…", "Clear log…")), (3, t!("Перезапустить от администратора", "Restart as administrator"))])]);
         }
         WM_SIZE => {
             let (cx, cy) = client(h);

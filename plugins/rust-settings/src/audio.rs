@@ -90,6 +90,9 @@ fn app_volumes(pid: u32) -> Vec<ISimpleAudioVolume> {
 
 /// 0.0..=1.0; None when there is no such device (or app).
 pub fn volume(src: Src) -> Option<f32> {
+    if winrust_common::bench::on() {
+        return Some(if src == Src::Out { 0.62 } else { 0.35 });
+    }
     unsafe {
         match src {
             Src::Out | Src::Mic => endpoint(src == Src::Mic)?.GetMasterVolumeLevelScalar().ok(),

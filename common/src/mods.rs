@@ -22,7 +22,7 @@ pub enum Mod {
 }
 
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"WinRust\mods"))
+    crate::env_dir("APPDATA").map(|a| a.join(r"WinRust\mods"))
 }
 
 /// Every mod line of every file, files in name order. Bad lines are skipped.

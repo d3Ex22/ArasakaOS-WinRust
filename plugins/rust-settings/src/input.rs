@@ -7,17 +7,17 @@ pub(super) static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::Atom
 
 /// The row under client y (device px), None above the rows or past the last one.
 pub(super) fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
-    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    if y < p(ROWS_TOP - 8) {
+    let p = |v: i32| (v as f64 * (a.dpi as f64 / USER_DEFAULT_SCREEN_DPI as f64)) as i32;
+    if y < p(rows_top() - 8) {
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
+    row_at(y + p(a.scroll), p(rows_top()), p(row_h()), rows.len())
 }
 
 pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
     APP.with_borrow(|a| {
-        let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+        let p = |v: i32| (v as f64 * (a.dpi as f64 / USER_DEFAULT_SCREEN_DPI as f64)) as i32;
         if a.home {
             return None; // tiles open on button release, see `release_tile`
         }
@@ -31,7 +31,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Cycle(_, _, op) => Some(Act::Do(*op)),
             Row::Slider(_, src) => {
                 let (l, r) = track(cw, a.dpi);
-                (x >= l - p(12) && x <= r + p(12)).then(|| Act::Volume(slider_value(x, l, r), *src))
+                (x >= l - p(steps(&[S5])) && x <= r + p(steps(&[S5]))).then(|| Act::Volume(slider_value(x, l, r), *src))
             }
             Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
             Row::Arrange(_) => Some(Act::Arr(x, y)),
@@ -209,8 +209,7 @@ pub(super) unsafe fn release_tile(hwnd: HWND, lp: LPARAM) {
             f.release();
             i
         }) else { return };
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        let rc = content_size(hwnd);
         if tile_under(rc.right, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) == Some(i) {
             open_tile(hwnd, i);
         }
@@ -374,17 +373,14 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
 }
 
 /// Scrolls the rows by `by` logical px, keeping them inside their range (also after a resize).
-pub(super) unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
-    unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        APP.with_borrow_mut(|a| {
-            let max = if a.home {
-                home::home_max_scroll(a.pages.len(), rc.right, rc.bottom, a.dpi.max(1))
-            } else {
-                max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / a.dpi.max(1))
-            };
-            a.scroll = (a.scroll + by).clamp(0, max);
-        });
-    }
+pub(super) fn clamp_scroll(hwnd: HWND, by: i32) {
+    let rc = content_size(hwnd);
+    APP.with_borrow_mut(|a| {
+        let max = if a.home {
+            home::home_max_scroll(a.pages.len(), rc.right, rc.bottom, a.dpi.max(1))
+        } else {
+            max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / a.dpi.max(1))
+        };
+        a.scroll = (a.scroll + by).clamp(0, max);
+    });
 }

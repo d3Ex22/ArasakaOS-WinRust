@@ -33,9 +33,7 @@ pub(super) fn properties(path: &PathBuf) {
 /// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
 pub(super) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<String> {
     if zipx::split_zip(dir).is_some() { return None; }
-    let (stem, ext) = match base.rsplit_once('.') { Some((s, e)) if !folder => (s.to_string(), format!(".{e}")), _ => (base.to_string(), String::new()) };
-    let path = (1..).map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") })).find(|p| !p.exists());
-    let p = path?;
+    let p = jobs::free_name(dir, base, folder);
     if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
     record_created(&p, folder);
     p.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -181,38 +179,57 @@ pub(super) fn zip_names(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
 }
 
 /// Things from an archive as real files in a temp folder: the clipboard, drag and "open with" need files on disk. One path per name.
-/// Folders of earlier days are cleaned up here.
-pub(super) fn materialize(arc: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
+/// Folders of earlier days are cleaned up on the side.
+pub(super) fn materialize(arc: &Path, names: &[String], stop: &AtomicBool) -> Result<Vec<PathBuf>, String> {
     static N: AtomicUsize = AtomicUsize::new(0);
     let root = env::temp_dir().join("WinRust-zip");
-    for e in fs::read_dir(&root).into_iter().flatten().flatten() {
-        if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(86_400)) {
-            let _ = fs::remove_dir_all(e.path());
-        }
-    }
+    std::thread::spawn({ let root = root.clone(); move || recycle_old(&root) });
     let out = root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
-    zipx::extract_some(arc, names, &out)?;
+    zipx::extract_some(arc, names, &out, |_| {}, |_| !stop.load(Relaxed))?;
     Ok(names.iter().map(|n| out.join(n.rsplit('/').next().unwrap_or(n))).collect())
 }
 
-/// `paths` as files on disk: unchanged, or taken out of the archive they are in first.
-pub(super) fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+/// Folders in `root` older than a day go to the Recycle Bin, not away for good: a document opened from an archive may have
+/// been edited and saved there.
+fn recycle_old(root: &Path) {
+    let old: Vec<PathBuf> = fs::read_dir(root).into_iter().flatten().flatten()
+        .filter(|e| e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(86_400)))
+        .map(|e| e.path())
+        .collect();
+    if old.is_empty() { return; }
+    let from: Vec<u16> = old.iter().flat_map(|p| w(&p.to_string_lossy())).chain([0]).collect(); // double-null-terminated list
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as _;
+    unsafe { SHFileOperationW(&mut op) };
+}
+
+/// What to do with things taken out of an archive once they are files (WM_FROMZIP).
+#[derive(Clone, Copy)]
+pub(super) enum FromZip { Open, Copy }
+
+/// Takes `names` out of `arc` on a worker thread; the window then does `then` with the files.
+pub(super) fn from_zip(h: HWND, arc: PathBuf, names: Vec<String>, then: FromZip) {
+    let hw = h as isize;
+    std::thread::spawn(move || {
+        let r = Box::new((materialize(&arc, &names, &AtomicBool::new(false)), then));
+        unsafe { PostMessageW(hw as HWND, WM_FROMZIP, Box::into_raw(r) as usize, 0) };
+    });
+}
+
+/// Puts `paths` on the clipboard; things inside an archive are taken out first.
+pub(super) fn clip_paths(h: HWND, paths: &[PathBuf], cut: bool) {
     match zip_names(paths) {
-        Some((arc, names)) => materialize(&arc, &names),
-        None => Ok(paths.to_vec()),
+        Some((arc, names)) => from_zip(h, arc, names, FromZip::Copy),
+        None => if let Err(e) = sh::clip_set(h, paths, cut) { warn(h, &e.message()) },
     }
 }
 
 /// Enter / double click on a row.
 pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
-    // a file inside a zip: a real copy in the temp folder first
-    let p = match zip_names(std::slice::from_ref(&p)) {
-        Some((arc, names)) if !is_dir => match materialize(&arc, &names) {
-            Ok(mut v) => v.remove(0),
-            Err(e) => return warn(h, &e),
-        },
-        _ => p,
-    };
+    // a file inside a zip: a real copy in the temp folder first, then it opens from there
+    if !is_dir && let Some((arc, names)) = zip_names(std::slice::from_ref(&p)) { return from_zip(h, arc, names, FromZip::Open); }
     let zip = !is_dir && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file();
     if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
     else if (is_dir || zip) && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
@@ -220,6 +237,7 @@ pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
     else if zip { load(h, p) } // a zip opens like a folder (on the desktop: in its own window, above, #738); "Extract here" is in its menu
     else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p)) { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
+    else if mount::kind(&p).is_some() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(&p).spawn(); }
     else {
         // like Explorer: the exe starts in its own folder (games look for files next to it)
         let dir = p.parent().map(|d| w(&d.to_string_lossy()));

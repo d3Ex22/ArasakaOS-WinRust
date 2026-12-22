@@ -88,8 +88,8 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
     if !fit::keep_natural_widths(opt(Opt::FitContent) != 0, floating_bar()) || vert() {
         return None;
     }
-    let size = i18n::style::bar_size() as usize % 3;
-    let label_max = sc(160 + [-12, 0, 20][size]);
+    let size = i18n::style::bar_size() as usize % 4;
+    let label_max = sc(160 + [-12, 0, 20, -20][size]);
     let start_left = i18n::style::start_left();
     let gap = sc(4);
     let (compact_n, labeled_n) = if show_labels() {
@@ -157,7 +157,7 @@ pub(super) fn bar_h() -> i32 {
     if mac_dock() {
         return mac::bar_height();
     }
-    let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
+    let d = [-6, 0, 8, -10][i18n::style::bar_size() as usize % 4]; // small / normal / large / very small
     if vert() { sc(60 + d) } else { sc(BAR_H + d) }
 }
 

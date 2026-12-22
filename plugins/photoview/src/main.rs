@@ -6,12 +6,16 @@
 // (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per picture and size.
 mod cache;
 mod decode;
-mod frame;
+use winrust_common::caption;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc::{Sender, channel},
+    },
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -27,7 +31,12 @@ use windows_sys::Win32::{
 
 pub const EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"];
 const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Img, String>)>
-const BG: [u8; 3] = [24, 22, 22]; // BGR of rgb(22, 22, 24), the shared graphite
+
+/// The style's background as BGR, what transparent pixels are flattened onto.
+fn bg() -> [u8; 3] {
+    let c = winrust_common::style::pal().bg;
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
 
 static GEN: AtomicU32 = AtomicU32::new(0); // newest load; older decodes that finish late are dropped
 
@@ -44,6 +53,8 @@ struct App {
     dpi: i32,
     small: cache::Scaled, // the picture scaled down to the size it is shown at, kept while it is still that picture there
     img_gen: u32, // bumped whenever `img` is replaced: the scaled copy is of the old pixels even at the same size (#510)
+    turns: u8, // quarter turns right the user gave this picture: a new decode of it keeps them
+    bg: [u8; 3], // the background its transparent parts were blended on
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -56,6 +67,9 @@ fn is_pic(p: &Path) -> bool {
 }
 
 fn open(hwnd: HWND, path: &Path) {
+    // a relative path would read no neighbours, and Del would remove it for good instead of to the Recycle Bin
+    let Ok(path) = std::path::absolute(path) else { return };
+    let path = path.as_path();
     let Some(dir) = path.parent() else { return };
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_pic(p)).collect();
     files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
@@ -69,22 +83,53 @@ fn open(hwnd: HWND, path: &Path) {
 
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
-        (a.zoom, a.off) = (None, (0.0, 0.0));
+        (a.zoom, a.off, a.turns) = (None, (0.0, 0.0), 0);
         a.small.clear();
         a.note = "...".into();
         a.files.get(a.idx).cloned()
     }) else {
         return;
     };
-    let g = GEN.fetch_add(1, Relaxed) + 1;
-    let h = hwnd as isize;
-    std::thread::spawn(move || {
-        decode::com_init();
-        let r = decode::decode(&path.to_string_lossy(), BG).map_err(|e| e.message());
-        unsafe { PostMessageW(h as HWND, WM_IMG, 0, Box::into_raw(Box::new((g, r))) as isize) };
-    });
+    decode_again(hwnd, path);
     unsafe { InvalidateRect(hwnd, null(), 0) };
     title(hwnd);
+}
+
+fn decode_again(hwnd: HWND, path: PathBuf) {
+    let bg = bg();
+    APP.with_borrow_mut(|a| a.bg = bg);
+    let g = GEN.fetch_add(1, Relaxed) + 1;
+    let _ = decoder().send((g, path, bg, hwnd as isize));
+}
+
+/// The style changed: a picture with transparent parts is blended again on the new background, as it is shown now.
+fn restyle(hwnd: HWND) {
+    if let Some(path) = APP.with_borrow(|a| (a.img.is_some() && a.bg != bg()).then(|| a.files.get(a.idx).cloned()).flatten()) {
+        decode_again(hwnd, path);
+    }
+}
+
+/// The one decode thread. It takes only the newest request: keys held down do not queue up decodes.
+fn decoder() -> &'static Sender<(u32, PathBuf, [u8; 3], isize)> {
+    static TX: OnceLock<Sender<(u32, PathBuf, [u8; 3], isize)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = channel::<(u32, PathBuf, [u8; 3], isize)>();
+        std::thread::spawn(move || {
+            decode::com_init();
+            while let Ok(mut job) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    job = newer;
+                }
+                let (g, path, bg, h) = job;
+                if g != GEN.load(Relaxed) {
+                    continue;
+                }
+                let r = decode::decode(&path.to_string_lossy(), bg).map_err(|e| e.message());
+                unsafe { PostMessageW(h as HWND, WM_IMG, 0, Box::into_raw(Box::new((g, r))) as isize) };
+            }
+        });
+        tx
+    })
 }
 
 fn go(hwnd: HWND, to: impl FnOnce(usize, usize) -> usize) {
@@ -106,13 +151,13 @@ fn view(a: &App, cw: f64, ch: f64) -> Option<(f64, f64, f64)> {
 
 /// File, place in the folder, size and the zoom it is shown at.
 fn title(hwnd: HWND) {
-    let mut rc: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetClientRect(hwnd, &mut rc) };
+    let rc = caption::content(hwnd);
+    let (cw, ch) = ((rc.right - rc.left) as f64, (rc.bottom - rc.top) as f64);
     let t = APP.with_borrow(|a| match (a.files.get(a.idx), &a.img) {
         (Some(p), img) => {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
-            let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
+            let zoom = view(a, cw, ch).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
             format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器"))
         }
         _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器").into(),
@@ -124,13 +169,13 @@ unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (cw, ch) = (rc.right, rc.bottom);
+        let c = caption::content(hwnd);
+        let (cw, ch) = (c.right - c.left, c.bottom - c.top);
+        let rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let mem = CreateCompatibleDC(dc);
         let bmp = CreateCompatibleBitmap(dc, cw, ch);
         let old = SelectObject(mem, bmp);
-        let b = CreateSolidBrush(BG[2] as u32 | (BG[1] as u32) << 8 | (BG[0] as u32) << 16);
+        let b = CreateSolidBrush(winrust_common::style::pal().bg);
         FillRect(mem, &rc, b);
         DeleteObject(b as _);
         APP.with_borrow_mut(|a| {
@@ -162,10 +207,11 @@ unsafe fn paint(hwnd: HWND) {
                 DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         });
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        BitBlt(dc, c.left, c.top, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp as _);
         DeleteDC(mem);
+        caption::paint(hwnd, dc);
         EndPaint(hwnd, &ps);
     }
 }
@@ -189,15 +235,19 @@ fn delete_current(hwnd: HWND) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = caption::message(hwnd, msg, wp, lp) {
+            return r;
+        }
+        let lp = caption::content_lp(hwnd, msg, lp);
         if msg == winrust_common::style::msg() {
-            frame::refresh(hwnd);
             winrust_common::icons::apply(hwnd, 1);
+            restyle(hwnd);
+            InvalidateRect(hwnd, null(), 0);
             return 0;
         }
         let client = || {
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            (rc.right as f64, rc.bottom as f64)
+            let c = caption::content(hwnd);
+            ((c.right - c.left) as f64, (c.bottom - c.top) as f64)
         };
         match msg {
             WM_CREATE => {
@@ -205,12 +255,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let f = CreateFontW(-(18 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 DragAcceptFiles(hwnd, 1);
+                caption::attach(hwnd);
                 0
-            }
-            WM_THEMECHANGED | WM_SETTINGCHANGE => {
-                let result = DefWindowProcW(hwnd, msg, wp, lp);
-                frame::refresh(hwnd);
-                result
             }
             WM_PAINT => {
                 paint(hwnd);
@@ -236,6 +282,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     APP.with_borrow_mut(|a| match r {
                         Ok(i) => {
                             a.img_gen = a.img_gen.wrapping_add(1); // new pixels: the scaled copy is stale even at the same size (#510)
+                            let i = (0..a.turns).fold(i, |i, _| decode::turned(&i, true));
                             (a.img, a.note) = (Some(i), String::new())
                         }
                         Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", e)),
@@ -247,7 +294,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
-                ScreenToClient(hwnd, &mut p);
+                caption::screen_to_content(hwnd, &mut p);
                 let (cw, ch) = client();
                 let k = if (wp >> 16) as i16 > 0 { 1.15 } else { 1.0 / 1.15 };
                 APP.with_borrow_mut(|a| {
@@ -308,6 +355,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         APP.with_borrow_mut(|a| {
                             if let Some(i) = a.img.as_ref() {
                                 a.img = Some(decode::turned(i, cw));
+                                a.turns = (a.turns + if cw { 1 } else { 3 }) % 4;
                                 a.img_gen = a.img_gen.wrapping_add(1);
                                 (a.zoom, a.off) = (None, (0.0, 0.0));
                                 a.small.clear();
@@ -345,7 +393,6 @@ fn main() {
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() { return; }
         winrust_common::icons::apply(hwnd, 1);
-        frame::apply(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));

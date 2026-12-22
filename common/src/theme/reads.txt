@@ -1,0 +1,5 @@
+clock	space.2 space.4 space.6 stroke.hair opacity.veil opacity.glass opacity.solid type.title.size type.display.size type.hero.size
+gauges	space.1 space.2 space.3 space.4 space.5 space.6 space.7 shape.cut.bar opacity.plate type.title.size type.body.size
+rail	space.1 space.2 space.3 space.4 space.6 space.7 shape.cut.tile shape.cut.bar stroke.rule opacity.plate opacity.hover
+player	space.1 space.2 space.3 space.4 space.6 shape.cut.bar opacity.plate type.title.size type.body.size
+actions	space.1 space.4 space.7

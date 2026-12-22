@@ -17,6 +17,11 @@ use std::{path::Path, process::Command};
 /// CreateProcessW flag: no console window for the helper.
 const NO_WINDOW: u32 = 0x0800_0000;
 
+/// Set in the environment of the copy [`drop_admin`] starts.
+const DROPPED: &str = "ARASAKA_DROPPED_ADMIN";
+/// The longest command line CreateProcessWithTokenW takes, in UTF-16 units.
+const TOKEN_CMDLINE: usize = 1024;
+
 /// The extensions Explorer, not being the shell, opens as a folder instead of starting the program.
 const PROGRAM_EXTS: [&str; 7] = ["exe", "com", "scr", "bat", "cmd", "msc", "cpl"];
 
@@ -72,15 +77,17 @@ pub fn program(target: &str) -> bool {
     if ext_of(target) == "cpl" {
         // keep the applet path as the argument: `control.exe "C:\\Windows\\System32\\appwiz.cpl"` works for a full path too
         let cpl = cpl_target(target);
-        if elevated() && as_session_user(&format!("\"control.exe\" \"{cpl}\"")) {
+        if elevated() && as_session_user(&format!("\"control.exe\" \"{cpl}\""), false) {
             return true;
         }
         if shell_execute_args("control.exe", &cpl) {
             return true;
         }
     }
-    if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
+    // without admin rights there is nothing to drop, and the "basic user" token of runas keeps Firefox-family
+    // browsers from starting
+    if elevated() && matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
+        if as_session_user(&format!("\"{target}\""), false) {
             return true;
         }
         if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
@@ -99,7 +106,7 @@ pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
             cmdline.push(' ');
             cmdline.push_str(&quoted_arg(arg));
         }
-        return as_session_user(&cmdline)
+        return as_session_user(&cmdline, false)
             || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
@@ -175,7 +182,7 @@ fn start_line(line: &str, exe: &str, params: &str) -> bool {
     use std::os::windows::process::CommandExt;
     if elevated() {
         // never the bar's own rights, and no ShellExecute fallback (it would start an app that wants admin silently elevated)
-        return as_session_user(line) || Command::new("runas").args(["/trustlevel:0x20000", line]).creation_flags(NO_WINDOW).spawn().is_ok();
+        return as_session_user(line, false) || Command::new("runas").args(["/trustlevel:0x20000", line]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     // an app that asks for admin rights cannot be created with CreateProcessW; the shell starts it (and asks UAC)
     create_process(line) || shell_execute_args(exe, params)
@@ -210,7 +217,7 @@ pub fn executable_cmdline(exe: &Path, args: &str) -> bool {
     }
     if elevated() {
         let cmdline = format!("{} {args}", quoted_arg(&exe.to_string_lossy()));
-        return as_session_user(&cmdline)
+        return as_session_user(&cmdline, false)
             || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     Command::new(exe).raw_arg(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
@@ -234,6 +241,35 @@ fn quoted_arg(arg: &str) -> String {
     out
 }
 
+/// Starts this program again, with the same arguments, under the session's own token when it has admin rights: an
+/// elevated app that opens a folder starts the file manager with its rights, and a double-click there would start
+/// anything with them, without UAC asking. True when the unelevated copy started and this one is to end. The copy never
+/// starts another, whatever its token says: with UAC off, an admin token may not read as elevated.
+pub fn drop_admin() -> bool {
+    if std::env::var_os(DROPPED).is_some() {
+        // what the copy starts in turn may drop its own rights
+        unsafe { std::env::remove_var(DROPPED) };
+        return false;
+    }
+    elevated() && std::env::current_exe().is_ok_and(|exe| {
+        let line = unsafe {
+            let at = windows_sys::Win32::System::Environment::GetCommandLineW();
+            String::from_utf16_lossy(std::slice::from_raw_parts(at, (0..).take_while(|&i| *at.add(i) != 0).count()))
+        };
+        as_session_user(&format!("\"{}\" {}", exe.display(), args_of(&line)), true)
+    })
+}
+
+/// The arguments of command line `line`, as written: the program name ends at its closing quote, or else at the first
+/// space, and holds no escapes.
+fn args_of(line: &str) -> &str {
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map_or("", |(_, r)| r),
+        None => line.split_once([' ', '\t']).map_or("", |(_, r)| r),
+    };
+    rest.trim_start()
+}
+
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
 /// (High integrity), but there the group is deny-only.
 fn elevated() -> bool {
@@ -242,19 +278,24 @@ fn elevated() -> bool {
 
 /// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
-/// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+/// wants SeImpersonatePrivilege). `relaunch`: the copy of [`drop_admin`], never with an elevated token, as UAC turned off
+/// gives sihost, and marked with `DROPPED`. False when nothing was started, as for a line too long to pass on whole.
+fn as_session_user(cmdline: &str, relaunch: bool) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW},
         },
     };
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    if !fits(&wide(cmdline)) {
+        return false;
+    }
     unsafe {
         let mut mine = 0u32;
         ProcessIdToSessionId(std::process::id(), &mut mine);
@@ -297,16 +338,34 @@ fn as_session_user(cmdline: &str) -> bool {
             if !got {
                 continue;
             }
+            if relaunch && crate::proc::token_elevated(tok) {
+                CloseHandle(tok);
+                continue;
+            }
             let dup = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
             CloseHandle(tok);
             if !dup {
+                continue;
+            }
+            // the user's own environment, as CreateProcessWithTokenW makes it when given none, marked
+            let mut block = std::ptr::null_mut();
+            let env = (relaunch && CreateEnvironmentBlock(&mut block, prim, 0) != 0).then(|| {
+                let at = block as *const u16;
+                let len = if *at == 0 { 0 } else { (0..).find(|&i| *at.add(i) == 0 && *at.add(i + 1) == 0).map_or(0, |i| i + 1) };
+                let env = with_var(std::slice::from_raw_parts(at, len), &format!("{DROPPED}=1"));
+                DestroyEnvironmentBlock(block);
+                env
+            });
+            if relaunch && env.is_none() {
+                CloseHandle(prim);
                 continue;
             }
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
+            let env_at = env.as_ref().map_or(std::ptr::null(), |e| e.as_ptr().cast());
+            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, env_at, dir.as_ptr(), &si, &mut pi) != 0;
             CloseHandle(prim);
             if ok {
                 CloseHandle(pi.hProcess);
@@ -316,6 +375,17 @@ fn as_session_user(cmdline: &str) -> bool {
         }
         false
     }
+}
+
+/// Command line `cmd`, NUL included, is short enough for CreateProcessWithTokenW: a longer one would not start the
+/// program as asked.
+fn fits(cmd: &[u16]) -> bool {
+    cmd.len() <= TOKEN_CMDLINE + 1
+}
+
+/// The environment block of `entries` (each ending in a NUL) and `var`.
+fn with_var(entries: &[u16], var: &str) -> Vec<u16> {
+    entries.iter().copied().chain(var.encode_utf16()).chain([0, 0]).collect()
 }
 
 /// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.bat`.
@@ -334,7 +404,7 @@ fn shell_execute_args(file: &str, args: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpl_target, file_command_lines, is_program, line_params, shortcut_line};
+    use super::{DROPPED, TOKEN_CMDLINE, args_of, cpl_target, drop_admin, file_command_lines, fits, is_program, line_params, shortcut_line, with_var};
 
     #[test]
     fn new_instance_keeps_shortcut_arguments_without_an_empty_file() {
@@ -342,6 +412,37 @@ mod tests {
         assert_eq!(shortcut_line(exe, ""), r#""C:\Program Files\App\App.exe""#);
         let args = r#"--profile-directory="Profile 1" --new-window"#;
         assert_eq!(shortcut_line(exe, args), r#""C:\Program Files\App\App.exe" --profile-directory="Profile 1" --new-window"#);
+    }
+
+    #[test]
+    fn a_relaunched_copy_never_relaunches() {
+        unsafe { std::env::set_var(DROPPED, "1") };
+        assert!(!drop_admin(), "marked: stays, whatever its token");
+        assert!(std::env::var_os(DROPPED).is_none(), "what it starts is not marked");
+    }
+
+    #[test]
+    fn the_copy_gets_the_user_environment_and_the_mark() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(with_var(&w("A=1\0B=2\0"), "M=1"), w("A=1\0B=2\0M=1\0\0"));
+        assert_eq!(with_var(&[], "M=1"), w("M=1\0\0"));
+    }
+
+    #[test]
+    fn a_line_too_long_is_not_cut() {
+        assert!(fits(&vec![b'a' as u16; TOKEN_CMDLINE + 1]), "1024 units and the NUL");
+        assert!(!fits(&vec![b'a' as u16; TOKEN_CMDLINE + 2]));
+        let line = format!("\"C:\\{}\"", "𝄞".repeat(600));
+        let wide: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        assert!(line.chars().count() < TOKEN_CMDLINE && !fits(&wide), "counted in UTF-16 units");
+    }
+
+    #[test]
+    fn a_relaunch_keeps_the_arguments_as_written() {
+        assert_eq!(args_of(r#""C:\Program Files\ArasakaOS\rust-explorer.exe" /select,"C:\a b\c.txt""#), r#"/select,"C:\a b\c.txt""#);
+        assert_eq!(args_of(r#"rust-explorer.exe  "C:\""#), r#""C:\""#);
+        assert_eq!(args_of(r#""C:\x y\rust-explorer.exe""#), "");
+        assert_eq!(args_of("rust-explorer.exe"), "");
     }
 
     #[test]

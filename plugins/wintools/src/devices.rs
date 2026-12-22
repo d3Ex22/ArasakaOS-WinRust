@@ -111,8 +111,8 @@ fn problem_text(code: u32) -> String {
 
 fn describe() {
     let s = selected_dev().map_or(String::new(), |d| {
-        let status = if d.absent { t!("Не подключено", "Not connected").into() } else { problem_text(d.problem) };
-        format!("{}\r\n\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nID: {}", d.name, t!("Состояние", "Status"), status, t!("Изготовитель", "Manufacturer"), d.maker, t!("Класс", "Class"), d.class, d.hwid)
+        let status = if d.absent { t!("Не подключено", "Not connected", fr: "Non connecté").into() } else { problem_text(d.problem) };
+        format!("{}\r\n\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nID: {}", d.name, t!("Состояние", "Status", fr: "État"), status, t!("Изготовитель", "Manufacturer"), d.maker, t!("Класс", "Class"), d.class, d.hwid)
     });
     set_text(ctl_h(1), &s);
 }
@@ -202,8 +202,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let tree = tree(h, 1);
             let info = ctl(h, "EDIT", "", (ES_MULTILINE | ES_READONLY) as u32, WS_EX_CLIENTEDGE, 2);
             CTL.set([tree as isize, info as isize]);
-            menu(h, &[(t!("Действие", "Action"), &[
-                (1, t!("Включить", "Enable")),
+            menu(h, &[(t!("Действие", "Action", fr: "Action"), &[
+                (1, t!("Включить", "Enable", fr: "Activer")),
                 (2, t!("Отключить…", "Disable…")),
                 (0, ""),
                 (6, t!("Обновить драйвер…", "Update driver…")),

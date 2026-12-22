@@ -38,7 +38,6 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::DwmSetWindowAttribute,
         Gdi::*,
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
@@ -103,7 +102,6 @@ const ROW_H: i32 = 52;
 const PAD: i32 = 8;
 const FOOT_H: i32 = 34;
 const MAX_ROWS: usize = 7;
-const RADIUS: i32 = 14;
 
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
@@ -118,7 +116,6 @@ const F_HINT: usize = 4;
 #[derive(Default)]
 struct St {
     scale: f32,
-    round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
     fonts: [isize; 5],
     text: Vec<u16>,
     results: Vec<String>,
@@ -311,7 +308,7 @@ fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
 }
 
 unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
+    let (alpha, x, y, w, hgt, moving, gone) = st(|s| {
         let now = Instant::now();
         let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
         s.last = Some(now);
@@ -323,15 +320,11 @@ unsafe fn step(h: HWND) {
         ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
         ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone)
     });
     SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
     SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
-    if region {
-        let r = (RADIUS as f32 * st(|s| s.scale)) as i32 * 2;
-        SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, hgt + 1, r, r), 1);
-    }
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
@@ -900,19 +893,14 @@ unsafe fn apply_style(main: HWND) {
             DeleteObject(f as _);
         }
     }
-    // Windows 11: rounded corners (square in the terminal and tiling styles), dark frame, border colour. Windows 10 rejects the corner attribute.
-    let square = style().square();
-    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
-    let hr = DwmSetWindowAttribute(main, 33, &round as *const _ as _, 4);
-    DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
-    DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
-    st(|s| s.round_with_region = hr != 0 && !square);
-    if square {
-        SetWindowRgn(main, null_mut(), 1);
-    }
+    winrust_common::look::frame(main, rgb(c_bg()), true);
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == winrust_common::fg::WM_FORCE {
+        winrust_common::fg::take_foreground(h);
+        return 0;
+    }
     if m == winrust_common::style::msg() {
         winrust_common::style::reload();
         apply_style(h);

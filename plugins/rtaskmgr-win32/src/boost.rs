@@ -96,17 +96,18 @@ pub enum State {
 
 static BUSY: Mutex<Vec<Id>> = Mutex::new(vec![]);
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
+static CACHE: Mutex<Vec<(Id, State)>> = Mutex::new(vec![]);
 
 pub fn take_done() -> Vec<String> {
     std::mem::take(&mut *DONE.lock().unwrap())
 }
 
 fn program_files() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+    winrust_common::program_files()
 }
 
 fn program_data() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
+    winrust_common::env_dir("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())
 }
 
 fn topbar_installed() -> bool {
@@ -123,6 +124,11 @@ fn debloat_applied(group: &str) -> bool {
     program_data().join("winrust-debloat").join(format!("undo-{group}.txt")).is_file()
 }
 
+/// Forgets the cached states: the page reads files and registry again on its next build.
+pub fn refresh() {
+    CACHE.lock().unwrap().clear();
+}
+
 pub fn state(id: Id, is_admin: bool) -> State {
     if BUSY.lock().unwrap().contains(&id) {
         return State::Busy;
@@ -130,6 +136,19 @@ pub fn state(id: Id, is_admin: bool) -> State {
     if !is_admin {
         return State::Unavailable(t!("нужен администратор", "administrator needed", ja: "管理者権限が必要です", pt: "requer administrador", zh: "需要管理员权限", es: "se necesita administrador", de: "Administrator erforderlich", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限").into());
     }
+    if id == Id::MemNow {
+        return read_state(id); // live memory figures, one cheap call
+    }
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((_, s)) = cache.iter().find(|c| c.0 == id) {
+        return s.clone();
+    }
+    let s = read_state(id);
+    cache.push((id, s.clone()));
+    s
+}
+
+fn read_state(id: Id) -> State {
     let on = |b: bool| if b { State::On } else { State::Off };
     match id {
         Id::Game | Id::Work => on(active_profile() == Some(id)),
@@ -165,6 +184,7 @@ pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
     BUSY.lock().unwrap().push(id);
     std::thread::spawn(move || {
         let r = run(id, on, &donors);
+        refresh();
         BUSY.lock().unwrap().retain(|&x| x != id);
         let head = id.title();
         DONE.lock().unwrap().push(match r {
@@ -218,7 +238,7 @@ pub fn undo_all() -> Vec<String> {
     let mut errs = vec![];
     for id in ALL {
         let applied = match id {
-            Id::Game => active_profile().is_some(),
+            Id::Game => profile_file().is_file(),
             Id::Work | Id::MemNow => false, // один файл профиля на оба; очистка — разовое действие
             Id::MemAuto => winrust_common::mem::auto_on(),
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
@@ -268,12 +288,16 @@ fn profile_file() -> PathBuf {
     program_data().join(r"WinRust\profile.txt")
 }
 
-/// Файл профиля: первая строка game/work, дальше `svc|<имя>` (остановлено нами) и `run|<команда>` (закрыто нами).
-pub fn parse_profile(text: &str) -> Option<(Id, Vec<String>, Vec<String>)> {
+/// No profile on, only services that did not start again and are retried next time.
+const OFF: &str = "off";
+
+/// Файл профиля: первая строка game/work/off, дальше `svc|<имя>` (остановлено нами) и `run|<команда>` (закрыто нами).
+pub fn parse_profile(text: &str) -> Option<(Option<Id>, Vec<String>, Vec<String>)> {
     let mut lines = text.lines();
     let id = match lines.next()?.trim() {
-        "game" => Id::Game,
-        "work" => Id::Work,
+        "game" => Some(Id::Game),
+        "work" => Some(Id::Work),
+        OFF => None,
         _ => return None,
     };
     let (mut svcs, mut runs) = (vec![], vec![]);
@@ -288,7 +312,12 @@ pub fn parse_profile(text: &str) -> Option<(Id, Vec<String>, Vec<String>)> {
 }
 
 fn active_profile() -> Option<Id> {
-    fs::read_to_string(profile_file()).ok().and_then(|t| parse_profile(&t)).map(|p| p.0)
+    fs::read_to_string(profile_file()).ok().and_then(|t| parse_profile(&t)).and_then(|p| p.0)
+}
+
+/// profile.txt after "off": the services left to retry under a neutral header, or no file at all.
+fn after_off(left: &str) -> Option<String> {
+    (!left.is_empty()).then(|| format!("{OFF}\n{left}"))
 }
 
 /// Все процессы: (PID, имя в нижнем регистре, путь к exe).
@@ -304,13 +333,19 @@ fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
         profile_off(donors)?;
     }
     let (svcs, procs) = if id == Id::Game { (GAME_SVCS, GAME_PROCS) } else { (WORK_SVCS, WORK_PROCS) };
-    let mut text = format!("{}\n", id.key());
+    let f = profile_file();
+    // services the last profile could not start again stay on the list
+    let left = winrust_common::arasaka::read_for_change(&f).map_err(|e| e.to_string())?;
+    let mut text = format!("{}\n", id.key()) + &left.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>();
+    let save = |t: &str| fs::create_dir_all(f.parent().unwrap()).and_then(|_| winrust_common::arasaka::write_whole(&f, t)).map_err(|e| e.to_string());
+    save(&text)?;
     let running: Vec<String> = sys::services().into_iter().filter(|s| s.running).map(|s| s.name).collect();
     let mut stopped = 0;
     for s in svcs {
         if running.iter().any(|r| r.eq_ignore_ascii_case(s)) && sys::service_ctl(s, false).is_ok() {
             text += &format!("svc|{s}\n");
             stopped += 1;
+            let _ = save(&text);
         }
     }
     let mut closed = 0;
@@ -331,8 +366,7 @@ fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
     for r in &runs {
         text += &format!("run|{r}\n");
     }
-    let f = profile_file();
-    fs::create_dir_all(f.parent().unwrap()).and_then(|_| fs::write(&f, text)).map_err(|e| e.to_string())?;
+    save(&text)?;
     Ok(tf!("остановлено служб: {stopped}, закрыто процессов: {closed}", "{stopped} services stopped, {closed} processes closed", ja: "{stopped} 個のサービスを停止、{closed} 個のプロセスを終了しました", pt: "{stopped} serviços parados, {closed} processos fechados", zh: "已停止 {stopped} 个服务，关闭 {closed} 个进程", es: "{stopped} servicios detenidos, {closed} procesos cerrados", de: "{stopped} Dienste beendet, {closed} Prozesse geschlossen", fr: "{stopped} services arrêtés, {closed} processus fermés", tr: "{stopped} hizmet durduruldu, {closed} işlem kapatıldı", tw: "已停止 {stopped} 項服務，關閉 {closed} 個處理程序"))
 }
 
@@ -341,7 +375,9 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
     let Some((_, svcs, runs)) = fs::read_to_string(&f).ok().and_then(|t| parse_profile(&t)) else {
         return Ok(t!("профиль не был включён", "no profile was on", ja: "オンのプロファイルはありませんでした", pt: "nenhum perfil estava ligado", zh: "当时没有启用任何配置", es: "no había ningún perfil activo", de: "kein Profil war aktiv", fr: "aucun profil n’était activé", tr: "açık profil yoktu", tw: "目前未啟用任何設定檔").into());
     };
-    let started = svcs.iter().filter(|s| sys::service_ctl(s, true).is_ok()).count();
+    // 1056: already running, 1060: no longer installed; anything else stays on the list for the next try
+    let left: String = svcs.iter().filter(|s| !matches!(sys::service_ctl(s, true), Ok(()) | Err(1056 | 1060))).map(|s| format!("svc|{s}\n")).collect();
+    let started = svcs.len() - left.lines().count();
     let mut launched = 0;
     for r in &runs {
         if sys::run_unelevated(donors, r) {
@@ -351,7 +387,11 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
             launched += winrust_common::launch::program(exe) as usize;
         }
     }
-    fs::remove_file(&f).map_err(|e| e.to_string())?;
+    match after_off(&left) {
+        Some(t) => winrust_common::arasaka::write_whole(&f, &t),
+        None => fs::remove_file(&f),
+    }
+    .map_err(|e| e.to_string())?;
     Ok(tf!("запущено служб: {started}, программ: {launched}", "{started} services and {launched} programs started again", ja: "{started} 個のサービスと {launched} 個のプログラムを再び起動しました", pt: "{started} serviços e {launched} programas iniciados de novo", zh: "已重新启动 {started} 个服务和 {launched} 个程序", es: "{started} servicios y {launched} programas iniciados de nuevo", de: "{started} Dienste und {launched} Programme wieder gestartet", fr: "{started} services et {launched} programmes redémarrés", tr: "{started} hizmet ve {launched} program yeniden başlatıldı", tw: "已重新啟動 {started} 項服務與 {launched} 個程式"))
 }
 
@@ -424,11 +464,30 @@ mod tests {
     fn profile_file_round_trip() {
         let t = "game\nsvc|wuauserv\nrun|\"C:\\Users\\a\\OneDrive.exe\" /background\nsvc|BITS\n";
         let (id, svcs, runs) = parse_profile(t).unwrap();
-        assert_eq!(id, Id::Game);
+        assert_eq!(id, Some(Id::Game));
         assert_eq!(svcs, ["wuauserv", "BITS"]);
         assert_eq!(runs, ["\"C:\\Users\\a\\OneDrive.exe\" /background"]);
         assert_eq!(parse_profile("junk\n"), None);
         assert_eq!(parse_profile(""), None);
+    }
+
+    #[test]
+    fn failed_off_leaves_no_profile_on_and_retries_leftovers() {
+        let (id, svcs, _) = parse_profile("game\nsvc|wuauserv\nsvc|BITS\n").unwrap();
+        assert_eq!(id, Some(Id::Game));
+        let left: String = svcs.iter().filter(|s| *s == "BITS").map(|s| format!("svc|{s}\n")).collect();
+        let text = after_off(&left).unwrap();
+        assert!(!text.starts_with("game"), "eco::game_on reads the first line");
+        assert_eq!(parse_profile(&text), Some((None, vec!["BITS".to_string()], vec![])));
+        assert_eq!(after_off(""), None);
+    }
+
+    #[test]
+    fn states_are_cached_until_refresh() {
+        state(Id::Work, true);
+        assert!(CACHE.lock().unwrap().iter().any(|c| c.0 == Id::Work));
+        refresh();
+        assert!(CACHE.lock().unwrap().is_empty());
     }
 
     #[test]

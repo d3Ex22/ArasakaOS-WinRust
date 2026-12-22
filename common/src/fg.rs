@@ -1,6 +1,6 @@
 //! Bringing our own popup (Start, the search card) to the front with the keyboard focus. Windows refuses the foreground to a
-//! process that did not get the last input: the popup then shows, but typing goes to the old window (#72). Used by topbar
-//! and rs-launcher; call it on the thread that owns `h`.
+//! process that did not get the last input: the popup then shows, but typing goes to the old window (#72). Call it on the
+//! thread that owns `h`, whose window proc answers `WM_FORCE` with `take_foreground`.
 //!
 //! The trick used to be synthetic input: tap Alt with `SendInput`, which makes Windows treat us as the last-input process and
 //! let `SetForegroundWindow` through. That keystroke lands in whichever window is in front at that moment, and Chromium-based
@@ -20,7 +20,7 @@ use windows_sys::Win32::{
 };
 
 /// Sent to a window of ours: take the foreground from inside its own message loop. Only our own windows understand it.
-pub const WM_FORCE: u32 = 0x0400 + 0x51; // WM_APP + 0x51
+pub const WM_FORCE: u32 = 0x0400 + 0x51; // WM_USER + 0x51
 
 pub fn force(h: HWND) {
     if h.is_null() {

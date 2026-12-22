@@ -5,17 +5,18 @@
 use super::{icon_of, menu, name_key, put, size_text, sort_by, ui, w, warn, SORT_ASC, SORT_COL};
 use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
-use winrust_common::{style::mix, t, tf};
+use ui::dp;
+use winrust_common::{caption, style::{mix, WHITE}, t, tf};
 
 #[derive(Clone)]
-pub struct Item { pub info: PathBuf, pub data: PathBuf, pub orig: PathBuf, pub size: u64, pub deleted: u64, pub dir: bool, icon: i32 }
+pub struct Item { pub info: PathBuf, pub data: PathBuf, pub orig: PathBuf, pub size: u64, pub deleted: u64, pub dir: bool, pub icon: i32 }
 
 const RESTORE: usize = 101;
 const DELETE: usize = 102;
 const RESTORE_ALL: usize = 103;
 const EMPTY: usize = 104;
 const BTNS: [usize; 4] = [RESTORE, DELETE, RESTORE_ALL, EMPTY];
-const HEAD_H: i32 = 136;
+
 const EDIT_ID: usize = 200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -29,21 +30,6 @@ thread_local! {
     static HOT: Cell<usize> = const { Cell::new(0) }; // header button under the pointer, 0: none
     static FONTS: Cell<[isize; 4]> = const { Cell::new([0; 4]) }; // title, body, small, glyphs
     static BIG_ICON: Cell<isize> = const { Cell::new(0) };
-}
-
-/// A `$I` file: u64 version (1 up to Windows 8, 2 since Windows 10), u64 size, u64 FILETIME of the deletion, then the
-/// original path: version 1 a fixed 260 chars, version 2 a u32 length (chars with the nul) and the chars.
-pub fn parse_info(b: &[u8]) -> Option<(u64, u64, String)> {
-    let u = |o: usize| b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()));
-    let (ver, size, time) = (u(0)?, u(8)?, u(16)?);
-    let (start, n): (usize, usize) = match ver {
-        1 => (24, 260),
-        2 => (28, u32::from_le_bytes(b.get(24..28)?.try_into().ok()?) as usize),
-        _ => return None,
-    };
-    let raw = b.get(start..start.checked_add(n.checked_mul(2)?)?)?;
-    let chars: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
-    (!chars.is_empty()).then(|| (size, time, String::from_utf16_lossy(&chars)))
 }
 
 /// The SID of the user this runs as: each user's bin is a folder named after it (an elevated window must not show others').
@@ -65,16 +51,9 @@ fn user_sid() -> Option<String> {
     }
 }
 
-/// Fixed and removable drives: those have a bin (network and optical drives have none).
-fn drives() -> Vec<String> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).filter(|d| matches!(unsafe { GetDriveTypeW(w(d).as_ptr()) }, 2 | 3)).collect()
-}
-
 fn item_from_info(info: &Path, data: &Path, only: Option<&[PathBuf]>) -> Option<Item> {
     let m = fs::symlink_metadata(data).ok()?; // a $I left without its file
-    let (size, deleted, orig) = fs::read(info).ok().as_deref().and_then(parse_info)?;
+    let (size, deleted, orig) = fs::read(info).ok().as_deref().and_then(winrust_common::recycle::parse_info)?;
     if let Some(only) = only {
         if !only.iter().any(|p| crate::pins::same_path(p, Path::new(&orig))) { return None; }
     }
@@ -91,9 +70,10 @@ pub fn item_for_data(data: &Path) -> Option<Item> {
 
 /// Everything in the user's bin.
 pub fn list() -> Vec<Item> {
+    if winrust_common::bench::on() { return super::bench::bin_items(); }
     let Some(sid) = user_sid() else { return vec![] };
     let mut v = vec![];
-    for root in drives() {
+    for root in winrust_common::recycle::drives() {
         v.extend(list_root(&root, &sid, None));
     }
     v
@@ -173,7 +153,7 @@ pub fn restore(it: &Item) -> io::Result<PathBuf> {
 pub fn bin_item(data: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     let rest = data.file_name()?.to_str()?.strip_prefix("$R")?;
     let info = data.with_file_name(format!("$I{rest}"));
-    let (.., orig) = parse_info(&fs::read(&info).ok()?)?;
+    let (.., orig) = winrust_common::recycle::parse_info(&fs::read(&info).ok()?)?;
     Some((info, Path::new(&orig).file_name()?.to_os_string()))
 }
 
@@ -247,11 +227,11 @@ fn matches(it: &Item, q: &str) -> bool {
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 fn title() -> &'static str { t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통") }
-const RED: u32 = 0x0055_48E8; // Windows' red (#E84855) as COLORREF
 
 fn fonts() -> [HFONT; 4] {
     if FONTS.get()[0] == 0 {
-        FONTS.set([ui::font(22, 600, ui::ui_face()), ui::font(14, 500, ui::ui_face()), ui::font(13, 400, ui::ui_face()), ui::font(14, 400, winrust_common::style::icon_face())]);
+        let d = ui::dims();
+        FONTS.set([ui::font(d.title, FW_SEMIBOLD, ui::ui_face()), ui::font(d.body, FW_MEDIUM, ui::ui_face()), ui::font(d.detail, FW_NORMAL, ui::ui_face()), ui::font(d.body, FW_NORMAL, winrust_common::style::icon_face())]);
     }
     FONTS.get().map(|f| f as HFONT)
 }
@@ -281,15 +261,17 @@ fn enabled(id: usize) -> bool {
 unsafe fn buttons(h: HWND) -> Vec<(usize, RECT)> {
     let dc = GetDC(h);
     let of = SelectObject(dc, fonts()[1] as _);
-    let (y0, y1) = (ui::sc(84), ui::sc(120));
-    let mut x = ui::sc(20);
+    let top = caption::content(h).top;
+    let d = ui::dims();
+    let (y0, y1) = (top + dp(d.btn_row[0]), top + dp(d.btn_row[1]));
+    let mut x = dp(d.page_x);
     let v: Vec<(usize, RECT)> = BTNS.iter().map(|&id| {
         let s: Vec<u16> = label(id).encode_utf16().collect();
         let mut sz: SIZE = std::mem::zeroed();
         GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut sz);
-        let width = ui::sc(14) + ui::sc(16) + ui::sc(8) + sz.cx + ui::sc(16);
+        let width = dp(d.btn_text) + sz.cx + dp(d.btn_after);
         let r = rc(x, y0, x + width, y1);
-        x += width + ui::sc(8);
+        x += width + dp(d.btn_gap);
         (id, r)
     }).collect();
     SelectObject(dc, of);
@@ -301,8 +283,10 @@ unsafe fn buttons(h: HWND) -> Vec<(usize, RECT)> {
 unsafe fn search_rect(h: HWND) -> RECT {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let right = cr.right - ui::sc(20);
-    rc((right - ui::sc(360)).max(ui::sc(300)), ui::sc(28), right, ui::sc(64))
+    let d = ui::dims();
+    let right = cr.right - dp(d.page_x);
+    let top = caption::content(h).top;
+    rc((right - dp(d.find_w[0])).max(dp(d.find_w[1])), top + dp(d.find_row[0]), right, top + dp(d.find_row[1]))
 }
 
 /// "5 275 items · 12.4 GB", or that the bin is empty.
@@ -316,9 +300,9 @@ fn summary() -> String {
     })
 }
 
-unsafe fn paint(h: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let wdc = BeginPaint(h, &mut ps);
+unsafe fn paint(h: HWND, printed: HDC) {
+    let p = winrust_common::look::Painting::new(h, printed);
+    let wdc = p.dc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
@@ -327,52 +311,53 @@ unsafe fn paint(h: HWND) {
     let b = CreateSolidBrush(pal.bg);
     FillRect(dc, &cr, b);
     DeleteObject(b as _);
-    winrust_common::style::backdrop(dc, cr, ui::sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_title, f_body, f_small, f_glyph] = fonts();
+    let d = ui::dims();
     // the bin's own icon, full or empty, on a soft tile
-    let tile = rc(ui::sc(20), ui::sc(24), ui::sc(20) + ui::sc(44), ui::sc(68));
-    ui::fill(dc, tile, mix(pal.bg, pal.text, 0.07), ui::sc(12));
+    let bar = caption::content(h).top;
+    let tile = rc(dp(d.page_x), bar + dp(d.head_tile_y), dp(d.page_x + d.head_tile), bar + dp(d.head_tile_y + d.head_tile));
+    ui::fill(dc, tile, mix(pal.bg, pal.text, d.btn_rest), dp(d.glow));
     if BIG_ICON.get() == 0 {
         let mut si: SHSTOCKICONINFO = std::mem::zeroed();
         si.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
         let id = if count() > 0 { SIID_RECYCLERFULL } else { SIID_RECYCLER };
         if SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &mut si) >= 0 { BIG_ICON.set(si.hIcon as isize); }
     }
-    let isz = ui::sc(32);
-    DrawIconEx(dc, tile.left + (ui::sc(44) - isz) / 2, tile.top + (ui::sc(44) - isz) / 2, BIG_ICON.get() as HICON, isz, isz, 0, ptr::null_mut(), DI_NORMAL);
-    let tx = tile.right + ui::sc(14);
+    let isz = dp(d.head_icon);
+    DrawIconEx(dc, tile.left + (dp(d.head_tile) - isz) / 2, tile.top + (dp(d.head_tile) - isz) / 2, BIG_ICON.get() as HICON, isz, isz, 0, ptr::null_mut(), DI_NORMAL);
+    let tx = tile.right + dp(d.head_gap);
     let of = SelectObject(dc, f_title as _);
-    ui::text(dc, title(), rc(tx, ui::sc(22), cr.right, ui::sc(48)), pal.text, DT_LEFT);
+    ui::text(dc, title(), rc(tx, bar + dp(d.head_title[0]), cr.right, bar + dp(d.head_title[1])), pal.text, DT_LEFT);
     SelectObject(dc, f_small as _);
-    ui::text(dc, &summary(), rc(tx, ui::sc(48), cr.right, ui::sc(70)), pal.dim, DT_LEFT);
+    ui::text(dc, &summary(), rc(tx, bar + dp(d.head_sum[0]), cr.right, bar + dp(d.head_sum[1])), pal.dim, DT_LEFT);
     // the search pill around the edit box: an accent ring while it has the focus
     let sr = search_rect(h);
-    if GetFocus() == EDIT.get() { ui::fill(dc, sr, pal.accent, ui::sc(12)); }
-    ui::fill(dc, rc(sr.left + 2, sr.top + 2, sr.right - 2, sr.bottom - 2), ui::pill(), ui::sc(10));
+    if GetFocus() == EDIT.get() { ui::fill(dc, sr, pal.accent, dp(d.glow)); }
+    ui::fill(dc, rc(sr.left + 2, sr.top + 2, sr.right - 2, sr.bottom - 2), ui::pill(), dp(d.glow));
     SelectObject(dc, f_glyph as _);
-    ui::text(dc, "\u{E721}", rc(sr.left + ui::sc(14), sr.top, sr.left + ui::sc(34), sr.bottom), pal.dim, DT_LEFT);
+    ui::text(dc, "\u{E721}", rc(sr.left + dp(d.find_glyph[0]), sr.top, sr.left + dp(d.find_glyph[1]), sr.bottom), pal.dim, DT_LEFT);
     // pill buttons: restore in the accent colour, emptying in red, the rest plain; greyed when they have nothing to act on
     for (id, r) in buttons(h) {
         let (en, hot) = (enabled(id), HOT.get() == id);
         let (bg, fg) = match id {
-            _ if !en => (mix(pal.bg, pal.text, 0.04), ui::off()),
-            RESTORE => (if hot { mix(pal.accent, 0xFF_FFFF, 0.12) } else { pal.accent }, 0xFF_FFFF),
-            EMPTY => (mix(pal.bg, RED, if hot { 0.34 } else { 0.22 }), mix(RED, 0xFF_FFFF, 0.55)),
-            _ => (mix(pal.bg, pal.text, if hot { 0.13 } else { 0.08 }), pal.text),
+            _ if !en => (mix(pal.bg, pal.text, d.btn_off), ui::off()),
+            RESTORE => (if hot { mix(pal.accent, WHITE, d.main_hot) } else { pal.accent }, winrust_common::style::on_accent()),
+            EMPTY => (mix(pal.bg, pal.accent, if hot { d.danger_hot } else { d.danger_rest }), mix(pal.accent, pal.text, d.danger_ink)),
+            _ => (mix(pal.bg, pal.text, if hot { d.btn_hot } else { d.btn_rest }), pal.text),
         };
-        ui::fill(dc, r, bg, ui::sc(10));
+        ui::fill(dc, r, bg, dp(d.glow));
         SelectObject(dc, f_glyph as _);
-        ui::text(dc, glyph(id), rc(r.left + ui::sc(14), r.top, r.left + ui::sc(30), r.bottom), fg, DT_LEFT);
+        ui::text(dc, glyph(id), rc(r.left + dp(d.btn_glyph[0]), r.top, r.left + dp(d.btn_glyph[1]), r.bottom), fg, DT_LEFT);
         SelectObject(dc, f_body as _);
-        ui::text(dc, label(id), rc(r.left + ui::sc(38), r.top, r.right - ui::sc(12), r.bottom), fg, DT_LEFT);
+        ui::text(dc, label(id), rc(r.left + dp(d.btn_text), r.top, r.right - dp(d.btn_end), r.bottom), fg, DT_LEFT);
     }
     SelectObject(dc, of);
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp as _);
     DeleteDC(dc);
-    EndPaint(h, &ps);
+    caption::paint(h, wdc);
 }
 
 /// The rows, painted like the file manager's: accent pill for the selection, a soft one under the pointer.
@@ -383,19 +368,20 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let pal = ui::pal();
+    let d = ui::dims();
     let [_, f_body, f_small, _] = fonts();
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
-            if count() == 0 {
-                let big = ui::font(44, 400, winrust_common::style::icon_face()) as HFONT;
+            if ui::end_rows(list, dc, cr) == 0 {
+                let big = ui::font(d.empty_glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT;
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
                 let of = SelectObject(dc, big as _);
-                ui::text(dc, "\u{E74D}", rc(0, mid - ui::sc(44), cr.right, mid + ui::sc(10)), mix(ui::listbg(), pal.dim, 0.5), DT_CENTER);
+                ui::text(dc, "\u{E74D}", rc(0, mid - dp(d.empty_up), cr.right, mid + dp(d.empty_down)), mix(ui::listbg(), pal.dim, d.empty_ink), DT_CENTER);
                 SelectObject(dc, f_body as _);
                 let msg = if QUERY.with_borrow(|q| q.trim().is_empty()) { t!("Корзина пуста", "The Recycle Bin is empty", ja: "ごみ箱は空です", pt: "A Lixeira está vazia", zh: "回收站为空", es: "La Papelera de reciclaje está vacía", de: "Der Papierkorb ist leer", fr: "La Corbeille est vide", tr: "Geri Dönüşüm Kutusu boş", tw: "資源回收筒是空的") } else { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") };
-                ui::text(dc, msg, rc(0, mid + ui::sc(16), cr.right, mid + ui::sc(42)), pal.dim, DT_CENTER);
+                ui::text(dc, msg, rc(0, mid + dp(d.empty_msg[0]), cr.right, mid + dp(d.empty_msg[1])), pal.dim, DT_CENTER);
                 SelectObject(dc, of);
                 DeleteObject(big as _);
             }
@@ -427,29 +413,23 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
             let sel = put(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
             let hot = ui::row_hot() == i as isize;
             let focus = GetFocus() == list;
-            let pill = rc(ui::sc(6), r.top + ui::sc(2), cr.right - ui::sc(6), r.bottom - ui::sc(2));
-            let bg = match (sel, focus) {
-                (true, true) => mix(ui::listbg(), pal.accent, if hot { 0.26 } else { 0.20 }),
-                (true, false) => mix(ui::listbg(), pal.text, 0.10),
-                _ if hot => mix(ui::listbg(), pal.text, 0.055),
-                _ => ui::listbg(),
-            };
-            if bg != ui::listbg() { ui::fill(dc, pill, bg, ui::sc(10)); }
-            if sel { ui::fill(dc, rc(pill.left, pill.top + ui::sc(8), pill.left + ui::sc(3), pill.bottom - ui::sc(8)), if focus { pal.accent } else { pal.dim }, ui::sc(3)); }
+            // the file manager's selection and hover
+            let pill = rc(dp(d.row_inset), r.top + dp(d.row_edge), cr.right - dp(d.row_inset), r.bottom - dp(d.row_edge));
+            if sel { winrust_common::look::chosen(dc, pill, ui::listbg(), ui::corner(pill), focus); } else if hot { ui::fill(dc, pill, winrust_common::theme::of(winrust_common::theme::Element::Apps).hovered(ui::listbg()), dp(d.glow)); }
             let cw: Vec<i32> = (0..4).map(|k| put(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
             let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
             let himl = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + ui::sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + dp(d.icon_x), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_body as _);
-            ui::text(dc, &name, rc(x[0] + ui::sc(16) + iw + ui::sc(12), r.top, x[1] - ui::sc(8), r.bottom), pal.text, DT_LEFT);
+            ui::text(dc, &name, rc(x[0] + dp(d.icon_x) + iw + dp(d.icon_gap), r.top, x[1] - dp(d.cell_end), r.bottom), pal.text, DT_LEFT);
             SelectObject(dc, f_small as _);
-            let dim = if sel { mix(pal.dim, pal.text, 0.45) } else { pal.dim };
-            ui::text(dc, &from, rc(x[1] + ui::sc(10), r.top, x[2] - ui::sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-            ui::text(dc, &ui::friendly_date(deleted), rc(x[2] + ui::sc(10), r.top, x[3] - ui::sc(8), r.bottom), dim, DT_LEFT);
-            ui::text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - ui::sc(14), r.bottom), dim, DT_RIGHT);
+            let dim = if sel { mix(pal.dim, pal.text, d.sel_detail) } else { pal.dim };
+            ui::text(dc, &from, rc(x[1] + dp(d.cell_x), r.top, x[2] - dp(d.cell_end), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+            ui::text(dc, &ui::friendly_date(deleted), rc(x[2] + dp(d.cell_x), r.top, x[3] - dp(d.cell_end), r.bottom), dim, DT_LEFT);
+            ui::text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - dp(d.num_end), r.bottom), dim, DT_RIGHT);
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
         }
@@ -464,10 +444,11 @@ pub fn run() {
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RxBin");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: CreateSolidBrush(ui::pal().bg), ..std::mem::zeroed() });
-        let p = winrust_common::place::centered(ui::sc(1040), ui::sc(640));
+        let p = winrust_common::place::centered(dp(ui::dims().bin_size[0]), dp(ui::dims().bin_size[1]));
         let h = CreateWindowExW(0, cls.as_ptr(), w(title()).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
-        ui::dark_title(h);
+        caption::attach(h);
         winrust_common::icons::apply(h, 1);
+        if let Some(out) = winrust_common::bench::snapshot_dir() { return shoot(h, &out); }
         ShowWindow(h, SW_SHOWNORMAL);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -475,6 +456,18 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// The bin on the render bench, hidden: its fixed items, then empty.
+unsafe fn shoot(h: HWND, out: &str) {
+    let settle = || winrust_common::bench::settle(std::time::Duration::from_millis(400), std::time::Duration::from_secs(8));
+    winrust_common::bench::lay_out(h);
+    settle();
+    winrust_common::bench::shoot(h, out, "bin-items");
+    ALL.set(vec![]);
+    apply(h);
+    settle();
+    winrust_common::bench::shoot(h, out, "bin-empty");
 }
 
 unsafe fn create(h: HWND) {
@@ -486,10 +479,10 @@ unsafe fn create(h: HWND) {
     let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
     put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
     let cols = [
-        (t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), 300),
-        (t!("Откуда удалено", "Deleted from", ja: "元の場所", pt: "Excluído de", zh: "原位置", es: "Eliminado de", de: "Gelöscht aus", fr: "Supprimé de", tr: "Silindiği konum", tw: "原位置"), 340),
-        (t!("Удалено", "Deleted", ja: "削除日時", pt: "Excluído em", zh: "删除时间", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "刪除日期"), 170),
-        (t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), 110),
+        (t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::dims().bin_cols[0]),
+        (t!("Откуда удалено", "Deleted from", ja: "元の場所", pt: "Excluído de", zh: "原位置", es: "Eliminado de", de: "Gelöscht aus", fr: "Supprimé de", tr: "Silindiği konum", tw: "原位置"), ui::dims().bin_cols[1]),
+        (t!("Удалено", "Deleted", ja: "削除日時", pt: "Excluído em", zh: "删除时间", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "刪除日期"), ui::dims().bin_cols[2]),
+        (t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::dims().bin_cols[3]),
     ];
     for (i, (text, width)) in cols.into_iter().enumerate() {
         let mut s = w(text);
@@ -497,7 +490,7 @@ unsafe fn create(h: HWND) {
         c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         c.fmt = if i == 3 { LVCFMT_RIGHT } else { LVCFMT_LEFT };
         c.pszText = s.as_mut_ptr();
-        c.cx = ui::sc(width);
+        c.cx = dp(width);
         put(list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
     }
     ui::style_list(list);
@@ -536,7 +529,7 @@ unsafe fn apply(h: HWND) {
 
 /// The search box: borderless, in the window's font and colours, with a hint while empty.
 unsafe fn style_edit(edit: HWND) {
-    SendMessageW(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
+    SendMessageW(edit, WM_SETFONT, ui::font(ui::dims().body, FW_NORMAL, ui::ui_face()) as usize, 1);
     let hint = w(t!("Поиск в корзине", "Search the Recycle Bin", ja: "ごみ箱を検索", pt: "Pesquisar na Lixeira", zh: "搜索回收站", es: "Buscar en la Papelera de reciclaje", de: "Papierkorb durchsuchen", fr: "Rechercher dans la Corbeille", tr: "Geri Dönüşüm Kutusu'nda ara", tw: "搜尋資源回收筒"));
     SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
     let old = EDIT_BRUSH.replace(0);
@@ -606,13 +599,14 @@ unsafe fn command(h: HWND, id: usize) {
 unsafe fn layout(h: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
-    let (pad, top) = (ui::sc(12), ui::sc(HEAD_H));
+    let d = ui::dims();
+    let (pad, top) = (dp(d.margin), caption::content(h).top + dp(d.head));
     let list = LIST.get();
     MoveWindow(list, pad, top, (r.right - 2 * pad).max(0), (r.bottom - top - pad).max(0), 1);
     ui::fit_columns(list);
     let sr = search_rect(h);
-    let eh = ui::sc(20);
-    MoveWindow(EDIT.get(), sr.left + ui::sc(42), (sr.top + sr.bottom - eh) / 2, (sr.right - sr.left - ui::sc(56)).max(0), eh, 1);
+    let eh = dp(d.edit_h);
+    MoveWindow(EDIT.get(), sr.left + dp(d.find_edit[0]), (sr.top + sr.bottom - eh) / 2, (sr.right - sr.left - dp(d.find_edit[1])).max(0), eh, 1);
     InvalidateRect(h, ptr::null(), 0);
 }
 
@@ -622,12 +616,12 @@ unsafe fn hit(h: HWND, lp: LPARAM) -> usize {
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = caption::message(h, m, wp, lp) { return r; }
     let style_changed = m == winrust_common::style::msg();
     let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
         && winrust_common::style::refresh_windows_look();
     if style_changed || windows_changed {
         // the topbar switched the WinRust style: new colours and fonts now, like the file manager
-        if style_changed { winrust_common::style::reload(); }
         let old = FONTS.replace([0; 4]);
         for f in old.into_iter().filter(|&f| f != 0) { DeleteObject(f as _); }
         style_edit(EDIT.get());
@@ -660,10 +654,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_SIZE => { layout(h); 0 }
         WM_ERASEBKGND => 1, // WM_PAINT covers it all, double buffered
-        WM_PAINT => { paint(h); 0 }
+        WM_PAINT | WM_PRINTCLIENT => { paint(h, winrust_common::look::printed(m, wp)); 0 }
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: ui::sc(820), y: ui::sc(420) };
+            mm.ptMinTrackSize = POINT { x: dp(ui::dims().bin_min[0]), y: dp(ui::dims().bin_min[1]) };
             0
         }
         WM_MOUSEMOVE => {
@@ -759,17 +753,6 @@ mod tests {
         assert!(!d.join("item").exists());
         assert!(d.join("target/keep.txt").is_file(), "the junction's target is not the bin's to delete");
         std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn reads_info_files() {
-        assert_eq!(super::parse_info(&v2(r"C:\Users\a\Отчёт.txt")), Some((1234, 99, r"C:\Users\a\Отчёт.txt".into())));
-        let mut v1 = [1u64, 5, 7].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        v1.extend(r"D:\x".encode_utf16().chain(std::iter::repeat(0)).take(260).flat_map(|c| c.to_le_bytes()));
-        assert_eq!(super::parse_info(&v1), Some((5, 7, r"D:\x".into())));
-        assert!(super::parse_info(&v2("")).is_none()); // no path
-        assert!(super::parse_info(&v2(r"C:\a")[..30]).is_none()); // cut short
-        assert!(super::parse_info(&[3u8; 40]).is_none()); // unknown version
     }
 
     #[test]

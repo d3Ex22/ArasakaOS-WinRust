@@ -21,23 +21,34 @@ pub(super) fn reload_wall() {
     if old != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old as _) }; }
 }
 
-/// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so the
-/// desktop's 2 s timer asks too. The first call only remembers what is there.
+/// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so a
+/// write to the wallpaper's registry key asks too (watch_wallpaper). The first call only remembers what is there.
 pub(super) fn follow_wallpaper(h: HWND) {
     let now = winrust_common::wallpaper::stamp();
     if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
-        winrust_common::wallpaper::bmp(true);
-        reload_wall();
-        unsafe { InvalidateRect(h, ptr::null(), 1) };
-        let list = ST.with_borrow(|st| st.list);
-        unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
+        // decoding a big picture takes a while: on a worker, one at a time, then WM_WALLCHANGED (wp 1) shows it
+        let hw = h as isize;
+        std::thread::spawn(move || {
+            static CONVERTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = CONVERTING.lock();
+            winrust_common::wallpaper::bmp(true);
+            unsafe { PostMessageW(hw as HWND, WM_WALLCHANGED, 1, 0) };
+        });
     }
+}
+
+/// The new wallpaper's BMP is made (follow_wallpaper): paint it.
+pub(super) fn show_new_wall(h: HWND) {
+    reload_wall();
+    unsafe { InvalidateRect(h, ptr::null(), 1) };
+    let list = ST.with_borrow(|st| st.list);
+    unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
 }
 
 /// Where the file manager window was when it last closed: %APPDATA%\rust-explorer\window.txt, `max|normal left top right bottom`
 /// (the restored rectangle, so un-maximizing goes back to the size it had).
 pub(super) fn place_file() -> PathBuf {
-    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\window.txt")
+    winrust_common::env_dir("APPDATA").unwrap_or_default().join(r"rust-explorer\window.txt")
 }
 
 pub(super) fn parse_place(s: &str) -> Option<(bool, RECT)> {
