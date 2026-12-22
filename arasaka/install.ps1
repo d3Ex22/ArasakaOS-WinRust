@@ -13,8 +13,9 @@
 #   install.ps1 -Remove    back to Explorer at the next sign-in
 #   install.ps1 -Deploy    copy the files only (after a build); the Program Files apps are left to -Apps
 #   install.ps1 -Apps      install or update the task manager and settings app only
-param([switch]$Remove, [switch]$Deploy, [switch]$Apps, [switch]$Machine, [string]$Saved)
+param([switch]$Remove, [switch]$Deploy, [switch]$Apps, [switch]$Machine, [string]$Saved, [string]$User)
 $ErrorActionPreference = 'Stop'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $dir = Join-Path $env:LOCALAPPDATA 'ArasakaOS'
 $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $switch = 'HKCU:\Software\rs-shell'
@@ -201,6 +202,8 @@ function Remove-Apps {
 # The admin's steps, in an elevated copy of this script: AutoRestartShell (its original value kept in our switch key),
 # the shell policy and the Program Files apps.
 if ($Machine) {
+    # another account's password at the prompt: the policy, the tasks and the folders would be that account's
+    if ($User -ne $me) { exit 5 }
     $shell = Join-Path $dir 'rs-shell.exe'
     if ($Remove) {
         if ($Saved -ne '') { Set-ItemProperty $winlogon AutoRestartShell ([int]$Saved) -Type DWord }
@@ -217,7 +220,8 @@ if ($Machine) {
     exit
 }
 function Machine([string]$extra) {
-    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Machine $extra"
+    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Machine -User $me $extra"
+    if ($p.ExitCode -eq 5) { throw 'elevated step refused: it must run as the user ArasakaOS is for, who must be an administrator' }
     if ($p.ExitCode -ne 0) { throw "elevated step failed: exit code $($p.ExitCode)" }
 }
 # open file windows are left alone, a copy in progress among them: their exe is moved aside below, new windows take the new one
@@ -261,6 +265,9 @@ try {
     $pairs = [ordered]@{}
     foreach ($e in $exes) { $pairs[(Join-Path $dir $e)] = Join-Path $src $e }
     Swap-Files $pairs
+    # an rs-shell WinRust's launcher left here takes the session over from ours when it is the newer of the two
+    $left = Join-Path $env:LOCALAPPDATA 'plugin-launcher\bin\rs-shell.exe'
+    if (Test-Path $left) { Move-Item $left "$left.old" -Force -ErrorAction Continue }
     # an open file window holds the fonts: only a changed one is copied (a rebuilt copy with the same bytes is not), and
     # one still held stays as it was until the next install
     $fonts = Join-Path $dir 'fonts'
