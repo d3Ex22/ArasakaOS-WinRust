@@ -11,7 +11,8 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `appmenu.rs` | the right click menu of a button and moving the bar between monitors. |
 | `apps.rs` | programs, shortcuts, package ids and their icons. |
 | `buttons.rs` | the window list, the buttons, their order, layout and hit testing. |
-| `clip.rs` | Win+Shift+S: the region clipper. The desktop is copied once, shown dimmed on a full-screen window, and the rec |
+| `clip.rs` | Win+Shift+S: interactive snip overlay (Region/Window/Full), inline annotations (Pen/Box/Arrow/Blur), Pin, Edit, Save, Copy. Win+Shift+R opens it on Video: the selection is recorded by `rec.rs`. `topbar --clip [video]` opens it without a bar. |
+| `clip/ui.rs` | Pure layout, hit-testing, and geometry for the snip overlay (host-tested). |
 | `clock.rs` | clock texts, their settings, and the Discord badge. |
 | `discord.rs` | Discord's unread count, read from its window title ("(3) Discord \| Friends"). Under Explorer the app's own ove |
 | `emoji.rs` | Win+. / Win+; without Explorer (#581): borderless Windows 11 Fluent emoji & symbol picker. Captures the foregr |
@@ -29,6 +30,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `fly/start_pins_ui.rs` | Start pinned-page layout, drag-and-drop, open group overlay, and inline group rename. |
 | `fly/tiles.rs` | the quick settings tiles, sliders and the media card. |
 | `fullscreen.rs` | getting out of the way of full screen windows. |
+| `gesture.rs` | three-finger touchpad swipes: which gesture a stream of contacts is, and whether Windows' setting leaves it to the bar (pure, tested). |
 | `geometry.rs` | where the bar and its parts go: sides, floating mode, DPI scaling and widths. |
 | `grouping.rs` | Which taskbar buttons windows share. One button per app, but a generic host process (Store apps in Application |
 | `hist.rs` | Win+V without Explorer (#171): the bar listens to the clipboard and keeps the last texts copied; Win+V lists t |
@@ -47,6 +49,11 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `power.rs` | the power button, its menus and the keys in front of the pins. |
 | `preview_material.rs` | Per-pixel background for the two window preview popups. A normal DWM window, rather than a layered window, kee |
 | `quick.rs` | the quick settings states and switches |
+| `rec.rs` | screen recording: the session, its frame and the small window with the time and Stop. Recording tests need an unlocked desktop: `cargo test -p topbar --bin topbar recording_ -- --ignored --test-threads 1` |
+| `rec/gpu.rs` | the pictures through Desktop Duplication, all on the graphics card (a 4K screen is too slow through GDI, the fallback in `rec.rs`) |
+| `rec/mp4.rs` | the MP4 file through Media Foundation (its DLLs are loaded by hand: "N" editions have none) |
+| `rec/plan.rs` | sizes, bit rate, clock, filling silence, where the small window goes (pure, tested) |
+| `rec/sound.rs` | what the computer plays (WASAPI loopback) |
 | `rem.rs` | Reminders of the calendar flyout: added for a day with "HH:MM text", kept in `%APPDATA%\topbar-reminders.txt` |
 | `run.rs` | the keyboard hook and the Win-key shortcuts |
 | `second.rs` | a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the t |
@@ -60,6 +67,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `switcher.rs` | the Alt+Tab grid. |
 | `taskbar.rs` | hiding the stock Windows taskbar and bringing it back. |
 | `thumbs.rs` | window cards with live DWM previews: the Alt+Tab grid and the previews above an app button (#92). |
+| `touchpad.rs` | the precision touchpad's contacts through Raw Input, put together into frames for `gesture.rs`; acts on a recognized swipe. |
 | `tray.rs` | the tray host and its icons |
 | `tray_icon.rs` | The rule for a tray icon update (NIF_ICON), kept free of Windows types so it can be tested on any host. |
 | `widgets.rs` | widgets: the built-in processor and memory ones (#205) and the mods'. The `widget` blocks of the mods run in r |

@@ -250,9 +250,41 @@ pub(super) unsafe fn wifi_join(n: &Net, pass: &str) {
     if ok {
         wifi_connect(&n.ssid, &n.g);
         start_connecting(&n.ssid);
+        drop_if_never_connects(n.ssid.clone(), n.g);
     } else {
         NOTE.set(t!("Не удалось сохранить сеть (неверный формат пароля?)", "Could not save the network (wrong password format?)", ja: "ネットワークを保存できませんでした (パスワードの形式が違いませんか?)", pt: "Não foi possível salvar a rede (formato de senha errado?)", zh: "无法保存网络（密码格式有误？）", es: "No se pudo guardar la red (¿formato de contraseña incorrecto?)", de: "Das Netzwerk konnte nicht gespeichert werden (falsches Kennwortformat?)", fr: "Impossible d’enregistrer le réseau (format de mot de passe incorrect ?)", tr: "Ağ kaydedilemedi (parola biçimi yanlış olabilir mi?)", tw: "無法儲存網路（密碼格式錯誤？）").into());
     }
+}
+
+/// A new profile that has not connected within 25 s (a wrong password, mostly) is deleted: Windows would keep it and
+/// the row would never ask for the password again. On its own thread: the flyout may be closed by then.
+fn drop_if_never_connects(ssid: String, g: windows_sys::core::GUID) {
+    thread::spawn(move || unsafe {
+        for _ in 0..25 {
+            thread::sleep(std::time::Duration::from_secs(1));
+            if connected_to(&g, &ssid) {
+                return;
+            }
+        }
+        let w = wide(&ssid);
+        with_iface(&g, |h, g| WlanDeleteProfile(h, g, w.as_ptr(), null()));
+    });
+}
+
+/// Fully connected to `ssid`: still authenticating does not count, a wrong password gets that far.
+unsafe fn connected_to(g: &windows_sys::core::GUID, ssid: &str) -> bool {
+    with_iface(g, |h, g| {
+        let (mut size, mut data) = (0u32, null_mut());
+        if WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) != 0 {
+            return false;
+        }
+        let at = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+        let a = &at.wlanAssociationAttributes;
+        let ok = at.isState == wlan_interface_state_connected && String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..a.dot11Ssid.uSSIDLength as usize]) == ssid;
+        WlanFreeMemory(data as *const _);
+        ok
+    })
+    .unwrap_or(false)
 }
 
 pub(super) fn wifi_rows() -> (Vec<(i32, i32)>, Option<i32>, i32) {

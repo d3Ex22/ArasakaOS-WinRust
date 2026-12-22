@@ -18,12 +18,11 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
     unsafe { winrust_common::look::chamfer(dc, r, color, k) };
 }
 
-pub(super) unsafe fn text(dc: HDC, font: isize, s: &str, mut r: RECT, color: u32, flags: u32) {
+pub(super) unsafe fn text(dc: HDC, font: isize, s: &str, r: RECT, color: u32, flags: u32) {
     unsafe {
         SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, color);
-        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        winrust_common::dwrite::draw_text(dc, s, r, color, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 }
 
@@ -31,9 +30,7 @@ pub(super) unsafe fn text(dc: HDC, font: isize, s: &str, mut r: RECT, color: u32
 pub(super) unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
     unsafe {
         SelectObject(dc, font as _);
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        r.right
+        winrust_common::dwrite::measure_text(dc, s, 0, DT_SINGLELINE | DT_NOPREFIX).0
     }
 }
 
@@ -261,16 +258,21 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
             };
             let rows_top = p(super::rows_top() - 8);
             // scroll position of this frame (device px), and how far it moved if nothing but the scroll is changing
-            let target = a.pages.get(a.page).map_or(0, |pg| if a.home { a.scroll } else { a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))) });
+            let sec_home = !a.home && a.page == SECURITY_PAGE && security::is_home();
+            let target = if sec_home {
+                a.scroll.min(security::home_max_scroll(cw, ch, a.dpi.max(1)))
+            } else {
+                a.pages.get(a.page).map_or(0, |pg| if a.home { a.scroll } else { a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))) })
+            };
             let scroll = home::FX.with_borrow_mut(|f| f.scroll(p(target)));
             let plain = !matches!(winrust_common::style::style(), Style::Road | Style::Ruby | Style::Win98); // no backdrop to smear
             let shift = SCROLLED.get().filter(|&(page, _)| {
-                kept && plain && !a.home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && home::FX.with_borrow(|f| f.settled())
+                kept && plain && !a.home && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && home::FX.with_borrow(|f| f.settled())
             });
             let shift = shift.map(|(_, was)| scroll - was).filter(|&d| d != 0 && d.abs() < ch - rows_top);
             // no highlight while rows move: half a highlight would travel with the blitted picture
             let hover = a.hover.filter(|_| !a.home && scroll == p(target));
-            SCROLLED.set((!a.home && hover.is_none()).then_some((a.page, scroll)));
+            SCROLLED.set((!a.home && !sec_home && hover.is_none()).then_some((a.page, scroll)));
             fast = shift.is_some();
             // the band of the window that has to be drawn
             let band = match shift {
@@ -286,6 +288,8 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
             }
             if a.home {
                 paint_home(mem, a, &t, cw);
+            } else if sec_home {
+                security::paint_home(mem, a, &t, cw, ch);
             } else if let Some(pg) = a.pages.get(a.page) {
             let (cl, cr) = col(cw, a.dpi);
             if shift.is_none() {
@@ -301,17 +305,7 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
                 }
                 shape(mem, RECT { left: box_r.left + p(6), top: box_r.bottom - p(2), right: box_r.right - p(6), ..box_r }, t.accent, 0);
             }
-            // back to the grid, then the page's own icon and title
-            let lit = home::FX.with_borrow_mut(|f| f.back());
-            let b = home::back_rect(cw, a.dpi);
-            shape(mem, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
-            let nudge = (p(3) as f32 * lit) as i32;
-            text(mem, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
-            let (ix, iy, is) = title_icon(cw, a.dpi);
-            // while its glyph is breaking the small one beside the title is not there yet
-            let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _)| ((k - 0.6) / 0.4).max(0.0));
-            home::icon(mem, a.page, ix, iy, is, whole, t.accent, t.bg);
-            text(mem, title, &pg.title, RECT { left: cl + p(100), top: p(steps(&[S6, S1])), right: title_right, bottom: p(steps(&[S7, S4, S7, S4, S3])) }, t.fg, DT_LEFT);
+            page_head(mem, a, &t, cw, &pg.title, title_right);
             }
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
@@ -381,6 +375,19 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
                         let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
                         text(mem, body, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
                         text(mem, body, value, RECT { left: inner.left + lw + p(steps(&[S6])), ..inner }, t.dim, DT_RIGHT);
+                    }
+                    Row::State(label, value, tone) => {
+                        let (ink, check) = match tone {
+                            Tone::Good => (winrust_common::style::good(), true),
+                            Tone::Todo => (t.accent, false),
+                            Tone::Off => (t.dim, false),
+                        };
+                        let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
+                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
+                        text(mem, body, value, RECT { left: inner.left + lw + p(steps(&[S6])), right: inner.right - if check { p(steps(&[S6, S3])) } else { 0 }, ..inner }, ink, DT_RIGHT);
+                        if check {
+                            text(mem, icon_s, "\u{E73E}", inner, ink, DT_RIGHT);
+                        }
                     }
                     Row::Cycle(label, value, op) => {
                         text(mem, body, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
@@ -467,9 +474,19 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
                         let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
                         text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::bad() } else { t.fg }, DT_LEFT);
                         let value = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下").to_string() } else { value.clone() };
-                        let ink = if armed { winrust_common::style::bad() } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
+                        let default = match cmd {
+                            Cmd::DefaultApps(_, done) => Some(*done),
+                            _ => None,
+                        };
+                        let ink = if armed { winrust_common::style::bad() } else if default == Some(true) { winrust_common::style::good() } else if default == Some(false) || matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
                         text(mem, body, &value, RECT { left: inner.left + lw + p(steps(&[S6])), right: inner.right - p(steps(&[S6, S3])), ..inner }, ink, DT_RIGHT);
-                        text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
+                        // a finished default shows a check; a row that still needs setup keeps the arrow
+                        let (glyph, icon_ink) = match default {
+                            Some(true) => ("\u{E73E}", ink),
+                            Some(false) => ("\u{E76C}", ink),
+                            None => ("\u{E76C}", t.dim),
+                        };
+                        text(mem, icon_s, glyph, inner, icon_ink, DT_RIGHT);
                         }
                     }
                     Row::Preview(k) => {
@@ -581,8 +598,12 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
             }
             // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
             if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
-                let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
-                let k = k * k * (3.0 - 2.0 * k);
+                let k = if winrust_common::motion::enabled() {
+                    let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+                    home::ease_out(k)
+                } else {
+                    1.0 // animation effects off: the list is open whole from its first frame
+                };
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
                 let rad = rd(steps(&[S5])) * 2;
@@ -646,7 +667,7 @@ pub(super) unsafe fn paint(hwnd: HWND, printed: HDC) {
 }
 
 /// Centre and size of the icon beside a page's title (device px).
-fn title_icon(cw: i32, dpi: i32) -> (f32, f32, f32) {
+pub(super) fn title_icon(cw: i32, dpi: i32) -> (f32, f32, f32) {
     let p = |v: i32| v * dpi / 96;
     let b = home::back_rect(cw, dpi);
     ((b.right + p(34)) as f32, (b.top + b.bottom) as f32 / 2.0, p(38) as f32)
@@ -691,6 +712,24 @@ unsafe fn paint_home(mem: HDC, a: &App, t: &Theme, cw: i32) {
             text(mem, body, &pg.title, RECT { left: c.left + p(steps(&[S4])), top: c.bottom - p(steps(&[S7, S6])), right: c.right - p(steps(&[S4])), bottom: c.bottom - p(steps(&[S5])) }, mix(mix(t.dim, t.fg, 0.75), t.fg, lit), DT_CENTER);
             home::veil(mem, c, t.bg, 1.0 - e, d);
         }
+    }
+}
+
+/// The head of a page: back to the grid, then the page's own icon and its title, ending at `right`.
+pub(super) unsafe fn page_head(dc: HDC, a: &App, t: &Theme, cw: i32, name: &str, right: i32) {
+    let p = |v: i32| (v as f64 * (a.dpi as f64 / USER_DEFAULT_SCREEN_DPI as f64)) as i32;
+    let [_, title, _, _, _, icon_s] = a.fonts;
+    let lit = home::FX.with_borrow_mut(|f| f.back());
+    let b = home::back_rect(cw, a.dpi);
+    unsafe {
+        shape(dc, b, mix(t.card, t.fg, 0.12 * lit), p(40));
+        let nudge = (p(3) as f32 * lit) as i32;
+        text(dc, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
+        let (ix, iy, is) = title_icon(cw, a.dpi);
+        // while its glyph is breaking the small one beside the title is not there yet
+        let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _)| ((k - 0.6) / 0.4).max(0.0));
+        home::icon(dc, a.page, ix, iy, is, whole, t.accent, t.bg);
+        text(dc, title, name, RECT { left: col(cw, a.dpi).0 + p(100), top: p(steps(&[S6, S1])), right, bottom: p(steps(&[S7, S4, S7, S4, S3])) }, t.fg, DT_LEFT);
     }
 }
 

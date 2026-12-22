@@ -2146,6 +2146,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
+
+[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2180,7 +2186,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-launcher"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -2524,6 +2530,15 @@ dependencies = [
  "windows-sys 0.61.2",
  "winrust-common",
  "winrust-picker",
+]
+
+[[package]]
+name = "rust-shortcuts"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.61.2",
+ "winrust-common",
 ]
 
 [[package]]
@@ -3089,6 +3104,7 @@ dependencies = [
  "embed-resource",
  "flate2",
  "image-webp",
+ "pinyin",
  "rust-glass",
  "sha2",
  "windows",

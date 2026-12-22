@@ -1,5 +1,5 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the
-//! tray icons chosen for that monitor (#305). The system group stays on the primary one.
+//! tray icons chosen for that monitor (#305). The system group stays on the main bar.
 //! shortcut: always horizontal (a side bar or the dock is a plain strip here), no tooltips
 //! or previews; a button with several windows steps through them. A right click opens the same menus as on the primary
 //! bar (app menu, the bar menu, Start, the clock), over this bar at the click.
@@ -37,6 +37,14 @@ fn hidden_display(list: &str, dev: &[u16]) -> bool {
     !list.is_empty() && winrust_common::bar_displays::monitor_key(dev).is_some_and(|k| winrust_common::bar_displays::listed(list, &k))
 }
 
+/// Explorer's taskbar `t` sits on the monitor that hosts the main bar: our bar replaces it there.
+pub(crate) unsafe fn on_bar_monitor(t: HWND) -> bool {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+        && [mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom] == crate::barmon::rect()
+}
+
 /// Explorer's taskbar `t` of another monitor sits on a display without a taskbar.
 pub(crate) unsafe fn hidden_at(t: HWND) -> bool {
     let list = hidden();
@@ -46,7 +54,8 @@ pub(crate) unsafe fn hidden_at(t: HWND) -> bool {
     let mut mi: MONITORINFOEXW = zeroed();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     GetMonitorInfoW(MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST), &mut mi as *mut _ as *mut MONITORINFO) != 0
-        && mi.monitorInfo.dwFlags & 1 == 0 // MONITORINFOF_PRIMARY
+        && mi.monitorInfo.dwFlags & 1 == 0 // not the primary monitor
+        && !on_bar_monitor(t)
         && hidden_display(&list, &mi.szDevice)
 }
 
@@ -59,16 +68,20 @@ pub(crate) unsafe fn follow_hidden() {
     }
     sync();
     let hide = ours_to_hide();
-    for t in tray().into_iter().skip(1).filter(|t| !t.is_null() && !hide.contains(t)) {
+    for t in tray().into_iter().skip(1).filter(|t| !t.is_null() && !hide.contains(t) && !on_bar_monitor(*t)) {
         ShowWindow(t, SW_SHOWNA);
     }
     hide_taskbar_if_shown();
     refresh_windows(); // the buttons follow at once: that display's windows move to the primary bar or back to their own
 }
 
-/// The monitor of `id` (`mon_id`) has a bar of its own. False for one without a taskbar: its windows go on the primary bar.
+/// The monitor of `id` (`mon_id`) has a bar of its own. False for one without a taskbar: its windows go on the main bar.
 pub(crate) fn has_bar(id: isize) -> bool {
-    bars().iter().any(|(_, m)| ((m[0] as i64) << 32 | (m[1] as i64 & 0xffff_ffff)) as isize == id)
+    let key = |m: [i32; 4]| {
+        let raw = ((m[0] as i64) << 32 | (m[1] as i64 & 0xffff_ffff)) as isize;
+        if raw == 0 { isize::MIN + 1 } else { raw } // as mon_id: 0 is the main bar's mark
+    };
+    bars().iter().any(|(_, m)| key(*m) == id)
 }
 
 fn off_marker() -> PathBuf {
@@ -82,8 +95,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn set_enabled(on: bool) {
     let _ = if on { std::fs::remove_file(off_marker()) } else { std::fs::write(off_marker(), "1") };
     if !on {
-        for &t in unsafe { tray() }.iter().skip(1).filter(|&&t| !unsafe { hidden_at(t) }) {
-            unsafe { ShowWindow(t, SW_SHOWNA) }; // our bars go: explorer's own come back on those monitors (not on a display without a taskbar)
+        for &t in unsafe { tray() }.iter().skip(1).filter(|&&t| !unsafe { hidden_at(t) || on_bar_monitor(t) }) {
+            unsafe { ShowWindow(t, SW_SHOWNA) }; // our bars go: explorer's own come back on those monitors (not on a display without a taskbar, nor under the main bar)
         }
     }
 }
@@ -102,7 +115,6 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 }
 
 const PER_MONITOR_V2: isize = -4; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-const SYSTEM_AWARE: isize = -2; // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: what the rest of the bar runs in
 
 /// Runs `f` as the bar window `hwnd` of one monitor: per-monitor aware, so a pixel is a real pixel and `sc` scales by that
 /// monitor's own DPI. The window used to be drawn at the primary monitor's scale and stretched by Windows, which made a
@@ -171,15 +183,7 @@ pub(crate) unsafe fn clear_icons() {
     }
 }
 
-/// Runs `f` as the rest of the bar sees the screen (system DPI, the primary monitor's scale).
-unsafe fn in_system<R>(f: impl FnOnce() -> R) -> R {
-    let ctx = SetThreadDpiAwarenessContext(SYSTEM_AWARE as _);
-    let out = f();
-    SetThreadDpiAwarenessContext(ctx);
-    out
-}
-
-/// The bar's rectangle on the monitor `m` (as the rest of the bar knows it) in real pixels: the window is per-monitor aware.
+/// The bar's rectangle on the monitor `m` in real pixels: the window is per-monitor aware.
 unsafe fn real_bar(m: [i32; 4]) -> [i32; 4] {
     let mon = MonitorFromPoint(POINT { x: (m[0] + m[2]) / 2, y: (m[1] + m[3]) / 2 }, MONITOR_DEFAULTTONEAREST);
     let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
@@ -201,12 +205,12 @@ unsafe fn real_bar(m: [i32; 4]) -> [i32; 4] {
     }
 }
 
-/// Every monitor but the primary one.
+/// Every monitor but the one that hosts the main bar.
 pub unsafe fn others() -> Vec<[i32; 4]> {
     monitors().into_iter().map(|(m, ..)| m).collect()
 }
 
-/// Every monitor but the primary one and its current work area, for the drift check in main.
+/// Every monitor but the main bar's one and its current work area, for the drift check in main.
 pub(crate) unsafe fn work_areas() -> Vec<([i32; 4], [i32; 4])> {
     if !enabled() { return Vec::new(); }
     with_bar()
@@ -220,15 +224,17 @@ unsafe fn with_bar() -> Vec<([i32; 4], [i32; 4])> {
 
 type Monitor = ([i32; 4], [i32; 4], [u16; 32]);
 
-/// Every monitor but the primary one: (monitor rect, current work area, GDI name).
+/// Every monitor but the main bar's one: (monitor rect, current work area, GDI name).
 unsafe fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> i32 {
         let mut mi: MONITORINFOEXW = zeroed();
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO) != 0 && mi.monitorInfo.dwFlags & 1 == 0 {
-            // MONITORINFOF_PRIMARY
+        if GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO) != 0 {
             let (r, w) = (mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
-            (*(lp as *mut Vec<Monitor>)).push(([r.left, r.top, r.right, r.bottom], [w.left, w.top, w.right, w.bottom], mi.szDevice));
+            let m = [r.left, r.top, r.right, r.bottom];
+            if m != crate::barmon::rect() {
+                (*(lp as *mut Vec<Monitor>)).push((m, [w.left, w.top, w.right, w.bottom], mi.szDevice));
+            }
         }
         1
     }
@@ -244,8 +250,15 @@ fn height() -> i32 {
 /// True when the bar has to place itself again: some other monitor's work area is not what its bar reserves (#601).
 /// `primary` is the primary monitor's (reserved, current) work area, `None` when it could not be read.
 pub(crate) unsafe fn drifted(primary: Option<([i32; 4], [i32; 4])>) -> bool {
-    let strip = if i18n::style::autohide() { 0 } else { height() };
-    workarea::drifted(primary, &work_areas(), strip, at_top())
+    let autohide = i18n::style::autohide();
+    let others: Vec<([i32; 4], [i32; 4], i32)> = work_areas()
+        .into_iter()
+        .map(|(m, w)| {
+            let strip = if autohide { 0 } else { let b = real_bar(m); b[3] - b[1] };
+            (m, w, strip)
+        })
+        .collect();
+    workarea::drifted(primary, &others, at_top())
 }
 
 /// Creates, moves or removes the bars to match the monitors and settings. Called whenever the main bar is placed.
@@ -266,7 +279,7 @@ pub(crate) unsafe fn sync() {
         SetThreadDpiAwarenessContext(ctx);
         BARS.set(made);
         for (w, _) in bars() {
-            crate::dnd::register(w, true);
+            crate::drop_target::install(w);
         }
     }
     for (w, m) in bars() {
@@ -275,15 +288,11 @@ pub(crate) unsafe fn sync() {
         let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
         SetThreadDpiAwarenessContext(ctx);
-        set_work_area(rect(wanted_work(m)));
+        let strip = if i18n::style::autohide() { 0 } else { b[3] - b[1] };
+        set_work_area(rect(work(m, strip, at_top())));
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
-}
-
-/// The work area a bar's monitor should have.
-fn wanted_work(m: [i32; 4]) -> [i32; 4] {
-    work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
@@ -297,7 +306,7 @@ pub(crate) unsafe fn update(main: HWND) {
     GetCursorPos(&mut pt);
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
+        let b = real_bar(m);
         let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let hides = match i18n::style::autohide_mode() {
@@ -325,7 +334,7 @@ pub(crate) unsafe fn invalidate() {
 /// Removes the bars and gives their strips back.
 pub(crate) unsafe fn release() {
     for (w, _) in BARS.take() {
-        crate::dnd::unregister(w);
+        crate::drop_target::uninstall(w);
         DestroyWindow(w);
     }
     restore_work_areas();
@@ -353,12 +362,51 @@ fn row(w: i32, n: i32, gap: i32, min: i32, max: i32, side: i32, left: bool) -> (
 /// so both follow the chosen bar size.
 fn limits() -> (i32, i32, i32) {
     let s = i18n::style::bar_size() as usize % 4;
-    (sc(16), sc(44 + [-6, 0, 8, -10][s] + crate::spacing_delta()), sc(160 + [-12, 0, 20, -20][s]))
+    (sc(16), sc(44 + [-6, 0, 8, -12][s] + crate::spacing_delta()), sc(160 + [-12, 0, 20, -24][s]))
 }
 
-/// The right group's width: the clock, the chevron and the `kept` tray icons this monitor shows (what `tray_x` draws).
-fn side_w(kept: usize) -> i32 {
-    clock_w() + (kept as i32 + 1) * sc(TRAY_W)
+/// The right group of a bar: the tray (the chevron, then `icons` cells `cell` px wide) and the clock (`clock_w` px), either
+/// of them hidden by its setting (topbar-second-no-tray.txt, topbar-second-no-clock.txt). Plain numbers in this bar's
+/// pixels, so the slots, the hit test, the paint and the tray's icon rectangles all place it the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Side {
+    tray: bool,
+    clock: bool,
+    icons: usize, // the tray icons shown: 0 with the tray hidden
+    clock_w: i32, // 0 with the clock hidden: the tray then meets the bar's right edge
+    cell: i32,
+}
+
+impl Side {
+    fn new(tray: bool, clock: bool, icons: usize, clock_w: i32, cell: i32) -> Side {
+        Side { tray, clock, icons: if tray { icons } else { 0 }, clock_w: if clock { clock_w.max(0) } else { 0 }, cell: cell.max(1) }
+    }
+
+    /// The room the row of buttons leaves free on the right: the clock, the chevron and the icons shown, 0 with both hidden.
+    fn width(&self) -> i32 {
+        self.clock_w + if self.tray { (self.icons as i32 + 1) * self.cell } else { 0 }
+    }
+
+    /// Left edge of tray cell `k` (the chevron is the leftmost, k = 0) on a bar `width` wide.
+    fn tray_x(&self, width: i32, k: usize) -> i32 {
+        width - self.clock_w - (self.icons as i32 + 1 - k as i32) * self.cell
+    }
+
+    /// CLOCK, CHEV or TAPP + the icon's place at `x` on a bar `width` wide, NONE right of the last cell when no clock follows,
+    /// None left of the group (all of the bar when nothing is shown there): the buttons' side.
+    fn hit(&self, width: i32, x: i32) -> Option<i32> {
+        if self.clock && x >= width - self.clock_w {
+            return Some(CLOCK);
+        }
+        if !self.tray || x < self.tray_x(width, 0) {
+            return None;
+        }
+        Some(match ((x - self.tray_x(width, 0)) / self.cell) as usize {
+            0 => CHEV,
+            k if k <= self.icons => TAPP + k as i32 - 1,
+            _ => NONE,
+        })
+    }
 }
 
 /// A button is about 1.5x the icon wide with a hair of air between buttons: tighter than Windows' 8 px padding so the row
@@ -410,28 +458,32 @@ fn icons(hwnd: HWND) -> Vec<usize> {
     TAPPS.with_borrow(|t| (0..t.len()).filter(|&i| !t[i].hidden && keys.contains(&t[i].key)).collect())
 }
 
-/// Left edge of tray cell `k` (the chevron is the leftmost, k = 0) on a bar `width` wide with `n` icons.
-fn tray_x(width: i32, n: usize, k: usize) -> i32 {
-    width - clock_w() - (n as i32 + 1 - k as i32) * sc(TRAY_W)
+/// This bar's right group at the scale in effect, and the TAPPS indices of the tray icons it shows (none with the tray hidden).
+fn right(hwnd: HWND) -> (Side, Vec<usize>) {
+    let tray = crate::opt(crate::Opt::SecondNoTray) == 0;
+    let shown = if tray { icons(hwnd) } else { Vec::new() };
+    (Side::new(tray, crate::opt(crate::Opt::SecondNoClock) == 0, shown.len(), clock_w(), sc(TRAY_W)), shown)
 }
 
-fn tray_icon_bounds(client: RECT, count: usize, slot: usize) -> RECT {
-    let size = sc(crate::tray::tray_px());
-    let left = tray_x(client.right, count, slot + 1) + (sc(TRAY_W) - size) / 2;
+/// Tray icon `slot` of `side`, `size` px square, on a bar whose client area is `client`.
+fn tray_icon_bounds(client: RECT, side: &Side, slot: usize, size: i32) -> RECT {
+    let left = side.tray_x(client.right, slot + 1) + (side.cell - size) / 2;
     let top = client.bottom / 2 - size / 2;
     RECT { left, top, right: left + size, bottom: top + size }
 }
 
 pub(super) unsafe fn tray_icon_rects(index: usize) -> Vec<(HWND, RECT)> {
-    // asked as the rest of the bar sees the screen: the callers turn these client rectangles into screen ones that way
-    in_system(|| bars().into_iter().filter_map(|(window, _)| {
+    bars().into_iter().filter_map(|(window, _)| {
         if IsWindowVisible(window) == 0 { return None; }
-        let shown = icons(window);
-        let slot = shown.iter().position(|&i| i == index)?;
-        let mut client = RECT::default();
-        (GetClientRect(window, &mut client) != 0)
-            .then_some((window, tray_icon_bounds(client, shown.len(), slot)))
-    }).collect())
+        at_monitor(window, || {
+            let (side, shown) = right(window); // a hidden tray shows no icon: no rectangle to light up or click
+            let slot = shown.iter().position(|&i| i == index)?;
+            let mut client = RECT::default();
+            (GetClientRect(window, &mut client) != 0)
+                .then_some((window, tray_icon_bounds(client, &side, slot, sc(crate::tray::tray_px()))))
+        })
+    }).collect()
+
 }
 
 unsafe fn choose(hwnd: HWND) {
@@ -455,28 +507,54 @@ unsafe fn choose(hwnd: HWND) {
     fly::move_to_bar(fly::Kind::Menu, hwnd, at_top());
 }
 
-/// The BTNS indices this bar shows, Start first.
-unsafe fn shown(w: HWND) -> Vec<usize> {
-    if crate::opt(crate::Opt::OwnMonitor) == 0 {
-        return (0..BTNS.with_borrow(|b| b.len())).collect();
-    }
-    let m = crate::mon_id(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST));
-    BTNS.with_borrow(|b| {
-        let own = |i: &usize| b[*i].mon == m;
-        // Start, then pins with no window here (their primary entry launches), then this monitor's buttons
-        let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
-        std::iter::once(0).chain((0..b.len()).filter(idle)).chain((0..b.len()).filter(own)).collect()
-    })
+/// What choosing a bar's buttons needs of a BTNS entry: its monitor (`mon_id`, 0 = the primary bar's), its pin, its windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Entry {
+    mon: isize,
+    pin: Option<usize>,
+    running: bool,
 }
 
-/// Each button's (x, width) on a bar `width` wide that shows `kept` tray icons. Reserving room for up to 8 tray icons
-/// of the whole tray here, as before, squeezed the buttons on bars that show only a few of them.
-unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
+/// The BTNS indices a bar shows, Start (index 0) first. `own` is this bar's monitor with OwnMonitor on, None with it off.
+/// `no_start` leaves Start out, `no_pins` the pins with no window here; running buttons, pinned or not, always stay.
+fn pick(btns: &[Entry], own: Option<isize>, no_start: bool, no_pins: bool) -> Vec<usize> {
+    // Start stays unless hidden; another button unless pins are hidden and it is a pin with no window here
+    let keep = |i: usize| if i == 0 { !no_start } else { !(no_pins && btns[i].pin.is_some() && !btns[i].running) };
+    let Some(m) = own else {
+        // the primary bar's buttons, mirrored
+        return (0..btns.len()).filter(|&i| keep(i)).collect();
+    };
+    // Start (listed even before BTNS fills, as it always was), then pins with no window here (their primary entry launches,
+    // even when the app runs on another monitor), then this monitor's buttons. With the settings off this is the old pick
+    // exactly, `mon_id` failing (0) included: the primary bar's entries, Start again among them, then count as this bar's own.
+    let idle = |&i: &usize| i > 0 && !no_pins && btns[i].mon == 0 && btns[i].pin.is_some() && !btns.iter().any(|o| o.mon == m && o.pin == btns[i].pin);
+    let here = |&i: &usize| btns[i].mon == m && keep(i);
+    (!no_start).then_some(0).into_iter().chain((0..btns.len()).filter(idle)).chain((0..btns.len()).filter(here)).collect()
+}
+
+/// The BTNS indices this bar shows, Start first (unless hidden).
+unsafe fn shown(w: HWND) -> Vec<usize> {
+    let own = if crate::opt(crate::Opt::OwnMonitor) != 0 { Some(crate::mon_id(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST))) } else { None };
+    let entries: Vec<Entry> = BTNS.with_borrow(|b| b.iter().map(|b| Entry { mon: b.mon, pin: b.pin, running: !b.wins.is_empty() }).collect());
+    pick(&entries, own, crate::opt(crate::Opt::SecondNoStart) != 0, crate::opt(crate::Opt::SecondNoPins) != 0)
+}
+
+/// `row`'s `n` buttons as (x, width) each: none for an empty row.
+fn row_slots(w: i32, n: usize, gap: i32, min: i32, max: i32, side: i32, left: bool) -> Vec<(i32, i32)> {
+    let (x0, bw) = row(w, n as i32, gap, min, max, side, left);
+    (0..n).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect()
+}
+
+/// Each button's (x, width) on a bar `width` wide whose right `side` pixels hold the tray and the clock (`Side::width`).
+/// Reserving room for up to 8 tray icons of the whole tray here, as before, squeezed the buttons on bars that show only a
+/// few of them.
+unsafe fn slots(width: i32, list: &[usize], side: i32) -> Vec<(i32, i32)> {
+    if list.is_empty() {
+        return Vec::new();
+    }
     let gap = sc(BTN_GAP);
-    let side = side_w(kept);
     if !crate::uncombine() {
-        let (x0, bw) = row(width, list.len() as i32, gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
-        return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
+        return row_slots(width, list.len(), gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
     let labeled: Vec<bool> = BTNS.with_borrow(|btns| {
@@ -503,23 +581,27 @@ unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
         .collect()
 }
 
+/// The right group's element at `x`, else the button `list[slot]` whose slot holds `x`, else NONE: the hit test of a bar
+/// `width` wide, pure.
+fn classify(side: &Side, width: i32, x: i32, slots: &[(i32, i32)], list: &[usize]) -> i32 {
+    side.hit(width, x).unwrap_or_else(|| {
+        slots.iter().zip(list).find(|&(&(sx, sw), _)| x >= sx && x < sx + sw).map_or(NONE, |(_, &i)| i as i32)
+    })
+}
+
 /// CLOCK, CHEV, TAPP + the icon's place on this bar, a button index (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(w, &mut r);
-    if x >= r.right - clock_w() {
-        return CLOCK;
-    }
-    let n_icons = icons(w).len();
-    if x >= tray_x(r.right, n_icons, 0) {
-        let k = ((x - tray_x(r.right, n_icons, 0)) / sc(TRAY_W).max(1)) as usize;
-        return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
+    let (side, _) = right(w);
+    if let Some(h) = side.hit(r.right, x) {
+        return h;
     }
     let list = shown(w);
-    slots(r.right, &list, n_icons).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
+    classify(&side, r.right, x, &slots(r.right, &list, side.width()), &list)
 }
 
-/// `hit` for where the pointer is right now: a drag over the bar sends it no mouse messages (dnd.rs).
+/// `hit` for where the pointer is right now: a drag over the bar sends it no mouse messages (drop_target.rs).
 pub(super) unsafe fn button_at_cursor(hwnd: HWND) -> i32 {
     at_monitor(hwnd, || {
         let mut p = POINT { x: 0, y: 0 };
@@ -551,8 +633,8 @@ unsafe fn paint(hwnd: HWND) {
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let list = shown(hwnd);
-    let kept = icons(hwnd);
-    let slots = slots(cr.right, &list, kept.len());
+    let (side, kept) = right(hwnd);
+    let slots = slots(cr.right, &list, side.width());
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
@@ -561,7 +643,7 @@ unsafe fn paint(hwnd: HWND) {
             let away = crate::opt(crate::Opt::OwnMonitor) != 0 && b.mon == 0;
             let labeled = crate::uncombine() && i > 0 && !away && !b.wins.is_empty() && bw > sc(60);
             let act = !away && b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
+            let att = !act && flash_phase() && flashing_in(&b.wins);
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             } else if act {
@@ -572,12 +654,7 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if i == 0 {
-                // four tiles, about as large as the app icons
-                let (t, g, cx) = (sc(10), sc(2).max(1), (r.left + r.right) / 2);
-                for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, pal().accent, sc(3));
-                }
+                crate::paint::start_logo(dc, r, 0.0, 0.0);
                 continue;
             }
             let ic = match b.pin {
@@ -607,35 +684,39 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
 
-    let cell = |k: usize| {
-        let left = tray_x(cr.right, kept.len(), k);
-        RECT { left, top, right: left + sc(TRAY_W), bottom: bot }
-    };
-    if hot == CHEV {
-        fill(dc, cell(0), pal().hover, sc(8));
-    }
-    text(dc, if at_top() { "⌄" } else { "⌃" }, cell(0), pal().dim, DT_CENTER);
-    TAPPS.with_borrow(|t| {
-        for (k, &i) in kept.iter().enumerate() {
-            let r = cell(k + 1);
-            if hot == TAPP + k as i32 {
-                fill(dc, r, pal().hover, sc(8));
-            }
-            let bounds = tray_icon_bounds(cr, kept.len(), k);
-            let size = bounds.right - bounds.left;
-            icon_contrast::draw(dc, bounds.left, bounds.top, t[i].icon, size);
+    if side.tray {
+        let cell = |k: usize| {
+            let left = side.tray_x(cr.right, k);
+            RECT { left, top, right: left + side.cell, bottom: bot }
+        };
+        if hot == CHEV {
+            fill(dc, cell(0), pal().hover, sc(8));
         }
-    });
-
-    let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
-    if hot == CLOCK {
-        fill(dc, cb, pal().hover, sc(8));
+        text(dc, if at_top() { "⌄" } else { "⌃" }, cell(0), pal().dim, DT_CENTER);
+        let size = sc(crate::tray::tray_px());
+        TAPPS.with_borrow(|t| {
+            for (k, &i) in kept.iter().enumerate() {
+                let Some(app) = t.get(i) else { continue };
+                if hot == TAPP + k as i32 {
+                    fill(dc, cell(k + 1), pal().hover, sc(8));
+                }
+                let bounds = tray_icon_bounds(cr, &side, k, size);
+                icon_contrast::draw(dc, bounds.left, bounds.top, app.icon, size);
+            }
+        });
     }
-    let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+
+    if side.clock {
+        let cb = RECT { left: cr.right - side.clock_w, top, right: cr.right - sc(6), bottom: bot };
+        if hot == CLOCK {
+            fill(dc, cb, pal().hover, sc(8));
+        }
+        let (tm, dt) = clock_texts();
+        SelectObject(dc, f_bold);
+        text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+        SelectObject(dc, f_small);
+        text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
@@ -657,7 +738,7 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32, wp: WPARAM) {
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
         1.. => {
-            if shift_click(msg, wp) && let Some(button) = button_key(i) {
+            if (shift_click(msg, wp) || (msg == WM_MBUTTONDOWN && crate::opt(crate::Opt::MidNew) != 0)) && let Some(button) = button_key(i) {
                 launch_instance(button);
                 return;
             }
@@ -703,7 +784,7 @@ unsafe fn button_cx(hwnd: HWND, i: i32) -> Option<i32> {
     }
     let list = shown(hwnd);
     let slot = list.iter().position(|&x| x as i32 == i)?;
-    let (sx, sw) = *slots(r.right, &list, icons(hwnd).len()).get(slot)?;
+    let (sx, sw) = *slots(r.right, &list, right(hwnd).0.width()).get(slot)?;
     Some(b.left + sx + sw / 2)
 }
 
@@ -722,22 +803,20 @@ unsafe fn right_click(hwnd: HWND, x: i32) {
         (h, cx)
     });
     let top = at_top();
-    in_system(|| {
-        match h {
-            NONE => fly::context_menu(cx),
-            CHEV => return choose(hwnd),
-            CLOCK => clock_menu(cx),
-            0 => start_menu(cx),
-            i if i > 0 => return app_menu_on(hwnd, i, Some((cx, hwnd, top))),
-            _ => return, // a tray icon: its own menu comes from the icon itself on WM_RBUTTONUP
-        }
-        fly::move_menu(cx, hwnd, top);
-    });
+    match h {
+        NONE => fly::context_menu(cx),
+        CHEV => return choose(hwnd),
+        CLOCK => clock_menu(cx),
+        0 => start_menu(cx),
+        i if i > 0 => return app_menu_on(hwnd, i, Some((cx, hwnd, top))),
+        _ => return, // a tray icon: its own menu comes from the icon itself on WM_RBUTTONUP
+    }
+    fly::move_menu(cx, hwnd, top);
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { dnd::bar_press(msg == WM_LBUTTONDOWN); }
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { drop_target::bar_press(msg == WM_LBUTTONDOWN); } // a held click of our own is no file drag
     // the pointer's x is in this bar's real pixels: the buttons are looked up at its monitor's own scale
     let over = || at_monitor(hwnd, || hit(hwnd, x));
     match msg {
@@ -757,7 +836,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let files = if inside && button_key(h).is_some() { pins::dropped_files(hd) } else { Vec::new() };
             DragFinish(hd);
             if !files.is_empty() {
-                in_system(|| pins::drop_files(hwnd, h, files));
+                pins::drop_files(hwnd, h, files);
             }
         }
         WM_ERASEBKGND => return 1,
@@ -775,19 +854,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONUP | WM_RBUTTONUP if (TAPP..TAPP + 64).contains(&over()) => {
             let k = (over() - TAPP) as usize;
-            if let Some(&i) = icons(hwnd).get(k) {
+            if let Some(&i) = right(hwnd).1.get(k) {
                 let t = TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver)));
-                in_system(|| t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP)));
+                t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP));
             }
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let h = over();
-            in_system(|| press_button(hwnd, h, msg, wp)); // what a click does belongs to the rest of the bar: its scale, its screen
+            press_button(hwnd, h, msg, wp);
             InvalidateRect(hwnd, null(), 0);
         }
         WM_RBUTTONDOWN => {
             right_click(hwnd, x);
             InvalidateRect(hwnd, null(), 0);
+        }
+        WM_DPICHANGED => {
+            clear_icons();
+            sync();
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -835,5 +918,259 @@ mod tests {
         assert_eq!(bw, 54);
         assert!(x0 >= 3 && x0 + 23 * (bw + 3) - 3 <= 1728 - 186 - 3);
         assert_eq!(row(1728, 60, 3, 24, 54, 144 + 42, false).1, 24); // a row that cannot fit stops at the smallest width
+    }
+
+    // two other monitors as `mon_id` names them, and one with no window on it
+    const M: isize = 7;
+    const O: isize = 9;
+    const EMPTY: isize = 42;
+    const W: i32 = 1200;
+
+    fn e(mon: isize, pin: Option<usize>, running: bool) -> Entry {
+        Entry { mon, pin, running }
+    }
+
+    /// BTNS without OwnMonitor: Start, an idle pin, a running pin, a running app, another idle pin.
+    fn mirrored() -> Vec<Entry> {
+        vec![e(0, None, false), e(0, Some(0), false), e(0, Some(1), true), e(0, None, true), e(0, Some(2), false)]
+    }
+
+    /// BTNS as `by_monitor` lays them out with OwnMonitor on: the primary bar's entries (Start and every pin stay there),
+    /// then M's, then O's. Pin 1 runs on the primary and on M, pin 2 on O only.
+    fn per_monitor() -> Vec<Entry> {
+        vec![
+            e(0, None, false),    // 0 Start
+            e(0, Some(0), false), // 1 pin 0, idle everywhere
+            e(0, Some(1), true),  // 2 pin 1 on the primary
+            e(0, Some(2), false), // 3 pin 2's primary entry: it runs on O only
+            e(0, None, true),     // 4 an app on the primary
+            e(M, Some(1), true),  // 5 pin 1 on M
+            e(M, None, true),     // 6 an app on M
+            e(O, Some(2), true),  // 7 pin 2 on O
+        ]
+    }
+
+    /// The pick before the four settings: all of BTNS without OwnMonitor; Start, the idle pins, then the bar's own with it.
+    fn before(b: &[Entry], own: Option<isize>) -> Vec<usize> {
+        let Some(m) = own else { return (0..b.len()).collect() };
+        let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
+        std::iter::once(0).chain((0..b.len()).filter(idle)).chain((0..b.len()).filter(|i| b[*i].mon == m)).collect()
+    }
+
+    #[test]
+    fn by_default_a_bar_shows_what_it_showed() {
+        for f in [mirrored(), per_monitor(), Vec::new(), vec![e(0, None, false)]] {
+            for own in [None, Some(M), Some(O), Some(EMPTY), Some(0)] {
+                assert_eq!(pick(&f, own, false, false), before(&f, own), "{own:?} n {}", f.len());
+            }
+        }
+        assert_eq!(pick(&mirrored(), None, false, false), [0, 1, 2, 3, 4]);
+        assert_eq!(pick(&per_monitor(), Some(M), false, false), [0, 1, 3, 5, 6]);
+        assert_eq!(pick(&per_monitor(), Some(O), false, false), [0, 1, 2, 7]);
+        assert_eq!(pick(&per_monitor(), Some(EMPTY), false, false), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn without_pins_only_the_idle_ones_go() {
+        // mirrored: the running pin stays, both idle ones go
+        assert_eq!(pick(&mirrored(), None, false, true), [0, 2, 3]);
+        assert_eq!(pick(&mirrored(), None, true, true), [2, 3]);
+        assert_eq!(pick(&mirrored(), None, true, false), [1, 2, 3, 4]);
+        // own monitor: the local running pin and app stay; the primary's pin entries go, pin 2's too though it runs on O
+        assert_eq!(pick(&per_monitor(), Some(M), false, true), [0, 5, 6]);
+        assert_eq!(pick(&per_monitor(), Some(M), true, true), [5, 6]);
+        assert_eq!(pick(&per_monitor(), Some(M), true, false), [1, 3, 5, 6]);
+        assert_eq!(pick(&per_monitor(), Some(O), false, true), [0, 7]);
+        // a monitor without windows: Start alone, then nothing
+        assert_eq!(pick(&per_monitor(), Some(EMPTY), false, true), [0]);
+        assert_eq!(pick(&per_monitor(), Some(EMPTY), true, true), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn no_buttons_at_all() {
+        // before BTNS fills, OwnMonitor lists Start's 0 as it always did (every lookup of it goes through `get`)
+        for own in [None, Some(M), Some(0)] {
+            for bits in 0..4 {
+                let (no_start, no_pins) = (bits & 1 != 0, bits & 2 != 0);
+                let want = if own.is_some() && !no_start { vec![0] } else { Vec::new() };
+                assert_eq!(pick(&[], own, no_start, no_pins), want, "{own:?} {bits}");
+            }
+            let start = [e(0, None, false)];
+            assert_eq!(pick(&start, own, false, false), before(&start, own), "{own:?}");
+            assert!(pick(&start, own, true, false).is_empty(), "{own:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_monitor_keeps_the_old_pick() {
+        // mon_id answers 0 when the monitor cannot be read: with the settings off, what the old pick made of that
+        for f in [mirrored(), per_monitor()] {
+            assert_eq!(pick(&f, Some(0), false, false), before(&f, Some(0)), "n {}", f.len());
+            // a hidden Start is gone there too, every time 0 would have come
+            for no_pins in [false, true] {
+                let list = pick(&f, Some(0), true, no_pins);
+                assert!(list.iter().all(|&i| i > 0 && i < f.len()), "n {} {no_pins}", f.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_right_group_by_default_is_the_old_one() {
+        for n in 0..5usize {
+            let s = Side::new(true, true, n, 96, 28);
+            assert_eq!(s.width(), 96 + (n as i32 + 1) * 28);
+            for k in 0..=n + 1 {
+                assert_eq!(s.tray_x(W, k), W - 96 - (n as i32 + 1 - k as i32) * 28);
+            }
+            assert_eq!(s.tray_x(W, n + 1), W - 96); // the last cell meets the clock
+            assert_eq!(s.hit(W, W - 96), Some(CLOCK));
+            assert_eq!(s.hit(W, W + 5), Some(CLOCK)); // past the edge, as before
+            assert_eq!(s.hit(W, W - 97), Some(if n == 0 { CHEV } else { TAPP + n as i32 - 1 }));
+            assert_eq!(s.hit(W, s.tray_x(W, 0)), Some(CHEV));
+            assert_eq!(s.hit(W, s.tray_x(W, 0) - 1), None);
+            for k in 0..n {
+                assert_eq!(s.hit(W, s.tray_x(W, k + 1)), Some(TAPP + k as i32));
+                assert_eq!(s.hit(W, s.tray_x(W, k + 2) - 1), Some(TAPP + k as i32));
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_tray_leaves_no_chevron_and_no_icons() {
+        let s = Side::new(false, true, 3, 96, 28);
+        assert_eq!((s.icons, s.width()), (0, 96));
+        for x in -10..W + 10 {
+            let h = s.hit(W, x);
+            assert!(h.is_none() || h == Some(CLOCK), "{x}: {h:?}");
+            assert_eq!(h == Some(CLOCK), x >= W - 96, "{x}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_clock_lets_the_tray_meet_the_edge() {
+        let s = Side::new(true, false, 3, 96, 28);
+        assert_eq!(s.width(), 4 * 28);
+        assert_eq!(s.tray_x(W, 4), W);
+        assert_eq!(s.hit(W, W - 1), Some(TAPP + 2));
+        assert_eq!(s.hit(W, W - 28), Some(TAPP + 2));
+        assert_eq!(s.hit(W, W - 29), Some(TAPP + 1));
+        assert_eq!(s.hit(W, W - 112), Some(CHEV));
+        assert_eq!(s.hit(W, W - 113), None);
+        assert_eq!(s.hit(W, W), Some(NONE)); // no icon past the last one
+        assert_eq!(s.hit(W, W + 40), Some(NONE));
+        assert!((-10..W + 60).all(|x| s.hit(W, x) != Some(CLOCK)));
+    }
+
+    #[test]
+    fn nothing_on_the_right_when_both_are_hidden() {
+        let s = Side::new(false, false, 5, 96, 28);
+        assert_eq!((s.icons, s.width()), (0, 0));
+        assert!((-10..W + 10).all(|x| s.hit(W, x).is_none()));
+        // the row centres on the whole bar, and a crowded one gets the freed room
+        assert_eq!(row_slots(1000, 3, 4, 14, 44, s.width(), false), [(430, 44), (478, 44), (526, 44)]);
+        let free = row_slots(400, 10, 4, 14, 44, 0, false);
+        let kept = row_slots(400, 10, 4, 14, 44, 200, false);
+        assert!(free[0].1 > kept[0].1);
+        let last = free[9];
+        assert!(free[0].0 >= 4 && last.0 + last.1 <= 400 - 4);
+    }
+
+    #[test]
+    fn a_zero_cell_divides_nothing_by_zero() {
+        let s = Side::new(true, true, 2, 0, 0);
+        assert_eq!((s.cell, s.width()), (1, 3));
+        assert!((-5..W + 5).all(|x| s.hit(W, x).is_none_or(|h| [CLOCK, CHEV, TAPP, TAPP + 1].contains(&h))));
+        assert_eq!(s.hit(W, W), Some(CLOCK));
+        assert_eq!(s.hit(W, W - 1), Some(TAPP + 1));
+        assert_eq!(Side::new(true, true, 2, -50, 28).clock_w, 0);
+    }
+
+    #[test]
+    fn tray_icons_sit_in_their_cells() {
+        let client = RECT { left: 0, top: 0, right: W, bottom: 48 };
+        for clock in [true, false] {
+            let s = Side::new(true, clock, 3, 96, 28);
+            for k in 0..3 {
+                let b = tray_icon_bounds(client, &s, k, 16);
+                assert_eq!(b.left, s.tray_x(W, k + 1) + 6, "{clock} {k}");
+                assert!(b.right <= s.tray_x(W, k + 2), "{clock} {k}");
+                assert_eq!((b.top, b.bottom), (16, 32));
+                assert_eq!(s.hit(W, (b.left + b.right) / 2), Some(TAPP + k as i32));
+            }
+            assert!(tray_icon_bounds(client, &s, 2, 16).right <= W - if clock { 96 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn an_empty_bar_answers_none() {
+        let side = Side::new(false, false, 0, 96, 28);
+        let slots = row_slots(W, 0, 2, 16, 36, side.width(), false);
+        assert!(slots.is_empty());
+        assert!((-8..W + 8).all(|x| classify(&side, W, x, &slots, &[]) == NONE));
+        // slots and buttons that do not pair up never index past either
+        assert_eq!(classify(&side, W, 10, &[(0, 20)], &[]), NONE);
+        assert_eq!(classify(&side, W, 10, &[], &[3]), NONE);
+    }
+
+    #[test]
+    fn every_setting_with_and_without_own_monitor() {
+        let gap = 2;
+        for bits in 0..16u32 {
+            let (no_start, no_pins, no_tray, no_clock) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            for f in [mirrored(), per_monitor(), Vec::new(), vec![e(0, None, false)]] {
+                for own in [None, Some(M), Some(O), Some(EMPTY)] {
+                    let at = format!("bits {bits:04b} own {own:?} n {}", f.len());
+                    let list = pick(&f, own, no_start, no_pins);
+                    // in bounds (but Start's 0, which OwnMonitor lists before BTNS fills), once each, Start first or nowhere
+                    assert!(list.iter().all(|&i| i < f.len() || (i == 0 && own.is_some())), "{at}");
+                    let mut seen = list.clone();
+                    seen.sort();
+                    seen.dedup();
+                    assert_eq!(seen.len(), list.len(), "{at}");
+                    assert_eq!(list.contains(&0), !no_start && (own.is_some() || !f.is_empty()), "{at}");
+                    assert!(list.iter().skip(1).all(|&i| i != 0), "{at}");
+                    // the old pick less what the settings take away, in the same order
+                    let idle = |i: usize| match own {
+                        None => f[i].pin.is_some() && !f[i].running,
+                        Some(_) => f[i].mon == 0,
+                    };
+                    let want: Vec<usize> = before(&f, own).into_iter().filter(|&i| !(no_start && i == 0) && !(no_pins && i > 0 && idle(i))).collect();
+                    assert_eq!(list, want, "{at}");
+                    // every running button of this bar stays
+                    for (i, b) in f.iter().enumerate().skip(1) {
+                        if b.running && own.is_none_or(|m| b.mon == m) {
+                            assert!(list.contains(&i), "{at}: {i}");
+                        }
+                    }
+
+                    let side = Side::new(!no_tray, !no_clock, 2, 96, 28);
+                    assert_eq!(side.width(), (if no_clock { 0 } else { 96 }) + (if no_tray { 0 } else { 3 * 28 }), "{at}");
+                    let slots = row_slots(W, list.len(), gap, 16, 36, side.width(), false);
+                    assert_eq!(slots.len(), list.len(), "{at}");
+                    for (&(sx, sw), &i) in slots.iter().zip(&list) {
+                        assert!(sx >= gap && sx + sw <= W - side.width() - gap, "{at}");
+                        assert_eq!(classify(&side, W, sx + sw / 2, &slots, &list), i as i32, "{at}");
+                    }
+                    // nothing hidden answers: no Start, chevron, tray icon or clock that is not drawn
+                    for x in -8..W + 8 {
+                        let h = classify(&side, W, x, &slots, &list);
+                        let ok = match h {
+                            NONE => true,
+                            CLOCK => !no_clock,
+                            CHEV => !no_tray,
+                            h if (TAPP..TAPP + 2).contains(&h) => !no_tray,
+                            h => h >= 0 && list.contains(&(h as usize)),
+                        };
+                        assert!(ok, "{at}: x {x} hit {h}");
+                    }
+                    let edge = match (no_tray, no_clock) {
+                        (_, false) => CLOCK,
+                        (false, true) => TAPP + 1,
+                        (true, true) => NONE,
+                    };
+                    assert_eq!(classify(&side, W, W - 1, &slots, &list), edge, "{at}");
+                }
+            }
+        }
     }
 }

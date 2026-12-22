@@ -10,6 +10,7 @@ pub(super) fn size(k: Kind) -> (i32, i32) {
         Kind::Cal if CAL_MINI.get() => (mz(CAL_W), mz(CAL_H)), // the month alone, from the island's date
         Kind::Cal => (CAL_W, CAL_H + REM_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
+        Kind::Bt => (360, bt_rows().2),
         Kind::Start => (start_w(), start_h()),
         Kind::Menu => (mw(), menu_rows().1),
     }
@@ -162,17 +163,27 @@ pub(super) fn moved(mut o: [u8; TILES as usize], tile: u8, onto: u8) -> [u8; TIL
     o
 }
 
+thread_local! {
+    static ORDER_OXID: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 pub(super) fn order() -> [u8; TILES as usize] {
-    ORDER.get().unwrap_or_else(|| {
-        let saved = std::fs::read_to_string(order_file()).unwrap_or_default();
-        let o = if crate::mac() { order_from(&saved, Q_ORDER) } else { parse_order(&saved) };
-        ORDER.set(Some(o));
-        o
-    })
+    let oxid = crate::mac();
+    if ORDER_OXID.get() == Some(oxid) {
+        if let Some(o) = ORDER.get() {
+            return o;
+        }
+    }
+    let saved = std::fs::read_to_string(order_file()).unwrap_or_default();
+    let o = if oxid { order_from(&saved, Q_ORDER) } else { parse_order(&saved) };
+    ORDER.set(Some(o));
+    ORDER_OXID.set(Some(oxid));
+    o
 }
 
 pub(super) fn set_order(o: [u8; TILES as usize]) {
     ORDER.set(Some(o));
+    ORDER_OXID.set(Some(crate::mac()));
     let f = order_file();
     let _ = f.parent().map(std::fs::create_dir_all);
     let _ = winrust_common::arasaka::write_whole(&f, &o.map(|i| i.to_string()).join(" "));
@@ -241,8 +252,8 @@ pub(super) unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
                 (l as f32, tp as f32)
             }
         };
-        if grab.is_some_and(|g| g.0 as usize == id) {
-            *p = to;
+        if grab.is_some_and(|g| g.0 as usize == id) || !winrust_common::motion::enabled() {
+            *p = to; // the dragged tile follows the pointer; the rest snap into their places with animation effects off
         } else {
             *p = (glide(p.0, to.0, dt), glide(p.1, to.1, dt));
             if (p.0 - to.0).abs() > 0.3 || (p.1 - to.1).abs() > 0.3 {

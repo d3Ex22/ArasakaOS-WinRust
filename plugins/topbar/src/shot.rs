@@ -41,8 +41,21 @@ unsafe fn copy_screen(x: i32, y: i32, w: i32, h: i32) -> Option<HBITMAP> {
         return None;
     }
     let scr = GetDC(null_mut());
+    if scr.is_null() {
+        return None;
+    }
     let mem = CreateCompatibleDC(scr);
     let bmp = CreateCompatibleBitmap(scr, w, h);
+    if mem.is_null() || bmp.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+        ReleaseDC(null_mut(), scr);
+        return None;
+    }
     let old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, w, h, scr, x, y, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows (the wallpaper, overlays) too
     SelectObject(mem, old);
@@ -112,6 +125,21 @@ pub(crate) unsafe fn save_bitmap(bmp: HBITMAP, app: &str) -> Option<String> {
         DeleteObject(bmp);
     }
     (!saved.is_empty() || clip || sent).then_some(saved)
+}
+
+/// Puts `bmp` directly on the clipboard (`CF_BITMAP`, which takes ownership on success; frees it on failure).
+pub(crate) unsafe fn copy_bitmap(bmp: HBITMAP) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    let mut ok = false;
+    if OpenClipboard(null_mut()) != 0 {
+        EmptyClipboard();
+        ok = !SetClipboardData(2, bmp as _).is_null();
+        CloseClipboard();
+    }
+    if !ok {
+        DeleteObject(bmp);
+    }
+    ok
 }
 
 unsafe fn encode(bmp: HBITMAP, path: &std::path::Path, ext: &str) -> bool {
@@ -216,9 +244,9 @@ pub(crate) unsafe fn upload_notice(bar: HWND) {
     let msg = match result {
         Ok(link) => {
             hist::set_text(bar, &link);
-            tf!("Загружено, ссылка в буфере обмена:\n{link}", "Uploaded, the link is on the clipboard:\n{link}")
+            tf!("Загружено, ссылка в буфере обмена:\n{link}", "Uploaded, the link is on the clipboard:\n{link}", tw: "已上傳，連結已複製到剪貼簿：\n{link}")
         }
-        Err(e) => tf!("Не удалось загрузить скриншот:\n{e}", "Could not upload the screenshot:\n{e}"),
+        Err(e) => tf!("Не удалось загрузить скриншот:\n{e}", "Could not upload the screenshot:\n{e}", tw: "無法上傳截圖：\n{e}"),
     };
     say(bar, msg);
 }
@@ -232,10 +260,33 @@ pub(crate) unsafe fn clip_notice(bar: HWND) {
 fn saved_text(path: &str) -> String {
     let n = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
     if n.is_empty() {
-        t!("Скриншот сделан", "Screenshot taken").to_string()
+        t!("Скриншот сделан", "Screenshot taken", tw: "已擷取螢幕畫面").to_string()
     } else {
         tf!("Скриншот сохранён: {n}", "Screenshot saved: {n}", ja: "スクリーンショットを保存しました: {n}", pt: "Captura de tela salva: {n}", zh: "截图已保存：{n}", es: "Captura guardada: {n}", de: "Screenshot gespeichert: {n}", fr: "Capture d’écran enregistrée : {n}", tr: "Ekran görüntüsü kaydedildi: {n}", tw: "截圖已儲存：{n}")
     }
+}
+
+/// A screen recording ended (how is left in `rec::DONE`): say so above the bar for a moment.
+pub(crate) unsafe fn rec_notice(bar: HWND) {
+    let Some(result) = rec::DONE.lock().ok().and_then(|mut d| d.take()) else { return };
+    match result {
+        Ok((path, why)) => {
+            let n = std::path::Path::new(&path).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let saved = tf!("Запись сохранена: {n}", "Recording saved: {n}", ja: "録画を保存しました: {n}", pt: "Gravação salva: {n}", zh: "录制已保存：{n}", cs: "Nahrávka uložena: {n}", es: "Grabación guardada: {n}", de: "Aufnahme gespeichert: {n}", fr: "Enregistrement sauvegardé : {n}", tr: "Kayıt kaydedildi: {n}", tw: "錄影已儲存：{n}", ko: "녹화 저장됨: {n}");
+            let text = match why {
+                // it ended by itself: the file holds only what was recorded until then
+                Some(e) => tf!("Запись прервалась: {e}", "The recording broke off: {e}", ja: "録画が中断されました: {e}", pt: "A gravação foi interrompida: {e}", zh: "录制中断：{e}", cs: "Nahrávání se přerušilo: {e}", es: "La grabación se interrumpió: {e}", de: "Die Aufnahme brach ab: {e}", fr: "L’enregistrement s’est interrompu : {e}", tr: "Kayıt yarıda kesildi: {e}", tw: "錄影中斷：{e}", ko: "녹화가 중단됨: {e}") + "\n" + &saved,
+                None => saved,
+            };
+            notice_as(bar, &path, text, true);
+        }
+        Err(e) => say(bar, tf!("Не удалось записать экран:\n{e}", "Could not record the screen:\n{e}", ja: "画面を録画できませんでした:\n{e}", pt: "Não foi possível gravar a tela:\n{e}", zh: "无法录制屏幕：\n{e}", cs: "Obrazovku se nepodařilo nahrát:\n{e}", es: "No se pudo grabar la pantalla:\n{e}", de: "Der Bildschirm konnte nicht aufgenommen werden:\n{e}", fr: "Impossible d’enregistrer l’écran :\n{e}", tr: "Ekran kaydedilemedi:\n{e}", tw: "無法錄製螢幕：\n{e}", ko: "화면을 녹화할 수 없습니다:\n{e}")),
+    }
+}
+
+/// A video only plays; a picture can be edited.
+fn is_video(file: &std::path::Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
 /// PrtSc pressed (`window`: with Alt): take the screenshot, then say so above the bar for a moment.
@@ -246,61 +297,280 @@ pub(crate) unsafe fn screenshot_notice(bar: HWND, window: bool) {
     }
 }
 
-unsafe fn say(bar: HWND, msg: String) {
+pub(crate) unsafe fn say(bar: HWND, msg: String) {
     KillTimer(bar, 2);
-    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2) {
+    if show_tip(msg, crate::barmon::left() + crate::barmon::width() / 2, false) {
         SetTimer(bar, 6, 2500, None); // timer 6 hides the tip
     }
 }
 
-thread_local! {
-    static NOTICE: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; // the picture the notice on screen opens
+struct NoticeShot {
+    path: PathBuf,
+    time: String, // HH:MM:SS when it was saved
+    size: String, // "418 KB"
+    title: Option<String>, // a recording's own title ("Recording saved: …"); a picture's is the same for all
+    video: bool,           // a recording: it opens in the player and has no picture to copy
 }
 
-/// A picture was taken (`path`, "" when it is on the clipboard only): say so above the bar. While the notice is up, a click on it
-/// opens the picture for editing, before it is pasted or sent anywhere.
+thread_local! {
+    static SHOTS: RefCell<Vec<NoticeShot>> = const { RefCell::new(Vec::new()) }; // the shots the notice's bar still holds, newest first
+    static SEL: Cell<usize> = const { Cell::new(0) }; // which of them the bar shows
+    static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // when the shown one fades away
+}
+
+const NOTICE_MAX: usize = 5; // the bar keeps the newest five
+const NOTICE_MS: u64 = 8000; // a shot's time on the bar
+
+/// What each button on the screenshot's notice does.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum NoticeBtn { Copy, Edit, Folder, Close, Prev, Next }
+
+/// A picture was taken (`path`, "" when it is on the clipboard only): the notice's bar shows it over the bar —
+/// the picture in a card, its time and size, and Copy / Edit / folder / ×. A click on the picture or the text
+/// opens it for editing, before it is pasted or sent anywhere. Older shots wait behind ‹ ›, and Shift+× takes
+/// them all away at once.
 unsafe fn notice(bar: HWND, path: &str, plain: String) {
+    notice_as(bar, path, plain, false);
+}
+
+/// `notice`, and `video`: a screen recording, whose card is titled `plain` and opens in the video player.
+unsafe fn notice_as(bar: HWND, path: &str, plain: String, video: bool) {
     let file = PathBuf::from(path);
-    let can = !path.is_empty() && file.is_file();
-    let msg = if can { plain + "\n" + t!("Нажмите, чтобы изменить", "Click to edit") } else { plain };
-    forget_notice();
+    if path.is_empty() || !file.is_file() {
+        hide_tip(bar);
+        if show_tip(plain, crate::barmon::left() + crate::barmon::width() / 2, false) {
+            SetTimer(bar, 6, 2500, None); // timer 6 hides the tip
+        }
+        return;
+    }
+    let size = std::fs::metadata(&file).map(|m| size_label(m.len())).unwrap_or_default();
+    SHOTS.with_borrow_mut(|s| {
+        s.insert(0, NoticeShot { path: file, time: now_hms(), size, title: video.then_some(plain), video });
+        s.truncate(NOTICE_MAX);
+    });
+    SEL.set(0);
     hide_tip(bar);
-    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2) {
-        NOTICE.set(can.then_some(file));
-        SetTimer(bar, 6, if can { 5000 } else { 2500 }, None); // timer 6 hides the tip
+    arm(bar);
+}
+
+/// Lays the notice's bar out again and starts its fade over.
+unsafe fn arm(bar: HWND) {
+    if show_tip(String::new(), crate::barmon::left() + crate::barmon::width() / 2, true) {
+        DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(NOTICE_MS)));
+        SetTimer(bar, 6, 50, None); // timer 6 ticks the fade line (twice a second per cent: it slides, not steps) and, in the end, takes the bar away
+    } else {
+        forget_notice(); // a fullscreen app holds the tip down: nothing is on screen to hold on to
+        hide_tip(bar);
     }
 }
 
-/// The tip on screen is the notice of a picture, and a click opens it.
+/// The tip on screen is the notice's bar, and it shows a picture.
 pub(crate) fn notice_on() -> bool {
-    NOTICE.with_borrow(|n| n.is_some())
+    SHOTS.with_borrow(|s| !s.is_empty())
 }
 
-/// The notice is over (its time ran out, or something else is said in its place).
+/// The notice is over (something else is said in the tip's place, or every shot was dismissed).
 pub(crate) fn forget_notice() {
-    NOTICE.set(None);
+    SHOTS.set(Vec::new());
+    SEL.set(0);
+    DEADLINE.set(None);
 }
 
-/// The notice was clicked: it goes, and its picture opens in an editor.
-pub(crate) unsafe fn notice_click(bar: HWND) {
-    if let Some(file) = NOTICE.take() {
+/// The card the bar shows now is a screen recording: Open in place of Edit, and nothing to copy.
+pub(crate) fn notice_video() -> bool {
+    SHOTS.with_borrow(|s| s.get(SEL.get().min(s.len().saturating_sub(1))).is_some_and(|n| n.video))
+}
+
+/// The picture the bar shows now.
+pub(crate) fn notice_sel_path() -> Option<PathBuf> {
+    SHOTS.with_borrow(|s| s.get(SEL.get().min(s.len().saturating_sub(1))).map(|n| n.path.clone()))
+}
+
+/// What the bar paints: its title, its sub-line (time · size · Click to edit), the shown picture's file,
+/// and which of how many.
+pub(crate) fn notice_data() -> (String, String, String, usize, usize) {
+    let title = t!("Скриншот сохранён", "Screenshot saved", ja: "スクリーンショットを保存しました", pt: "Captura de tela salva", zh: "截图已保存", es: "Captura guardada", de: "Screenshot gespeichert", fr: "Capture d’écran enregistrée", tr: "Ekran görüntüsü kaydedildi", tw: "截圖已儲存", ko: "스크린샷 저장됨").to_string();
+    let click = t!("Нажмите, чтобы изменить", "Click to edit", tw: "按一下以編輯").to_string();
+    SHOTS.with_borrow(|s| {
+        let n = s.len();
+        let i = SEL.get().min(n.saturating_sub(1));
+        match s.get(i) {
+            Some(sh) if sh.video => {
+                let open = t!("Нажмите, чтобы открыть", "Click to open", ja: "クリックして開く", pt: "Clique para abrir", zh: "点击打开", cs: "Kliknutím otevřete", es: "Haz clic para abrir", de: "Zum Öffnen klicken", fr: "Cliquez pour ouvrir", tr: "Açmak için tıklayın", tw: "按一下以開啟", ko: "클릭하여 열기");
+                (sh.title.clone().unwrap_or(title), format!("{} · {} · {}", sh.time, sh.size, open), sh.path.to_string_lossy().into_owned(), i + 1, n)
+            }
+            Some(sh) => (title, format!("{} · {} · {}", sh.time, sh.size, click), sh.path.to_string_lossy().into_owned(), i + 1, n),
+            None => (title, String::new(), String::new(), 0, 0),
+        }
+    })
+}
+
+/// 1.0 — just shown, 0.0 — fading out now: the line along the bar's bottom edge.
+pub(crate) fn notice_remaining() -> f32 {
+    match DEADLINE.get() {
+        Some(t) => ((t - std::time::Instant::now()).as_millis() as f32 / NOTICE_MS as f32).clamp(0.0, 1.0),
+        None => 1.0,
+    }
+}
+
+/// The shown picture leaves the bar (its fade ran out, or a button took it); the next older one, if any,
+/// takes its place. Returns the file of the one that left.
+fn take_sel() -> Option<PathBuf> {
+    SHOTS.with_borrow_mut(|s| {
+        let i = SEL.get().min(s.len().saturating_sub(1));
+        let path = s.get(i).map(|n| n.path.clone())?;
+        s.remove(i);
+        SEL.set(i.min(s.len().saturating_sub(1)));
+        Some(path)
+    })
+}
+
+fn now_hms() -> String {
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+fn size_label(len: u64) -> String {
+    if len < 1024 {
+        format!("{len} B")
+    } else if len < 1024 * 1024 {
+        format!("{} KB", len / 1024)
+    } else {
+        format!("{:.1} MB", len as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Timer 6 while the notice is up: the pointer's presence holds the fade, the end of the time shows the next
+/// shot or takes the bar away, and the fade line and the hover states repaint as they move.
+pub(crate) unsafe fn notice_tick(bar: HWND) {
+    if !notice_on() {
         KillTimer(bar, 6);
         hide_tip(bar);
-        // The bar runs with admin rights and the editors are store apps, which belong to the user's own session:
-        // the bar starts itself again there (`--edit`), with the user's normal token, and that one opens the picture.
-        let own = std::env::current_exe().map(|exe| i18n::launch::executable_args(&exe, &["--edit", &file.to_string_lossy()])).unwrap_or(false);
-        if !own {
-            edit(&file);
+        return;
+    }
+    if popups::pointer_on_tip() {
+        if let Some(t) = DEADLINE.get() {
+            DEADLINE.set(Some(t + std::time::Duration::from_millis(120))); // the fade holds while the pointer rests on the bar
+        }
+    } else if let Some(t) = DEADLINE.get() {
+        if std::time::Instant::now() >= t {
+            take_sel();
+            if notice_on() {
+                arm(bar);
+            } else {
+                hide_tip(bar);
+            }
+            return;
+        }
+    }
+    popups::repaint_tip();
+}
+
+/// The notice's picture was clicked (its card or its text): it opens in an editor and leaves the bar.
+pub(crate) unsafe fn notice_click(bar: HWND) {
+    let Some(file) = take_sel() else { return };
+    open_editor(&file);
+    if notice_on() {
+        arm(bar);
+    } else {
+        hide_tip(bar);
+    }
+}
+
+/// A button on the notice's bar: copy the picture onto the clipboard again, open its folder, edit it, turn to
+/// the shot behind or before it, or close it — Shift+Close takes every shot the bar still holds, at once.
+pub(crate) unsafe fn notice_btn(bar: HWND, b: NoticeBtn) {
+    match b {
+        NoticeBtn::Folder => {
+            let Some(file) = notice_sel_path() else { return };
+            winrust_common::reveal(&file.to_string_lossy()); // the folder opens with the new picture selected
+        }
+        NoticeBtn::Copy => {
+            if notice_video() {
+                return; // a recording's card has no Copy
+            }
+            let Some(file) = notice_sel_path() else { return };
+            if copy_image(&file) {
+                take_sel();
+                if notice_on() {
+                    arm(bar);
+                } else {
+                    hide_tip(bar);
+                    say(bar, t!("Снимок на буфере обмена", "Copied to the clipboard", ja: "クリップボードにコピーしました", pt: "Copiado para a área de transferência", zh: "已复制到剪贴板", es: "Copiado al portapapeles", de: "In die Zwischenablage kopiert", fr: "Copié dans le presse-papiers", tr: "Panoya kopyalandı", tw: "已複製到剪貼簿", ko: "클립보드에 복사됨").to_string());
+                }
+            }
+        }
+        NoticeBtn::Edit => notice_click(bar),
+        NoticeBtn::Close => {
+            if GetKeyState(VK_SHIFT as i32) < 0 {
+                forget_notice(); // Shift+click on ×: every screenshot the bar still holds goes, at once
+                hide_tip(bar);
+            } else {
+                take_sel();
+                if notice_on() {
+                    arm(bar);
+                } else {
+                    hide_tip(bar);
+                }
+            }
+        }
+        NoticeBtn::Prev | NoticeBtn::Next => {
+            let d = if b == NoticeBtn::Prev { -1i32 } else { 1 };
+            SHOTS.with_borrow(|s| {
+                let n = s.len() as i32;
+                if n > 0 {
+                    SEL.set((SEL.get() as i32 + d).rem_euclid(n) as usize);
+                }
+            });
+            arm(bar);
         }
     }
 }
 
+/// Puts a picture file on the clipboard as a bitmap (which the clipboard then owns).
+unsafe fn copy_image(file: &std::path::Path) -> bool {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateBitmapFromFile, GdipCreateHBITMAPFromBitmap, GdipDisposeImage, GpBitmap};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    let mut bm: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromFile(wide(&file.to_string_lossy()).as_ptr(), &mut bm) != 0 || bm.is_null() {
+        return false;
+    }
+    let mut hb: HBITMAP = null_mut();
+    let ok = GdipCreateHBITMAPFromBitmap(bm as _, &mut hb, 0xFF00_0000) == 0 && !hb.is_null();
+    GdipDisposeImage(bm as _);
+    if !ok {
+        return false;
+    }
+    let mut ok = false;
+    if OpenClipboard(null_mut()) != 0 {
+        EmptyClipboard();
+        ok = !SetClipboardData(2, hb as _).is_null(); // CF_BITMAP: the clipboard owns the bitmap from here on
+        CloseClipboard();
+    }
+    if !ok {
+        DeleteObject(hb);
+    }
+    ok
+}
+
+/// Opens a saved screenshot in the user's session via `--edit` (falls back to direct `edit`).
+pub(crate) unsafe fn open_editor(file: &std::path::Path) {
+    // The bar runs with admin rights and the editors are store apps, which belong to the user's own session:
+    // the bar starts itself again there (`--edit`), with the user's normal token, and that one opens the picture.
+    let own = std::env::current_exe().map(|exe| i18n::launch::executable_args(&exe, &["--edit", &file.to_string_lossy()])).unwrap_or(false);
+    if !own {
+        edit(file);
+    }
+}
+
 /// Opens a picture for editing: in Snipping Tool (its window is made for marking a screenshot up, copying and sharing
-/// it), else in Paint, else in whatever edits or opens such a file. `topbar --edit <file>` does the same.
+/// it), else in Paint, else in whatever edits or opens such a file. A recording opens in the video player. `topbar --edit <file>` does the same.
 pub(crate) unsafe fn edit(file: &std::path::Path) -> bool {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
     let path = wide(&file.to_string_lossy());
-    if let Some(class) = editor_class(&png_apps()) {
+    let video = is_video(file);
+    if let Some(class) = if video { None } else { editor_class(&png_apps()) } {
         let (class, verb) = (wide(&class), wide("open"));
         let mut i: SHELLEXECUTEINFOW = zeroed();
         i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -313,7 +583,8 @@ pub(crate) unsafe fn edit(file: &std::path::Path) -> bool {
             return true;
         }
     }
-    ["edit", "open"].iter().any(|verb| ShellExecuteW(null_mut(), wide(verb).as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32)
+    let verbs: &[&str] = if video { &["open"] } else { &["edit", "open"] };
+    verbs.iter().any(|verb| ShellExecuteW(null_mut(), wide(verb).as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32)
 }
 
 /// The apps that offer to open PNG files: the class each is registered under, and its app id.

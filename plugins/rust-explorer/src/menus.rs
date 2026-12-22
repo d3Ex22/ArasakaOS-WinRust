@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// The toolbar's New menu. `at`: the screen point under the button (None: at the pointer).
+pub(super) fn new_menu(h: HWND, at: Option<POINT>) {
+    unsafe {
+        let m = CreatePopupMenu();
+        let choices = newfile::populate(m);
+        let id = menu::track_at(h, m, at);
+        choices.run(h, id);
+    }
+}
+
 /// The menu for rows inside a zip. They are no shell items, so this is a small menu of our own.
 pub(super) fn zip_menu(h: HWND, paths: &[PathBuf]) {
     let id = unsafe {
@@ -30,7 +40,7 @@ pub(super) fn zip_menu(h: HWND, paths: &[PathBuf]) {
             // next to the archive, in a new folder named after it
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
-            _ = jobs::extract_some(h as isize, arc, names, out);
+            jobs::extract_names(h as isize, arc, names, out);
         }
         _ => {}
     }
@@ -144,19 +154,25 @@ pub(super) fn path_text(paths: &[PathBuf]) -> String {
 
 pub(super) fn open_label() -> &'static str { t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기") }
 
-pub(super) fn copy_path_label() -> &'static str { t!("Копировать как путь", "Copy as path", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès") }
+pub(super) fn copy_path_label() -> &'static str { t!("Копировать как путь", "Copy as path", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès", tw: "複製為路徑") }
 
 pub(super) fn properties_label() -> &'static str { t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容") }
 
-pub(super) fn more_label() -> &'static str { t!("Дополнительные параметры", "Show more options", pt: "Mostrar mais opções", zh: "显示更多选项", es: "Mostrar más opciones", de: "Weitere Optionen anzeigen", fr: "Afficher plus d’options") }
+pub(super) fn more_label() -> &'static str { t!("Дополнительные параметры", "Show more options", pt: "Mostrar mais opções", zh: "显示更多选项", es: "Mostrar más opciones", de: "Weitere Optionen anzeigen", fr: "Afficher plus d’options", tw: "顯示其他選項") }
 
 pub(super) fn cmd_label() -> &'static str { t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符", es: "Abrir cmd aquí", de: "Eingabeaufforderung hier öffnen", fr: "Ouvrir l’invite de commandes ici", tr: "cmd'yi burada aç", tw: "在此處開啟命令提示字元") }
 
-fn open_tab_label() -> &'static str { t!("Открыть в новой вкладке", "Open in new tab", ja: "新しいタブで開く", pt: "Abrir em nova guia", zh: "在新标签页中打开", es: "Abrir en nueva pestaña", de: "In neuem Tab öffnen", fr: "Ouvrir dans un nouvel onglet", tr: "Yeni sekmede aç", tw: "在新分頁中開啟", ko: "새 탭에서 열기") }
+pub(super) fn open_tab_label() -> &'static str { t!("Открыть в новой вкладке", "Open in new tab", ja: "新しいタブで開く", pt: "Abrir em nova guia", zh: "在新标签页中打开", es: "Abrir en nueva pestaña", de: "In neuem Tab öffnen", fr: "Ouvrir dans un nouvel onglet", tr: "Yeni sekmede aç", tw: "在新分頁中開啟", ko: "새 탭에서 열기") }
+
+pub(super) const MENU_CALC_SIZE: u32 = 0x901B;
+
+pub(super) fn calc_size_label() -> &'static str { t!("Вычислить размер", "Calculate size", ja: "サイズを計算", pt: "Calcular tamanho", zh: "计算大小", es: "Calcular tamaño", de: "Größe berechnen", fr: "Calculer la taille", tr: "Boyutu hesapla", tw: "計算大小", ko: "크기 계산") }
+
+pub(super) fn calc_all_sizes_label() -> &'static str { t!("Вычислить размеры папок", "Calculate folder sizes", ja: "フォルダーのサイズを計算", pt: "Calcular tamanhos das pastas", zh: "计算文件夹大小", es: "Calcular tamaños de carpetas", de: "Ordnergrößen berechnen", fr: "Calculer la taille des dossiers", tr: "Klasör boyutlarını hesapla", tw: "計算資料夾大小", ko: "폴더 크기 계산") }
 
 /// The short menu for the selection: WinRust's own, so it shows at once. `extra` = the items the long menu has on top,
-/// their labels are reused here. Returns the picked id (0: none).
-pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<POINT>) -> u32 {
+/// their labels are reused here. Returns `(picked_id, share_entries)` (id 0: none).
+pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<POINT>) -> (u32, Vec<share::ShareEntry>) {
     let single = paths.len() == 1;
     unsafe {
         let m = CreatePopupMenu();
@@ -165,17 +181,19 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
         if single || paths.iter().all(|p| p.is_file()) {
             add(MENU_OPEN, "\u{E8E5}", open_label());
         }
+        reuse(MENU_OPEN_TAB, "\u{E8A7}");
         if single && paths[0].is_file() {
-            add(MENU_OPEN_WITH, "\u{E7AC}", t!("Открыть с помощью…", "Open with…", pt: "Abrir com…", zh: "打开方式…", es: "Abrir con…", de: "Öffnen mit…", fr: "Ouvrir avec…"));
+            add(MENU_OPEN_WITH, "\u{E7AC}", t!("Открыть с помощью…", "Open with…", pt: "Abrir com…", zh: "打开方式…", es: "Abrir con…", de: "Öffnen mit…", fr: "Ouvrir avec…", tw: "開啟檔案…"));
         }
         reuse(MENU_WALLPAPER, "\u{E7F4}");
         if single && link_target(&paths[0]).is_some() {
-            add(MENU_LOCATION, "\u{E838}", t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在的位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier"));
+            add(MENU_LOCATION, "\u{E838}", t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在的位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tw: "開啟檔案位置"));
         }
         menu::sep(m);
-        add(MENU_CUT, "\u{E8C6}", t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper"));
+        add(MENU_CUT, "\u{E8C6}", t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper", tw: "剪下"));
         add(MENU_COPY, "\u{E8C8}", t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"));
         add(MENU_COPY_PATH, "\u{E71B}", copy_path_label());
+        let share_entries = share::append_submenu(m, paths);
         reuse(MENU_RENAME, "\u{E8AC}");
         add(MENU_DELETE, "\u{E74D}", t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除"));
         menu::sep(m);
@@ -187,11 +205,10 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
         reuse(MENU_DOCK, "\u{E840}");
         reuse(MENU_GROUP, "\u{E8A9}");
         menu::sep(m);
-        if single {
-            add(MENU_PROPERTIES, "\u{E946}", properties_label());
-        }
+        reuse(MENU_CALC_SIZE, "\u{E9D9}");
+        add(MENU_PROPERTIES, "\u{E946}", properties_label());
         add(MENU_MORE, "\u{E712}", more_label());
-        menu::track_at(h, m, at) as u32
+        (menu::track_at(h, m, at) as u32, share_entries)
     }
 }
 
@@ -202,6 +219,7 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         (MENU_CMD, cmd_label()),
         (MENU_ZIP, t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP", es: "Comprimir en ZIP", de: "In ZIP-Datei komprimieren", fr: "Compresser en ZIP", tr: "ZIP olarak sıkıştır", tw: "壓縮為 ZIP")),
     ];
+    if !desk() && matches!(paths, [p] if p.is_dir()) { extra.insert(0, (MENU_OPEN_TAB, open_tab_label())); }
     if !paths.is_empty() && code().is_some() && (paths.len() == 1 || paths.iter().all(|p| p.is_file())) {
         extra.insert(1, (MENU_CODE, code_label()));
     }
@@ -225,6 +243,9 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         extra.push((MENU_DOCK, arasaka::tr("Pin to the ArasakaOS dock", "Épingler au dock ArasakaOS")));
         extra.push((MENU_GROUP, arasaka::tr("Add to an app group…", "Ajouter à un groupe d'apps…")));
     }
+    if can_calc_folder_sizes(dir) && ST.with_borrow(|st| !folder_names_for(dir, &st.rows, paths).is_empty()) {
+        extra.push((MENU_CALC_SIZE, calc_size_label()));
+    }
     let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
     // where the click was: the long menu opens at the same spot as the short one
     let at = at.or_else(|| unsafe {
@@ -237,14 +258,20 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     let picked = if extra.is_empty() || unsafe { GetKeyState(0x10) } < 0 {
         sh::show(h, paths, extra, at, true)
     } else {
-        match quick_menu(h, paths, extra, at) {
+        let (id, share_entries) = quick_menu(h, paths, extra, at);
+        match id {
             0 => return,
             MENU_MORE => sh::show(h, paths, extra, at, true),
+            id if share::is_share_id(id) => {
+                share::execute(h, id, &share_entries, paths);
+                return;
+            }
             id => Ok(sh::MenuChoice::Custom(id)),
         }
     };
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => for p in paths { unsafe { activate(h, p.clone(), p.is_dir()) } },
+        Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => if let [p] = paths { tab_open(p.clone()); },
         Ok(sh::MenuChoice::Custom(MENU_OPEN_WITH)) => openwith::open_with(h, &paths[0]),
         Ok(sh::MenuChoice::Custom(id @ (MENU_CUT | MENU_COPY))) => if let Err(e) = sh::clip_set(h, paths, id == MENU_CUT) { warn(h, &e.message()) },
         Ok(sh::MenuChoice::Custom(MENU_COPY_PATH)) => if let Err(e) = sh::clip_text(h, &path_text(paths)) { warn(h, &e.message()) },
@@ -261,7 +288,11 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
             reload(h);
         }
         Ok(sh::MenuChoice::Custom(MENU_LOCATION)) => if let Some(t) = link_target(&paths[0]) { show_in_folder(&t) },
-        Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties(&paths[0]),
+        Ok(sh::MenuChoice::Custom(MENU_CALC_SIZE)) => {
+            let items = ST.with_borrow(|st| folder_names_for(dir, &st.rows, paths));
+            if !items.is_empty() { folder_sizes(h, dir.to_path_buf(), items, None); }
+        }
+        Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties_many(h, paths),
         Ok(sh::MenuChoice::Custom(MENU_WALLPAPER)) => set_wallpaper(h, &paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(h, here),
@@ -311,7 +342,7 @@ pub(super) fn move_pin(h: HWND, path: &Path, to: usize) {
 /// After a change of the Quick access list: this pane and every other window show the new list, or the error.
 fn pins_saved(h: HWND, saved: std::io::Result<()>) {
     if let Err(e) = saved {
-        warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", e));
+        warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", tw: "無法儲存快速存取：{}", e));
         return;
     }
     ui::nav_refresh_pins();
@@ -321,7 +352,7 @@ fn pins_saved(h: HWND, saved: std::io::Result<()>) {
 
 /// The short menu for a row of the left pane: WinRust's own, so it shows at once; the Shell's long menu is one click away.
 /// Returns the picked id (0: none).
-fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, at: POINT) -> u32 {
+fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &str)>, at: POINT) -> u32 {
     let real = path.is_absolute(); // no This PC / Recycle Bin: those have no folder of their own
     unsafe {
         let m = CreatePopupMenu();
@@ -329,6 +360,7 @@ fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, at: POINT) -> u32 {
         add(MENU_OPEN, "\u{E8E5}", open_label());
         if real && !desk() { add(MENU_OPEN_TAB, "\u{E8A9}", open_tab_label()); }
         if pinned { add(MENU_PIN, "\u{E718}", pins::Action::Unpin.label()); }
+        if let Some((id, label)) = onedrive { add(id, "\u{E753}", label); }
         menu::sep(m);
         if real {
             add(MENU_COPY_PATH, "\u{E71B}", copy_path_label());
@@ -342,10 +374,12 @@ fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, at: POINT) -> u32 {
 }
 
 /// The Shell's own long menu for a row of the left pane (Shift, "Show more options", or a disconnected pin).
-fn shell_nav_menu(h: HWND, path: &Path, pinned: bool, at: POINT) -> windows::core::Result<sh::MenuChoice> {
+fn shell_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &str)>, at: POINT) -> windows::core::Result<sh::MenuChoice> {
     let paths = [path.to_path_buf()];
-    let extra = [(MENU_PIN, pins::Action::Unpin.label())];
-    sh::show(h, &paths, if pinned { &extra } else { &[] }, pinned.then_some(at), false)
+    let mut extra = vec![];
+    if pinned { extra.push((MENU_PIN, pins::Action::Unpin.label())); }
+    extra.extend(onedrive);
+    sh::show(h, &paths, &extra, (!extra.is_empty()).then_some(at), false)
 }
 
 fn open_nav(h: HWND, path: &Path) {
@@ -353,15 +387,21 @@ fn open_nav(h: HWND, path: &Path) {
     else { load(h, path.to_path_buf()); }
 }
 
-pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
+pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, row: usize, at: POINT) {
     if sh::is_portable(&path) { return; }
+    // the fixed OneDrive row can be hidden; Home's menu brings it back
+    let onedrive = if !pinned_row && !ui::onedrive_hidden() && ui::onedrive().is_some_and(|p| p == path) {
+        Some((MENU_HIDE_ONEDRIVE, t!("Скрыть из быстрого доступа", "Hide from Quick access", ja: "クイック アクセスから非表示にする", pt: "Ocultar do Acesso rápido", zh: "从快速访问中隐藏", es: "Ocultar de Acceso rápido", de: "Aus Schnellzugriff ausblenden", fr: "Masquer de l’accès rapide", tr: "Hızlı erişimden gizle", tw: "從快速存取隱藏")))
+    } else if row == ui::HOME_ROW && ui::onedrive_hidden() && ui::onedrive().is_some() {
+        Some((MENU_SHOW_ONEDRIVE, t!("Показать OneDrive в быстром доступе", "Show OneDrive in Quick access", ja: "OneDrive をクイック アクセスに表示する", pt: "Mostrar o OneDrive no Acesso rápido", zh: "在快速访问中显示 OneDrive", es: "Mostrar OneDrive en Acceso rápido", de: "OneDrive im Schnellzugriff anzeigen", fr: "Afficher OneDrive dans l’accès rapide", tr: "OneDrive’ı hızlı erişimde göster", tw: "在快速存取中顯示 OneDrive")))
+    } else { None };
     // Windows' menu waits for every extension it has. Ours shows at once; Shift asks the Shell for its extended verbs.
     let picked = if unsafe { GetKeyState(0x10) } < 0 {
-        shell_nav_menu(h, &path, pinned_row, at)
+        shell_nav_menu(h, &path, pinned_row, onedrive, at)
     } else {
-        match quick_nav_menu(h, &path, pinned_row, at) {
+        match quick_nav_menu(h, &path, pinned_row, onedrive, at) {
             0 => return,
-            MENU_MORE => shell_nav_menu(h, &path, pinned_row, at),
+            MENU_MORE => shell_nav_menu(h, &path, pinned_row, onedrive, at),
             id => Ok(sh::MenuChoice::Custom(id)),
         }
     };
@@ -369,6 +409,13 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => open_nav(h, &path),
         Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => tab_open(path.clone()),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),
+        Ok(sh::MenuChoice::Custom(c @ (MENU_HIDE_ONEDRIVE | MENU_SHOW_ONEDRIVE))) => {
+            if let Err(e) = ui::set_onedrive_hidden(c == MENU_HIDE_ONEDRIVE) {
+                warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", tw: "無法儲存快速存取：{}", e));
+            }
+            let message = pins::changed_msg(); // other windows rebuild their pane now, not only when activated
+            if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
+        }
         Ok(sh::MenuChoice::Custom(MENU_COPY_PATH)) => if let Err(e) = sh::clip_text(h, &path_text(std::slice::from_ref(&path))) { warn(h, &e.message()) },
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(h, &path),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(&path),

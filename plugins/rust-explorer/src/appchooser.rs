@@ -104,9 +104,9 @@ thread_local! { static CH: RefCell<Option<Ch>> = const { RefCell::new(None) }; }
 struct Lay { pill: RECT, list: RECT, link: RECT, row: i32 }
 
 fn lay(w: i32, h: i32) -> Lay {
-    let m = sc(12);
-    let pill = RECT { left: m, top: m, right: w - m, bottom: m + sc(34) };
-    Lay { pill, list: RECT { left: sc(6), top: pill.bottom + sc(10), right: w - sc(6), bottom: h - sc(58) }, link: RECT { left: sc(6), top: h - sc(50), right: w - sc(6), bottom: h - sc(8) }, row: sc(40) }
+    let m = ui::sp(&[ui::S5]);
+    let pill = RECT { left: m, top: m, right: w - m, bottom: m + ui::sp(&[ui::S7, ui::S4, ui::S1]) };
+    Lay { pill, list: RECT { left: ui::sp(&[ui::S3]), top: pill.bottom + ui::sp(&[ui::S4, ui::S1]), right: w - ui::sp(&[ui::S3]), bottom: h - ui::sp(&[ui::S7, ui::S7, ui::S4, ui::S1]) }, link: RECT { left: ui::sp(&[ui::S3]), top: h - ui::sp(&[ui::S7, ui::S7, ui::S1]), right: w - ui::sp(&[ui::S3]), bottom: h - ui::sp(&[ui::S4]) }, row: ui::sp(&[ui::S7, ui::S6]) }
 }
 
 fn visible(l: &Lay) -> usize { ((l.list.bottom - l.list.top) / l.row).max(1) as usize }
@@ -168,9 +168,9 @@ unsafe fn draw(dc: HDC, cr: RECT, c: &mut Ch) {
     let l = lay(cr.right, cr.bottom);
     ui::fill(dc, cr, pal().bg, 0);
     SetBkMode(dc, TRANSPARENT as i32);
-    ui::fill(dc, l.pill, ui::pill(), sc(8));
+    ui::fill(dc, l.pill, ui::pill(), ui::sp(&[ui::S4]));
     let old = SelectObject(dc, c.fonts.1 as _);
-    ui::text(dc, "\u{E721}", RECT { left: l.pill.left + sc(8), right: l.pill.left + sc(32), ..l.pill }, pal().dim, DT_CENTER);
+    ui::text(dc, "\u{E721}", RECT { left: l.pill.left + ui::sp(&[ui::S4]), right: l.pill.left + ui::sp(&[ui::S7, ui::S4]), ..l.pill }, pal().dim, DT_CENTER);
     SelectObject(dc, c.fonts.0 as _);
     let (vis, n) = (visible(&l), c.shown.len());
     if n == 0 {
@@ -181,33 +181,33 @@ unsafe fn draw(dc: HDC, cr: RECT, c: &mut Ch) {
     for k in 0..vis.min(n.saturating_sub(c.top)) {
         let i = c.top + k;
         let app = &c.apps[c.shown[i]];
-        let r = RECT { left: l.list.left, top: l.list.top + k as i32 * l.row, right: l.list.right - sc(10), bottom: l.list.top + (k as i32 + 1) * l.row };
+        let r = RECT { left: l.list.left, top: l.list.top + k as i32 * l.row, right: l.list.right - ui::sp(&[ui::S4, ui::S1]), bottom: l.list.top + (k as i32 + 1) * l.row };
         let shade = if i == c.sel { Some(pal().active) } else if c.hot == i as i32 { Some(pal().hover) } else { None };
-        let box_ = RECT { left: r.left + sc(4), top: r.top + sc(2), right: r.right - sc(4), bottom: r.bottom - sc(2) };
-        if let Some(s) = shade { ui::fill(dc, box_, s, sc(8)); }
-        if i == c.sel { ui::fill(dc, RECT { left: box_.left, top: box_.top + sc(10), right: box_.left + sc(3), bottom: box_.bottom - sc(10) }, pal().accent, sc(3)); }
+        let box_ = RECT { left: r.left + ui::sp(&[ui::S2]), top: r.top + sc(2), right: r.right - ui::sp(&[ui::S2]), bottom: r.bottom - sc(2) };
+        if let Some(s) = shade { ui::fill(dc, box_, s, ui::sp(&[ui::S4])); }
+        if i == c.sel { ui::fill(dc, RECT { left: box_.left, top: box_.top + ui::sp(&[ui::S4, ui::S1]), right: box_.left + (ui::sp(&[ui::S1]) + 1), bottom: box_.bottom - ui::sp(&[ui::S4, ui::S1]) }, pal().accent, ui::sp(&[ui::S1]) + 1); }
         let bmp = *c.icons.entry(app.name.clone()).or_insert_with(|| app.icon.as_ref().map_or(ptr::null_mut(), |(f, ix)| icon_bitmap(f, *ix)));
-        let slot = RECT { left: r.left + sc(14), top: r.top, right: r.left + sc(40), bottom: r.bottom };
+        let slot = RECT { left: r.left + ui::sp(&[ui::S5, ui::S1]), top: r.top, right: r.left + ui::sp(&[ui::S7, ui::S6]), bottom: r.bottom };
         if bmp.is_null() {
             SelectObject(dc, c.fonts.1 as _);
             ui::text(dc, "\u{E7AC}", slot, pal().dim, DT_CENTER);
             SelectObject(dc, c.fonts.0 as _);
         } else { blit(dc, bmp, slot); }
-        ui::text(dc, &app.name, RECT { left: r.left + sc(50), right: r.right - sc(10), ..r }, pal().text, DT_LEFT);
+        ui::text(dc, &app.name, RECT { left: r.left + ui::sp(&[ui::S7, ui::S7, ui::S1]), right: r.right - ui::sp(&[ui::S4, ui::S1]), ..r }, pal().text, DT_LEFT);
     }
     SelectClipRgn(dc, ptr::null_mut());
     if n > vis {
-        let (th, thumb) = (l.list.bottom - l.list.top, ((l.list.bottom - l.list.top) * vis as i32 / n as i32).max(sc(24)));
+        let (th, thumb) = (l.list.bottom - l.list.top, ((l.list.bottom - l.list.top) * vis as i32 / n as i32).max(ui::sp(&[ui::S7])));
         let y = l.list.top + (th - thumb) * c.top as i32 / (n - vis) as i32;
-        ui::fill(dc, RECT { left: l.list.right - sc(7), top: y, right: l.list.right - sc(3), bottom: y + thumb }, pal().dim, sc(4));
+        ui::fill(dc, RECT { left: l.list.right - (ui::sp(&[ui::S3]) + 1), top: y, right: l.list.right - (ui::sp(&[ui::S1]) + 1), bottom: y + thumb }, pal().dim, ui::sp(&[ui::S2]));
     }
     // "Browse…" under a thin line
-    ui::fill(dc, RECT { left: l.link.left + sc(8), top: l.link.top - sc(5), right: l.link.right - sc(8), bottom: l.link.top - sc(4) }, pal().line, 0);
-    if c.hot == HOT_LINK { ui::fill(dc, RECT { left: l.link.left + sc(4), top: l.link.top, right: l.link.right - sc(4), bottom: l.link.bottom }, pal().hover, sc(8)); }
+    ui::fill(dc, RECT { left: l.link.left + ui::sp(&[ui::S4]), top: l.link.top - (ui::sp(&[ui::S2]) + 1), right: l.link.right - ui::sp(&[ui::S4]), bottom: l.link.top - ui::sp(&[ui::S2]) }, pal().line, 0);
+    if c.hot == HOT_LINK { ui::fill(dc, RECT { left: l.link.left + ui::sp(&[ui::S2]), top: l.link.top, right: l.link.right - ui::sp(&[ui::S2]), bottom: l.link.bottom }, pal().hover, ui::sp(&[ui::S4])); }
     SelectObject(dc, c.fonts.1 as _);
-    ui::text(dc, "\u{E838}", RECT { left: l.link.left + sc(14), right: l.link.left + sc(40), ..l.link }, pal().dim, DT_CENTER);
+    ui::text(dc, "\u{E838}", RECT { left: l.link.left + ui::sp(&[ui::S5, ui::S1]), right: l.link.left + ui::sp(&[ui::S7, ui::S6]), ..l.link }, pal().dim, DT_CENTER);
     SelectObject(dc, c.fonts.0 as _);
-    ui::text(dc, browse_label(), RECT { left: l.link.left + sc(50), right: l.link.right - sc(10), ..l.link }, pal().text, DT_LEFT);
+    ui::text(dc, browse_label(), RECT { left: l.link.left + ui::sp(&[ui::S7, ui::S7, ui::S1]), right: l.link.right - ui::sp(&[ui::S4, ui::S1]), ..l.link }, pal().text, DT_LEFT);
     SelectObject(dc, old);
 }
 
@@ -301,6 +301,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             CH.with_borrow_mut(|c| if let Some(c) = c { c.top = (c.top as i32 - steps).clamp(0, c.shown.len().saturating_sub(vis) as i32) as usize; });
             InvalidateRect(h, ptr::null(), 0);
         }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(h);
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(steps) = winrust_common::touch::vertical_pan_steps(h, lp, 32) {
+                if steps != 0 {
+                    let vis = vis_of(h);
+                    CH.with_borrow_mut(|c| if let Some(c) = c { c.top = (c.top as i32 + steps).clamp(0, c.shown.len().saturating_sub(vis) as i32) as usize; });
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         WM_CLOSE => CH.with_borrow_mut(|c| if let Some(c) = c { c.done = true; }),
         _ => return DefWindowProcW(h, m, wp, lp),
     }
@@ -357,7 +372,7 @@ pub(super) unsafe fn choose(h: HWND, file: &Path) {
     }
     let cr = client(win);
     let l = lay(cr.right, cr.bottom);
-    let edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, l.pill.left + sc(38), (l.pill.top + l.pill.bottom - sc(20)) / 2, l.pill.right - l.pill.left - sc(50), sc(20), win, 0 as _, inst, ptr::null());
+    let edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, l.pill.left + ui::sp(&[ui::S7, ui::S5, ui::S1]), (l.pill.top + l.pill.bottom - ui::sp(&[ui::S6, ui::S2])) / 2, l.pill.right - l.pill.left - ui::sp(&[ui::S7, ui::S7, ui::S1]), ui::sp(&[ui::S6, ui::S2]), win, 0 as _, inst, ptr::null());
     SendMessageW(edit, WM_SETFONT, ui_font as usize, 1);
     SendMessageW(edit, 0x1501, 1, w(t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar aplicativos", zh: "搜索应用", es: "Buscar aplicaciones", de: "Apps suchen", fr: "Rechercher des applications", tr: "Uygulama ara", tw: "搜尋應用程式")).as_ptr() as isize); // EM_SETCUEBANNER
     SetWindowSubclass(edit, Some(edit_proc), 1, 0);

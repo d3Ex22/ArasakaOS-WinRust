@@ -5,7 +5,7 @@ use crate::sys;
 use std::{
     fs,
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     ptr::null_mut,
     sync::Mutex,
@@ -201,7 +201,7 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
         Id::Game | Id::Work => profile_off(donors),
         Id::MemNow => {
             let before = winrust_common::mem::lists();
-            winrust_common::mem::purge_standby().map_err(|st| tf!("NTSTATUS 0x{:08X}", "NTSTATUS 0x{:08X}", ja: "NTSTATUS 0x{:08X}", pt: "NTSTATUS 0x{:08X}", zh: "NTSTATUS 0x{:08X}", fr: "NTSTATUS 0x{ :08X}", st as u32))?;
+            winrust_common::mem::purge_standby().map_err(|st| tf!("NTSTATUS 0x{:08X}", "NTSTATUS 0x{:08X}", ja: "NTSTATUS 0x{:08X}", pt: "NTSTATUS 0x{:08X}", zh: "NTSTATUS 0x{:08X}", fr: "NTSTATUS 0x{ :08X}", tw: "NTSTATUS 0x{:08X}", st as u32))?;
             let freed = match (before, winrust_common::mem::lists()) {
                 (Some(a), Some(b)) => b.free.saturating_sub(a.free),
                 _ => 0,
@@ -244,8 +244,10 @@ pub fn undo_all() -> Vec<String> {
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
             _ => id.debloat_group().is_some_and(debloat_applied),
         };
-        if applied && let Err(e) = run(id, false, &[]) {
-            errs.push(format!("{}: {e}", id.title()));
+        if applied {
+            if let Err(e) = run(id, false, &[]) {
+                errs.push(format!("{}: {e}", id.title()));
+            }
         }
     }
     errs
@@ -311,13 +313,61 @@ pub fn parse_profile(text: &str) -> Option<(Option<Id>, Vec<String>, Vec<String>
     Some((id, svcs, runs))
 }
 
+fn profile_text(id: Id, svcs: &[&str], runs: &[String]) -> String {
+    let mut text = format!("{}\n", id.key());
+    for s in svcs {
+        text += &format!("svc|{s}\n");
+    }
+    for r in runs {
+        text += &format!("run|{r}\n");
+    }
+    text
+}
+
+/// profile.txt лежит в ProgramData, где файл может создать любой, а мы по нему запускаем службы и программы от админа:
+/// верим только файлу, которым владеет администратор или SYSTEM (так создаёт его повышенный диспетчер).
+fn admin_owned(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT}, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid},
+    };
+    let p: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut owner, mut sd): (PSID, PSECURITY_DESCRIPTOR) = (null_mut(), null_mut());
+    if unsafe { GetNamedSecurityInfoW(p.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) } != 0 {
+        return false;
+    }
+    let ok = unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 || IsWellKnownSid(owner, WinLocalSystemSid) != 0 };
+    unsafe { LocalFree(sd) };
+    ok
+}
+
+fn read_profile() -> Option<(Option<Id>, Vec<String>, Vec<String>)> {
+    let f = profile_file();
+    if !admin_owned(&f) {
+        return None;
+    }
+    fs::read_to_string(f).ok().and_then(|t| parse_profile(&t))
+}
+
+fn write_profile(text: &str) -> Result<(), String> {
+    let f = profile_file();
+    // the file is replaced by a rename, so a foreign owner does not survive
+    fs::create_dir_all(f.parent().unwrap()).and_then(|_| winrust_common::arasaka::write_whole(&f, text)).map_err(|e| e.to_string())
+}
+
 fn active_profile() -> Option<Id> {
-    fs::read_to_string(profile_file()).ok().and_then(|t| parse_profile(&t)).and_then(|p| p.0)
+    read_profile().and_then(|p| p.0)
 }
 
 /// profile.txt after "off": the services left to retry under a neutral header, or no file at all.
 fn after_off(left: &str) -> Option<String> {
     (!left.is_empty()).then(|| format!("{OFF}\n{left}"))
+}
+
+/// The services to write back: those the last profile could not start again, then `svcs`.
+fn with_left<'a>(left: &'a [String], svcs: &[&'a str]) -> Vec<&'a str> {
+    left.iter().map(String::as_str).filter(|l| !svcs.iter().any(|s| s.eq_ignore_ascii_case(l))).chain(svcs.iter().copied()).collect()
 }
 
 /// Все процессы: (PID, имя в нижнем регистре, путь к exe).
@@ -333,46 +383,47 @@ fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
         profile_off(donors)?;
     }
     let (svcs, procs) = if id == Id::Game { (GAME_SVCS, GAME_PROCS) } else { (WORK_SVCS, WORK_PROCS) };
-    let f = profile_file();
     // services the last profile could not start again stay on the list
-    let left = winrust_common::arasaka::read_for_change(&f).map_err(|e| e.to_string())?;
-    let mut text = format!("{}\n", id.key()) + &left.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>();
-    let save = |t: &str| fs::create_dir_all(f.parent().unwrap()).and_then(|_| winrust_common::arasaka::write_whole(&f, t)).map_err(|e| e.to_string());
-    save(&text)?;
+    let left: Vec<String> = read_profile().map(|p| p.1).unwrap_or_default();
     let running: Vec<String> = sys::services().into_iter().filter(|s| s.running).map(|s| s.name).collect();
-    let mut stopped = 0;
-    for s in svcs {
-        if running.iter().any(|r| r.eq_ignore_ascii_case(s)) && sys::service_ctl(s, false).is_ok() {
-            text += &format!("svc|{s}\n");
-            stopped += 1;
-            let _ = save(&text);
+    let svcs: Vec<&str> = svcs.iter().copied().filter(|s| running.iter().any(|r| r.eq_ignore_ascii_case(s))).collect();
+    // (pid, команда для запуска обратно)
+    let targets: Vec<(u32, Option<String>)> = processes()
+        .into_iter()
+        .filter_map(|(pid, name, exe)| {
+            let (_, again) = procs.iter().find(|p| p.0 == name)?;
+            let cmd = again.zip(exe).map(|(args, exe)| if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") });
+            Some((pid, cmd))
+        })
+        .collect();
+    let add = |runs: &mut Vec<String>, cmd: &String| {
+        if !runs.contains(cmd) {
+            runs.push(cmd.clone());
         }
-    }
-    let mut closed = 0;
+    };
+    // файл отмены — до изменений: не записался (или нас прервали), значит, ничего не тронуто без следа
     let mut runs: Vec<String> = vec![];
-    for (pid, name, exe) in processes() {
-        let Some((_, again)) = procs.iter().find(|p| p.0 == name) else { continue };
-        if !sys::kill(pid) {
-            continue;
-        }
-        closed += 1;
-        if let (Some(args), Some(exe)) = (again, exe) {
-            let cmd = if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") };
-            if !runs.contains(&cmd) {
-                runs.push(cmd);
+    targets.iter().filter_map(|t| t.1.as_ref()).for_each(|c| add(&mut runs, c));
+    write_profile(&profile_text(id, &with_left(&left, &svcs), &runs))?;
+    let stopped: Vec<&str> = svcs.into_iter().filter(|s| sys::service_ctl(s, false).is_ok()).collect();
+    let mut closed = 0;
+    runs.clear();
+    for (pid, cmd) in &targets {
+        if sys::kill(*pid) {
+            closed += 1;
+            if let Some(c) = cmd {
+                add(&mut runs, c);
             }
         }
     }
-    for r in &runs {
-        text += &format!("run|{r}\n");
-    }
-    save(&text)?;
+    write_profile(&profile_text(id, &with_left(&left, &stopped), &runs))?;
+    let stopped = stopped.len();
     Ok(tf!("остановлено служб: {stopped}, закрыто процессов: {closed}", "{stopped} services stopped, {closed} processes closed", ja: "{stopped} 個のサービスを停止、{closed} 個のプロセスを終了しました", pt: "{stopped} serviços parados, {closed} processos fechados", zh: "已停止 {stopped} 个服务，关闭 {closed} 个进程", es: "{stopped} servicios detenidos, {closed} procesos cerrados", de: "{stopped} Dienste beendet, {closed} Prozesse geschlossen", fr: "{stopped} services arrêtés, {closed} processus fermés", tr: "{stopped} hizmet durduruldu, {closed} işlem kapatıldı", tw: "已停止 {stopped} 項服務，關閉 {closed} 個處理程序"))
 }
 
 fn profile_off(donors: &[u32]) -> Result<String, String> {
     let f = profile_file();
-    let Some((_, svcs, runs)) = fs::read_to_string(&f).ok().and_then(|t| parse_profile(&t)) else {
+    let Some((_, svcs, runs)) = read_profile() else {
         return Ok(t!("профиль не был включён", "no profile was on", ja: "オンのプロファイルはありませんでした", pt: "nenhum perfil estava ligado", zh: "当时没有启用任何配置", es: "no había ningún perfil activo", de: "kein Profil war aktiv", fr: "aucun profil n’était activé", tr: "açık profil yoktu", tw: "目前未啟用任何設定檔").into());
     };
     // 1056: already running, 1060: no longer installed; anything else stays on the list for the next try
@@ -388,10 +439,9 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
         }
     }
     match after_off(&left) {
-        Some(t) => winrust_common::arasaka::write_whole(&f, &t),
-        None => fs::remove_file(&f),
+        Some(t) => write_profile(&t)?,
+        None => fs::remove_file(&f).map_err(|e| e.to_string())?,
     }
-    .map_err(|e| e.to_string())?;
     Ok(tf!("запущено служб: {started}, программ: {launched}", "{started} services and {launched} programs started again", ja: "{started} 個のサービスと {launched} 個のプログラムを再び起動しました", pt: "{started} serviços e {launched} programas iniciados de novo", zh: "已重新启动 {started} 个服务和 {launched} 个程序", es: "{started} servicios y {launched} programas iniciados de nuevo", de: "{started} Dienste und {launched} Programme wieder gestartet", fr: "{started} services et {launched} programmes redémarrés", tr: "{started} hizmet ve {launched} program yeniden başlatıldı", tw: "已重新啟動 {started} 項服務與 {launched} 個程式"))
 }
 
@@ -469,6 +519,9 @@ mod tests {
         assert_eq!(runs, ["\"C:\\Users\\a\\OneDrive.exe\" /background"]);
         assert_eq!(parse_profile("junk\n"), None);
         assert_eq!(parse_profile(""), None);
+        let written = profile_text(Id::Work, &["BITS"], &["\"a.exe\"".into()]);
+        assert_eq!(parse_profile(&written), Some((Some(Id::Work), vec!["BITS".into()], vec!["\"a.exe\"".into()])));
+        assert!(!admin_owned(Path::new(r"C:\no such file")));
     }
 
     #[test]

@@ -3,9 +3,12 @@
 
 use super::*;
 
+const MAX_AUMID_RETRIES: u8 = 3;
+
 thread_local! {
     pub(super) static EXE_CACHE: RefCell<HashMap<usize, (u32, String)>> = RefCell::new(HashMap::new()); // hwnd -> (pid, exe): refresh runs twice a second
     pub(super) static EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()); // crisp icons of running apps, by exe
+    static AUMID_FAILS: RefCell<HashMap<(String, i32), u8>> = RefCell::new(HashMap::new()); // bounded retries for transient shell:AppsFolder failures, keyed by (aumid, px)
 }
 
 pub(super) unsafe fn exe_of(h: HWND) -> String {
@@ -53,19 +56,45 @@ pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
     let ours = matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "topbar" | "ArasakaBar");
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex) && app_style(ex) && !skipped {
+    if IsWindowVisible(h) != 0 && winrust_common::window_list::owner_allows(!GetWindow(h, GW_OWNER).is_null(), ex) && cloaked == 0 && !ours && winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex, GetWindowLongW(h, GWL_STYLE) as u32) && app_style(ex) && !skipped {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
 }
 
-/// Extended styles of a window that gets a button: not a tool window unless it asks for one (WS_EX_APPWINDOW), and never a
-/// tool window that cannot be activated: that is an overlay (a full-screen layer of a tray app), even with WS_EX_APPWINDOW.
-/// Such apps also call ITaskbarList::DeleteTab (SKIP), but one that did it before the bar started and does not repeat it on
-/// TaskbarCreated is only caught here.
-pub(super) fn app_style(ex: u32) -> bool {
-    let overlay = ex & WS_EX_TOOLWINDOW != 0 && ex & 0x0800_0000 != 0; // WS_EX_NOACTIVATE
-    (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !overlay
+/// Shared with `winrust_common::desktop` (Win+D) so taskbar, Alt+Tab, and Show Desktop apply one rule.
+pub(super) use winrust_common::window_list::app_style;
+
+/// A hidden top-level window of `exe` that can stand for the app. `collect` only lists visible windows, so a pinned
+/// app hidden to the tray (or hidden by ShowWindow) looks "not running"; a click would launch a second instance,
+/// which a single-instance app forwards to the hidden one and exits, and nothing appears.
+pub(super) unsafe fn hidden_window_of(exe: &str) -> Option<HWND> {
+    struct Find { exe: String, found: Option<HWND> }
+    unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> i32 {
+        let f = &mut *(lp as *mut Find);
+        if f.found.is_some() {
+            return 0;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+        let skipped = SKIP.with_borrow(|s| s.contains(&h));
+        if IsWindowVisible(h) == 0
+            && winrust_common::window_list::owner_allows(!GetWindow(h, GW_OWNER).is_null(), ex)
+            && cloaked == 0
+            && !skipped
+            && app_style(ex)
+            && (GetWindowTextLengthW(h) > 0 || ex & WS_EX_APPWINDOW != 0)
+            && exe_of(h) == f.exe
+        {
+            f.found = Some(h);
+            return 0;
+        }
+        1
+    }
+    let mut f = Find { exe: exe.to_string(), found: None };
+    EnumWindows(Some(find), &mut f as *mut _ as LPARAM);
+    f.found
 }
 
 /// "%windir%\explorer.exe" -> "C:\Windows\explorer.exe" (unknown variables stay as they are).
@@ -219,16 +248,28 @@ pub(super) fn labeled_icon_cap() -> i32 {
     if opt(Opt::AppIconPx) == 0 { sc(20) } else { icon_px() }
 }
 
+/// Whether `path` targets the shell AppsFolder namespace (`shell:AppsFolder\...`).
+fn is_apps_folder(path: &str) -> bool {
+    path.get(..17).is_some_and(|p| p.eq_ignore_ascii_case(r"shell:appsfolder\"))
+}
+
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
 /// shell at exactly `px` pixels, the way Explorer gets its icons. Null if the shell has none.
 pub(super) unsafe fn item_icon(path: &str, px: i32) -> HICON {
     use windows::Win32::{
         Foundation::SIZE,
-        UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY},
+        UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT},
     };
+    if px <= 0 {
+        return null_mut();
+    }
     let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None) else { return null_mut() };
     let Ok(f) = item.cast::<IShellItemImageFactory>() else { return null_mut() };
-    let Ok(bmp) = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) else { return null_mut() };
+    let size = SIZE { cx: px, cy: px };
+    let img = f.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).or_else(|e| {
+        if is_apps_folder(path) { f.GetImage(size, SIIGBF_RESIZETOFIT) } else { Err(e) }
+    });
+    let Ok(bmp) = img else { return null_mut() };
     let color = bmp.0 as HBITMAP;
     let mut bm: BITMAP = zeroed();
     let (mw, mh) = if GetObjectW(color as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
@@ -236,7 +277,35 @@ pub(super) unsafe fn item_icon(path: &str, px: i32) -> HICON {
     } else {
         (px, px)
     };
-    let mask = CreateBitmap(mw, mh, 1, 1, null()); // match the actual colour bitmap dimensions
+    // An all-transparent/empty bitmap paired with an all-zero mask renders as a solid black square in
+    // GDI+ (`mac::bitmap_of`); return null so callers fall back to the target or system icon (#1033).
+    if let Some(byte_len) = (mw as usize).checked_mul(mh as usize).and_then(|n| n.checked_mul(4)) {
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: mw, biHeight: -mh, biPlanes: 1, biBitCount: 32, biCompression: 0, ..zeroed() };
+        let mut argb = vec![0u8; byte_len];
+        let dc = GetDC(null_mut());
+        let got = if !dc.is_null() {
+            let n = GetDIBits(dc, color, 0, mh as u32, argb.as_mut_ptr() as *mut _, &mut bi, DIB_RGB_COLORS);
+            ReleaseDC(null_mut(), dc);
+            n
+        } else {
+            0
+        };
+        if got > 0 && argb.iter().all(|&b| b == 0) {
+            DeleteObject(color);
+            return null_mut();
+        }
+    }
+    let Some(len) = (mw as usize).div_ceil(16).checked_mul(2).and_then(|s| s.checked_mul(mh as usize)) else {
+        DeleteObject(color);
+        return null_mut();
+    };
+    let zeros = vec![0u8; len];
+    let mask = CreateBitmap(mw, mh, 1, 1, zeros.as_ptr() as *const _); // match the actual colour bitmap dimensions
+    if mask.is_null() {
+        DeleteObject(color);
+        return null_mut();
+    }
     let ii = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
     let ic = CreateIconIndirect(&ii);
     DeleteObject(mask);
@@ -260,22 +329,31 @@ pub(super) unsafe fn reload_icons() {
         }
         icons.clear();
     });
+    AUMID_FAILS.with_borrow_mut(|m| m.clear());
+    META.with_borrow_mut(|m| m.clear());
     fly::clear_icons();
     second::clear_icons();
     refresh_buttons();
 }
 
 /// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
+/// Whether "End process" may sweep same-image instances and descendant processes for a root process.
+/// Shell (`GetShellWindow()`), File Explorer, and Rust Explorer launch unrelated user apps, so only
+/// the window's own process should be ended for them.
+fn may_sweep_descendants(image: &str, is_shell: bool) -> bool {
+    !is_shell && !image.ends_with(r"\explorer.exe") && !image.ends_with(r"\rust-explorer.exe")
+}
+
 /// Every process of the app these windows belong to, the windows' own first. "End process" ended only the process
 /// that owns the window, and much of an app is often elsewhere: a Store app's window belongs to ApplicationFrameHost
 /// (ending that left the app running and took the frames of every other Store app), a browser or an Electron app
 /// keeps helpers and a tray process going, and some start again from a helper that was left.
 /// So: the app behind a Store frame instead of the frame host; everything those processes started; and every other
-/// process of the same program file in this session. Programs that belong to Windows (File Explorer is the shell's
-/// own process) get no such sweep: only the window's process and what it started.
+/// process of the same program file in this session. Programs that belong to Windows get no same-image sweep, and
+/// the shell (`GetShellWindow()` / `explorer.exe`) and `rust-explorer.exe` get neither same-image nor descendant sweeps.
 ///
-/// Returns how many of them own the windows, and the list.
-unsafe fn app_processes(wins: &[HWND]) -> (usize, Vec<u32>) {
+/// Returns per-root descendant-sweep flags (length = number of window-owning roots) and the process list.
+unsafe fn app_processes(wins: &[HWND]) -> (Vec<bool>, Vec<u32>) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
@@ -334,42 +412,73 @@ unsafe fn app_processes(wins: &[HWND]) -> (usize, Vec<u32>) {
         ok = Process32NextW(snap, &mut e) != 0;
     }
     CloseHandle(snap);
+    let mut shell_pid = 0u32;
+    let shell_hwnd = GetShellWindow();
+    if !shell_hwnd.is_null() {
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+    }
+    let root_images: Vec<String> = roots.iter().map(|&p| image(p)).collect();
+    let root_sweep: Vec<bool> = roots
+        .iter()
+        .zip(&root_images)
+        .map(|(&p, img)| may_sweep_descendants(img, shell_pid != 0 && p == shell_pid))
+        .collect();
     let mut out = roots.clone();
-    // the same program file, in this session. Not for a program that runs other people's programs (a script host, a
-    // console): its other processes are other apps.
+    // Only sweep same-image and descendant processes for roots allowed to sweep (never the shell or file managers).
     const HOSTS: [&str; 16] = ["python.exe", "pythonw.exe", "java.exe", "javaw.exe", "node.exe", "electron.exe", "dotnet.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "msiexec.exe"];
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase() + r"\";
-    let files: Vec<String> = roots.iter().map(|&p| image(p)).filter(|f| !f.is_empty() && !f.starts_with(&windir) && !HOSTS.iter().any(|h| f.ends_with(&format!(r"\{h}")))).collect();
+    let files: Vec<String> = root_images
+        .iter()
+        .zip(&root_sweep)
+        .filter(|(f, allow)| **allow && !f.is_empty() && !f.starts_with(&windir) && !HOSTS.iter().any(|h| f.ends_with(&format!(r"\{h}"))))
+        .map(|(f, _)| f.clone())
+        .collect();
+    let mut sweep_queue: Vec<u32> = roots
+        .iter()
+        .zip(&root_sweep)
+        .filter(|(_, allow)| **allow)
+        .map(|(&p, _)| p)
+        .collect();
     let (mut mine, mut theirs) = (0u32, 0u32);
     ProcessIdToSessionId(GetCurrentProcessId(), &mut mine);
     if !files.is_empty() {
         for &(pid, _) in &all {
             if pid > 4 && pid != GetCurrentProcessId() && !out.contains(&pid) && ProcessIdToSessionId(pid, &mut theirs) != 0 && theirs == mine && files.contains(&image(pid)) {
                 out.push(pid);
+                sweep_queue.push(pid);
             }
         }
     }
-    // what they started, and what those started. A parent id may be the number of a process long gone that one of
+    // what sweepable processes started, and what those started. A parent id may be the number of a process long gone that one of
     // ours now has: a child is one that began after its parent. Never this bar.
     let mut i = 0;
-    while i < out.len() {
-        let parent = out[i];
+    while i < sweep_queue.len() {
+        let parent = sweep_queue[i];
         let since = born(parent);
         for &(pid, pp) in &all {
             if pp == parent && pid > 4 && pid != GetCurrentProcessId() && !out.contains(&pid) && since != 0 && born(pid) >= since {
                 out.push(pid);
+                sweep_queue.push(pid);
             }
         }
         i += 1;
     }
-    (roots.len(), out)
+    (root_sweep, out)
+}
+
+unsafe fn confirm_end(n: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+    let text = tf!("Завершить все процессы приложения и всё, что они запустили ({})? Несохранённые данные пропадут.", "End all processes of this app and everything they started ({})? Unsaved data will be lost.", ja: "このアプリと、そこから起動されたすべてのプロセス ({}) を終了しますか? 保存していないデータは失われます。", pt: "Finalizar todos os processos deste app e tudo o que eles iniciaram ({})? Dados não salvos serão perdidos.", zh: "结束此应用及其启动的所有进程（{}）？未保存的数据将丢失。", es: "¿Finalizar todos los procesos de esta app y todo lo que iniciaron ({})? Se perderán los datos sin guardar.", de: "Alle Prozesse dieser App und alles, was sie gestartet haben ({}), beenden? Nicht gespeicherte Daten gehen verloren.", fr: "Terminer tous les processus de cette application et tout ce qu’ils ont lancé ({}) ? Les données non enregistrées seront perdues.", tr: "Bu uygulamanın tüm işlemleri ve başlattıkları her şey ({}) sonlandırılsın mı? Kaydedilmemiş veriler kaybolur.", tw: "結束此應用程式及其啟動的所有處理程序（{}）？未儲存的資料將遺失。", n);
+    MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) == IDYES
 }
 
 /// "End process": ends every process of the app (see app_processes). `dry`: only says which, in the trace.
 pub(super) unsafe fn end_app(wins: &[HWND], dry: bool) {
-    let (own, pids) = app_processes(wins);
+    let (root_sweep, pids) = app_processes(wins);
+    let own = root_sweep.len();
     liquid::note(&format!("end app: {own} own the windows, all: {pids:?}"));
-    if dry {
+    // more than the window's own processes (helpers, everything they started): say how many and ask first
+    if dry || (pids.len() > own && !confirm_end(pids.len())) {
         return;
     }
     for (i, pid) in pids.into_iter().enumerate() {
@@ -378,7 +487,8 @@ pub(super) unsafe fn end_app(wins: &[HWND], dry: bool) {
         // rest of the app is ended where that is allowed: a helper that is gone already, or one this bar may not
         // end, is passed over without a prompt each.
         if (p.is_null() || TerminateProcess(p, 1) == 0) && i < own {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+            let args = if root_sweep[i] { format!("/F /T /PID {pid}") } else { format!("/F /PID {pid}") };
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&args).as_ptr(), null(), SW_HIDE);
         }
         if !p.is_null() {
             CloseHandle(p);
@@ -393,6 +503,11 @@ pub(super) fn own_app_id(win_aumid: &str, proc_aumid: &str) -> bool {
     !win_aumid.is_empty() && !win_aumid.eq_ignore_ascii_case(proc_aumid)
 }
 
+/// Whether `exe` is Windows' UWP frame host (`ApplicationFrameHost.exe`).
+pub(super) fn is_app_frame(exe: &str) -> bool {
+    exe.ends_with(r"\applicationframehost.exe")
+}
+
 /// Apps run by a generic host (Store apps in ApplicationFrameHost, Java games in javaw, scripts in python...) would all
 /// get the host's icon: those keep the window's own icon.
 pub(super) unsafe fn win_icon(w: HWND, aumid: &str) -> HICON {
@@ -400,7 +515,7 @@ pub(super) unsafe fn win_icon(w: HWND, aumid: &str) -> HICON {
     // two profiles of one app (Claude Desktop, browser profiles) then look apart, without a pin for each
     let res = win_relaunch_icon(w);
     if !res.is_empty() {
-        let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(format!("relaunch:{res}")).or_insert_with(|| relaunch_icon(&res, icon_px())));
+        let ic = cached_exe_icon(&format!("relaunch:{res}"), || relaunch_icon(&res, icon_px()));
         if !ic.is_null() {
             return ic;
         }
@@ -410,14 +525,14 @@ pub(super) unsafe fn win_icon(w: HWND, aumid: &str) -> HICON {
         let i = icon_of(w);
         if i.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { i } // never a blank button (#91)
     };
-    if exe.is_empty() || is_host(&exe) {
-        // a Store app lives in ApplicationFrameHost: the shell draws the icon of the app id of the frame's CoreWindow
-        if exe.ends_with("applicationframehost.exe") {
-            let ic = store_icon(w);
-            if !ic.is_null() {
-                return ic;
-            }
+    if is_app_frame(&exe) {
+        // a Store app lives in ApplicationFrameHost: resolve its package icon before falling back to the window icon (#518)
+        let ic = store_icon(w, aumid);
+        if !ic.is_null() {
+            return ic;
         }
+    }
+    if exe.is_empty() || is_host(&exe) {
         return own(w);
     }
     // A window that names an app of its own (an installed web app runs in its browser's exe, #684) is drawn by that
@@ -443,22 +558,119 @@ pub(super) unsafe fn win_icon(w: HWND, aumid: &str) -> HICON {
             return ic;
         }
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| {
+    let ic = cached_exe_icon(&exe, || {
         let ic = msix_exe_icon(&exe);
         if ic.is_null() { item_icon(&exe, icon_px()) } else { ic }
-    }));
+    });
     if ic.is_null() { own(w) } else { ic }
 }
 
-/// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
-pub(super) unsafe fn store_icon(frame: HWND) -> HICON {
-    let core = FindWindowExW(frame, null_mut(), wide("Windows.UI.Core.CoreWindow").as_ptr(), null());
-    if core.is_null() {
+/// Inserts a loaded icon into `cache` without holding a `RefCell` borrow across `load()`,
+/// destroying a duplicate value if a re-entrant call populated the same key first.
+fn cached_icon_with<V: Copy + PartialEq>(
+    cache: &RefCell<HashMap<String, V>>,
+    key: &str,
+    load: impl FnOnce() -> V,
+    is_null: impl Fn(V) -> bool,
+    destroy: impl Fn(V),
+) -> V {
+    if let Some(v) = cache.borrow().get(key).copied() {
+        return v;
+    }
+    let v = load();
+    let mut m = cache.borrow_mut();
+    if let Some(&existing) = m.get(key) {
+        if !is_null(v) && existing != v {
+            destroy(v);
+        }
+        existing
+    } else {
+        m.insert(key.to_string(), v);
+        v
+    }
+}
+
+unsafe fn cached_exe_icon(key: &str, load: impl FnOnce() -> HICON) -> HICON {
+    EXE_ICONS.with(|c| cached_icon_with(c, key, load, |ic| ic.is_null(), |ic| { DestroyIcon(ic); }))
+}
+
+/// Cached AUMID icon lookup in `EXE_ICONS` with bounded retries on null so transient shell/startup failures
+/// recover without hammering the shell forever, and without leaking an `HICON` on STA COM re-entrancy.
+unsafe fn cached_aumid_icon(key: &str, px: i32, load: impl FnOnce() -> HICON) -> HICON {
+    if let Some(ic) = EXE_ICONS.with_borrow(|m| m.get(key).copied()) {
+        return ic;
+    }
+    let fail_key = (key.to_string(), px);
+    if AUMID_FAILS.with_borrow(|m| m.get(&fail_key).copied().unwrap_or(0)) >= MAX_AUMID_RETRIES {
         return null_mut();
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(core, &mut pid);
-    app_id_icon(pid)
+    let ic = load();
+    if ic.is_null() {
+        AUMID_FAILS.with_borrow_mut(|m| {
+            if m.len() > 512 {
+                m.clear();
+            }
+            let n = m.entry(fail_key).or_insert(0);
+            *n = n.saturating_add(1);
+        });
+        return null_mut();
+    }
+    AUMID_FAILS.with_borrow_mut(|m| { m.remove(&fail_key); });
+    EXE_ICONS.with_borrow_mut(|m| {
+        if let Some(&existing) = m.get(key) {
+            if existing != ic {
+                DestroyIcon(ic);
+            }
+            existing
+        } else {
+            m.insert(key.to_string(), ic);
+            ic
+        }
+    })
+}
+
+/// Picks the Store app id for an ApplicationFrameHost window: the CoreWindow's process id first,
+/// falling back to the frame window's own AppUserModelID when CoreWindow is detached or suspended (#518).
+fn store_aumid<'a>(core_aumid: &'a str, win_aumid: &'a str) -> Option<&'a str> {
+    if !core_aumid.is_empty() {
+        Some(core_aumid)
+    } else if !win_aumid.is_empty() {
+        Some(win_aumid)
+    } else {
+        None
+    }
+}
+
+pub(super) unsafe fn store_frame_aumid(frame: HWND, aumid: &str) -> Option<String> {
+    let mut frame_pid = 0u32;
+    GetWindowThreadProcessId(frame, &mut frame_pid);
+    let core = FindWindowExW(frame, null_mut(), wide("Windows.UI.Core.CoreWindow").as_ptr(), null());
+    let core_id = if core.is_null() {
+        String::new()
+    } else {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(core, &mut pid);
+        if pid != 0 && pid != frame_pid { proc_aumid(pid) } else { String::new() }
+    };
+    store_aumid(&core_id, aumid).map(str::to_string)
+}
+
+/// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
+unsafe fn store_icon(frame: HWND, aumid: &str) -> HICON {
+    if !aumid.is_empty() {
+        let ic = app_aumid_icon(aumid);
+        if !ic.is_null() {
+            return ic;
+        }
+    }
+    store_frame_aumid(frame, "")
+        .filter(|app| !app.eq_ignore_ascii_case(aumid))
+        .map_or(null_mut(), |app| app_aumid_icon(&app))
+}
+
+/// Owned icon of the Store app behind an ApplicationFrameHost window at `px` pixels (for preview cards).
+pub(super) unsafe fn store_icon_at(frame: HWND, aumid: &str, px: i32) -> HICON {
+    store_frame_aumid(frame, aumid).map_or(null_mut(), |app| item_icon(&format!(r"shell:AppsFolder\{app}"), px))
 }
 
 /// Icon of the packaged app that process `pid` runs (cached by app id), null if it is not one.
@@ -467,14 +679,14 @@ unsafe fn app_id_icon(pid: u32) -> HICON {
     if app.is_empty() {
         return null_mut();
     }
-    let id = format!(r"shell:AppsFolder\{app}");
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_px())))
+    app_aumid_icon(&app)
 }
 
 /// Icon of the app a window's AppUserModelID names, from its Start menu entry, cached by id: null if the shell has none.
 unsafe fn app_aumid_icon(aumid: &str) -> HICON {
-    let id = format!(r"shell:AppsFolder\{aumid}");
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(format!("aumid:{aumid}")).or_insert_with(|| item_icon(&id, icon_px())))
+    let px = icon_px();
+    let key = format!("aumid:{}", aumid.to_lowercase());
+    cached_aumid_icon(&key, px, || item_icon(&format!(r"shell:AppsFolder\{aumid}"), px))
 }
 
 /// The app id of a store app's process ("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"), "" for any other program.
@@ -581,18 +793,28 @@ pub(super) unsafe fn lnk_aumid(lnk: &[u16]) -> String {
     .unwrap_or_default()
 }
 
-/// The icon resource ("file,index") a window names in PKEY_AppUserModel_RelaunchIconResource, "" if none.
-pub(super) unsafe fn win_relaunch_icon(h: HWND) -> String {
+/// A text property of a window's property store (PKEY_AppUserModel_*: 3 icon, 4 name, 5 app id), "" if none.
+unsafe fn win_text_prop(h: HWND, pid: u32) -> String {
     use windows::{core::GUID, Win32::{Foundation::{HWND as WHWND, PROPERTYKEY}, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}}};
     (|| -> Option<String> {
         let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(h)).ok()?;
-        let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 3 }; // RelaunchIconResource
+        let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid };
         let p = PropVariantToStringAlloc(&ps.GetValue(&key).ok()?).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
     })()
     .unwrap_or_default()
+}
+
+/// The icon resource ("file,index") a window names in PKEY_AppUserModel_RelaunchIconResource, "" if none.
+pub(super) unsafe fn win_relaunch_icon(h: HWND) -> String {
+    win_text_prop(h, 3)
+}
+
+/// The app name a window names in PKEY_AppUserModel_RelaunchDisplayNameResource, "" if none.
+pub(super) unsafe fn win_relaunch_name(h: HWND) -> String {
+    win_text_prop(h, 4)
 }
 
 /// "C:\x\app.ico,0" or "app.exe,-101" rendered at `px` pixels; null if it cannot be loaded.
@@ -613,17 +835,7 @@ pub(super) unsafe fn relaunch_icon(res: &str, px: i32) -> HICON {
 
 /// The AppUserModelID a window carries (Store apps, installed web apps), "" if none.
 pub(super) unsafe fn win_aumid(h: HWND) -> String {
-    use windows::{core::GUID, Win32::{Foundation::{HWND as WHWND, PROPERTYKEY}, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}}};
-    (|| -> Option<String> {
-        let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(h)).ok()?;
-        let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 }; // PKEY_AppUserModel_ID
-        let p = PropVariantToStringAlloc(&ps.GetValue(&key).ok()?).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
-    })()
-    .unwrap_or_default()
-    .to_lowercase()
+    win_text_prop(h, 5).to_lowercase()
 }
 
 #[cfg(test)]
@@ -644,5 +856,106 @@ mod tests {
     fn a_window_named_like_its_process_is_the_process() {
         assert!(!own_app_id("microsoft.windowscalculator_8wekyb3d8bbwe!app", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
         assert!(!own_app_id("", "chrome"), "a window with no id has nothing to tell");
+    }
+
+    #[test]
+    fn is_apps_folder_matches_case_insensitively() {
+        assert!(is_apps_folder(r"shell:AppsFolder\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"));
+        assert!(is_apps_folder(r"SHELL:APPSFOLDER\app"));
+        assert!(!is_apps_folder(r"C:\Windows\notepad.exe"));
+        assert!(!is_apps_folder(r"shell:AppsFolder"));
+        assert!(!is_apps_folder(r"C:\Users\日本語フォルダ\app.exe"));
+    }
+
+    #[test]
+    fn store_aumid_falls_back_to_window_id() {
+        assert_eq!(store_aumid("Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App", "fallback"), Some("Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"));
+        assert_eq!(store_aumid("", "microsoft.microsoftstickynotes_8wekyb3d8bbwe!app"), Some("microsoft.microsoftstickynotes_8wekyb3d8bbwe!app"));
+        assert_eq!(store_aumid("", ""), None);
+    }
+
+    #[test]
+    fn is_app_frame_requires_path_separator() {
+        assert!(is_app_frame(r"c:\windows\system32\applicationframehost.exe"));
+        assert!(!is_app_frame("applicationframehost.exe"));
+        assert!(!is_app_frame(r"c:\apps\myapplicationframehost.exe"));
+    }
+
+    #[test]
+    fn cached_aumid_icon_retries_up_to_limit_per_size_and_caches_non_null() {
+        let key = "test:sticky-notes-icon";
+        EXE_ICONS.with_borrow_mut(|m| { m.remove(key); });
+        AUMID_FAILS.with_borrow_mut(|m| { m.remove(&(key.to_string(), 24)); });
+
+        let mut calls = 0;
+        let first = unsafe { cached_aumid_icon(key, 24, || { calls += 1; null_mut() }) };
+        assert!(first.is_null());
+        assert_eq!(calls, 1);
+
+        let (mut a, mut b) = (1u8, 2u8);
+        let fake: HICON = std::ptr::from_mut(&mut a).cast();
+        let other: HICON = std::ptr::from_mut(&mut b).cast();
+        let second = unsafe { cached_aumid_icon(key, 24, || { calls += 1; fake }) };
+        assert_eq!(second, fake);
+        assert_eq!(calls, 2, "a transient null must retry");
+
+        let third = unsafe { cached_aumid_icon(key, 24, || { calls += 1; other }) };
+        assert_eq!(third, fake);
+        assert_eq!(calls, 2, "a loaded icon should be served from cache");
+
+        EXE_ICONS.with_borrow_mut(|m| { m.remove(key); });
+        AUMID_FAILS.with_borrow_mut(|m| { m.remove(&(key.to_string(), 24)); });
+
+        let fail_key = "test:sticky-notes-fail-cap";
+        EXE_ICONS.with_borrow_mut(|m| { m.remove(fail_key); });
+        AUMID_FAILS.with_borrow_mut(|m| {
+            m.remove(&(fail_key.to_string(), 24));
+            m.remove(&(fail_key.to_string(), 36));
+        });
+        let mut fail_calls = 0;
+        for _ in 0..(MAX_AUMID_RETRIES + 2) {
+            assert!(unsafe { cached_aumid_icon(fail_key, 24, || { fail_calls += 1; null_mut() }) }.is_null());
+        }
+        assert_eq!(fail_calls, MAX_AUMID_RETRIES as usize, "persistent failures must stop retrying after the cap");
+        let mut other_scale_calls = 0;
+        assert!(unsafe { cached_aumid_icon(fail_key, 36, || { other_scale_calls += 1; null_mut() }) }.is_null());
+        assert_eq!(other_scale_calls, 1, "failures at one icon size must not lock out another size");
+        AUMID_FAILS.with_borrow_mut(|m| {
+            m.remove(&(fail_key.to_string(), 24));
+            m.remove(&(fail_key.to_string(), 36));
+        });
+    }
+
+    #[test]
+    fn shell_and_file_manager_roots_skip_descendant_sweep() {
+        assert!(!may_sweep_descendants(r"c:\windows\explorer.exe", false));
+        assert!(!may_sweep_descendants(r"c:\program files\winrust\rust-explorer.exe", false));
+        assert!(!may_sweep_descendants(r"c:\custom\shell.exe", true));
+        assert!(may_sweep_descendants(r"c:\program files\google\chrome\application\chrome.exe", false));
+        assert!(may_sweep_descendants(r"c:\windows\system32\notepad.exe", false));
+        assert!(may_sweep_descendants(r"c:\users\dev\appdata\local\programs\microsoft vs code\code.exe", false));
+    }
+
+    #[test]
+    fn exe_icon_cache_releases_borrow_across_reentrant_load() {
+        let cache = RefCell::new(HashMap::<String, usize>::new());
+        let destroyed = RefCell::new(Vec::<usize>::new());
+        let got = cached_icon_with(
+            &cache,
+            "a.exe",
+            || {
+                let inner_other = cached_icon_with(&cache, "b.exe", || 20, |v| v == 0, |v| destroyed.borrow_mut().push(v));
+                assert_eq!(inner_other, 20);
+                let inner_same = cached_icon_with(&cache, "a.exe", || 10, |v| v == 0, |v| destroyed.borrow_mut().push(v));
+                assert_eq!(inner_same, 10);
+                11
+            },
+            |v| v == 0,
+            |v| destroyed.borrow_mut().push(v),
+        );
+        assert_eq!(got, 10);
+        assert_eq!(*destroyed.borrow(), vec![11]);
+        assert_eq!(cache.borrow().get("a.exe").copied(), Some(10));
+        assert_eq!(cache.borrow().get("b.exe").copied(), Some(20));
     }
 }

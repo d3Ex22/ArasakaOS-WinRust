@@ -9,12 +9,79 @@ pub(super) fn appdata_file(name: &str) -> PathBuf {
     winrust_common::env_dir("APPDATA").unwrap_or_default().join(name)
 }
 
+fn read_opt_file(name: &str) -> Option<u32> {
+    std::fs::read_to_string(appdata_file(name)).ok().and_then(|s| s.trim().parse().ok())
+}
+
+const ISLAND_REST_LINE: u32 = 0;
+const ISLAND_REST_PILL: u32 = 2;
+
+/// Maps legacy Dynamic Island files onto `Opt::IslandRest` when `topbar-island-rest.txt` is absent.
+/// `set_opt` deletes files when set to 0, so on real upgrades legacy flags are absent or non-zero:
+/// `IslandSlim` (1) folded the island into a thin line at rest, while `IslandKeepOpen` (1) without
+/// `IslandSlim` kept it visible instead of folding to a line.
+fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u32>) -> u32 {
+    if let Some(v) = rest {
+        return v;
+    }
+    if slim.is_some_and(|v| v != 0) {
+        return ISLAND_REST_LINE;
+    }
+    if keep_open.is_some_and(|v| v != 0) {
+        return ISLAND_REST_PILL;
+    }
+    ISLAND_REST_LINE
+}
+
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| {
+        let raw = OPTS.map(|(_, f)| read_opt_file(f));
+        let mut vals = raw.map(|v| v.unwrap_or(0));
+        vals[Opt::IslandRest as usize] = resolve_island_rest(
+            raw[Opt::IslandRest as usize],
+            raw[Opt::IslandSlim as usize],
+            raw[Opt::IslandKeepOpen as usize],
+        );
+        vals.map(Into::into)
+    })
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
     opt_vals()[o as usize].load(Relaxed)
+}
+
+/// Windows-style Start's Recent layout. The original toggle saved 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum StartRecentLayout {
+    Off = 0,
+    Vertical = 1,
+    Horizontal = 2,
+}
+
+impl StartRecentLayout {
+    fn from_opt(value: u32) -> Self {
+        match value {
+            1 => Self::Vertical,
+            2 => Self::Horizontal,
+            _ => Self::Off,
+        }
+    }
+}
+
+pub(crate) fn start_recent_layout() -> StartRecentLayout {
+    StartRecentLayout::from_opt(opt(Opt::StartRecent))
+}
+
+#[cfg(test)]
+#[test]
+fn start_recent_layout_preserves_the_legacy_flag() {
+    use StartRecentLayout::*;
+    assert_eq!(StartRecentLayout::from_opt(0), Off);
+    assert_eq!(StartRecentLayout::from_opt(1), Vertical);
+    assert_eq!(StartRecentLayout::from_opt(2), Horizontal);
+    assert_eq!(StartRecentLayout::from_opt(3), Off);
+    assert_eq!([Off as u32, Vertical as u32, Horizontal as u32], [0, 1, 2]);
 }
 
 /// The air on each side of an app icon, in logical px, by the Spacing option: normal, tight, tighter, wide, very wide.
@@ -71,6 +138,17 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { winrust_common::arasaka::write_whole(&f, &v.to_string()) };
+    // The global reset uses the same setting path as the explicit Off choice.
+    if matches!(o, Opt::StartRecent) && StartRecentLayout::from_opt(v) == StartRecentLayout::Off {
+        crate::fly::clear_windows_recent();
+    }
+    // Clear legacy Dynamic Island files once the user saves the new rest setting so 0 is not overridden on next start.
+    if matches!(o, Opt::IslandRest) {
+        for legacy in [Opt::IslandSlim, Opt::IslandKeepOpen] {
+            opt_vals()[legacy as usize].store(0, Relaxed);
+            let _ = std::fs::remove_file(appdata_file(OPTS[legacy as usize].1));
+        }
+    }
 }
 
 /// Launches of the app called `name` (lower case). Shared with the search card, which counts its launches too.
@@ -182,5 +260,16 @@ mod tests {
         let order = [1, 2, 0, 3, 4].map(width);
         assert!(order.windows(2).all(|p| p[0] < p[1]), "{order:?}");
         assert!(SPACING_AIR.iter().all(|&a| a > 0));
+    }
+
+    #[test]
+    fn legacy_island_settings_migrate_when_new_files_are_absent() {
+        assert_eq!(resolve_island_rest(Some(1), Some(1), Some(1)), 1);
+        assert_eq!(resolve_island_rest(None, Some(1), None), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, Some(1), Some(1)), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, None, Some(1)), ISLAND_REST_PILL);
+        assert_eq!(resolve_island_rest(None, Some(0), Some(1)), ISLAND_REST_PILL);
+        assert_eq!(resolve_island_rest(None, Some(0), None), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, None, None), ISLAND_REST_LINE);
     }
 }

@@ -20,7 +20,17 @@ const FRAME_MS: u32 = 16;
 const WATCH_MS: u32 = 100; // at rest: the pointer, the volume and the timer are looked at this often; nothing is drawn
 const POLL_MS: u64 = 1500; // an open island reads the media at least this often, whatever moves (the events below are faster)
 const POLL_REST_MS: u64 = 6000; // a closed one only as a net under those events: each read costs some 10 ms of processor
-const DWELL_MS: u64 = 240; // the pointer rests on the edge this long before the island opens: passing by does nothing
+/// How long the pointer rests on the edge before the island opens (IslandDelay): passing by does nothing.
+fn dwell_ms() -> u64 {
+    [240, 60, 600][crate::opt(Opt::IslandDelay).min(2) as usize]
+}
+/// The animation's pace (IslandSpeed): the spring runs on this many seconds per real second.
+fn speed() -> f32 {
+    [1.0, 1.8, 0.55][crate::opt(Opt::IslandSpeed).min(2) as usize]
+}
+fn stats() -> bool {
+    crate::opt(Opt::IslandStats) != 0
+}
 const GRACE_MS: u64 = 220; // and may leave an open island this long without closing it
 const IDLE_MS: u64 = 5000; // a pointer that lies still on the open island this long closes it: a player hides the pointer where it was left
 const PIN_MS: u64 = 10_000; // a click keeps it open this long after the pointer last moved on it, or left
@@ -32,6 +42,7 @@ const WM_CAPS: u32 = WM_APP + 43; // Caps Lock after that key: wp 1 = on
 const NUB: (f32, f32) = (36.0, 4.0); // at rest
 const COMPACT: (f32, f32) = (92.0, 24.0); // the clock (when asked for), a running timer
 const COMPACT_WIDE: (f32, f32) = (172.0, 24.0); // the clock pill while music plays: the equalizer and the title
+const COMPACT_STATS: (f32, f32) = (300.0, 24.0); // the clock pill with the PC's stats (IslandStats)
 const HUD: (f32, f32) = (196.0, 28.0); // a change, shown for a moment
 const EXPANDED: (f32, f32) = (304.0, 106.0); // with a player: track, position, controls
 const EXPANDED_IDLE: (f32, f32) = (288.0, 82.0); // nothing playing: the time, the buttons, the date
@@ -163,6 +174,9 @@ fn now() -> u64 {
 /// Not the bar's own rule: a maximized app must never hide the island.
 /// Asked at most twice a second (it is not free, and every animation frame wants it).
 unsafe fn fullscreen_app() -> bool {
+    if crate::opt(Opt::IslandFullscreen) != 0 {
+        return false; // asked to stay over games and videos too
+    }
     // the bar's own look at the window in front comes first: Windows' answer below needs Explorer's taskbar, which is
     // not there under WinRust (it then says nothing at all, and the island stood over videos and games)
     if FULLSCREEN.load(Relaxed) {
@@ -186,13 +200,15 @@ pub(crate) fn stays_open(over: bool, quiet: u64, pinned: bool) -> bool {
 
 /// Which size the island wants now. Pure, so the rules have tests. `open`: the pointer opened it or a click keeps it
 /// open; `hud`: it has a change to show; `rest`: the setting (rest_mode); `covered`: a maximized window is under it.
-pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool) -> Size {
+pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool) -> Size {
     if open {
         Size::Expanded
     } else if hud {
         Size::Hud
     } else if timer {
         Size::Compact // its countdown: the user asked for it
+    } else if stats && !covered {
+        Size::Compact // the stats live in the clock pill, whatever is left at rest
     } else {
         match rest {
             1 => Size::Hidden,
@@ -207,6 +223,7 @@ fn dims(s: Size, wide: bool, has_media: bool) -> (f32, f32) {
         Size::Hidden => (NUB.0, 2.0),
         Size::Nub => NUB,
         Size::Compact if wide => COMPACT_WIDE,
+        Size::Compact if stats() => COMPACT_STATS,
         Size::Compact => COMPACT,
         Size::Hud => HUD,
         Size::Expanded if has_media => EXPANDED,
@@ -237,7 +254,7 @@ unsafe fn top_y() -> i32 {
 
 /// The y the island's zone starts at: the screen's top edge, or the lower edge of a bar that is there.
 unsafe fn edge_y() -> i32 {
-    if at_top() { bar_h() } else { 0 }
+    crate::barmon::top() + if at_top() { bar_h() } else { 0 }
 }
 
 /// The open island's buttons, in window px. With a player: its position line and previous, play / pause, next at the
@@ -308,10 +325,15 @@ pub(crate) unsafe fn update() {
         if h.is_null() {
             return;
         }
+        let start = if winrust_common::motion::enabled() {
+            (NUB.0 * 0.5, 2.0) // grows in from a dot
+        } else {
+            dims(target(false, false, rest_mode(), false, covered(), false), false, false)
+        };
         ST.with_borrow_mut(|s| {
             s.hwnd = h;
             HWND_ISL.store(h as isize, Relaxed);
-            (s.w, s.h) = (NUB.0 * 0.5, 2.0); // grows in from a dot
+            (s.w, s.h) = start;
         });
     }
     poll_media();
@@ -405,7 +427,7 @@ unsafe fn covered() -> bool {
     }
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
-    let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    let cx = crate::barmon::left() + crate::barmon::width() / 2;
     let v = IsZoomed(fg) != 0 && r.left <= cx && r.right > cx && r.top <= top_y() && r.bottom > top_y() + sc(16);
     LAST.set(v);
     v
@@ -464,7 +486,7 @@ unsafe fn watch(t: u64) {
         let rang = s.timer_end != 0 && t >= s.timer_end;
         if rang {
             s.timer_end = 0;
-            s.flash(G_TIMER, t!("Таймер закончился", "Timer finished").to_string(), -1, 6000);
+            s.flash(G_TIMER, t!("Таймер закончился", "Timer finished", tw: "計時器時間到").to_string(), -1, 6000);
         }
         rang
     });
@@ -493,7 +515,7 @@ unsafe fn watch(t: u64) {
                 s.out = name;
             } else if s.vol.is_some_and(|old| old != v) && !open {
                 if v.1 {
-                    s.flash(G_MUTE, t!("Без звука", "Muted").to_string(), -1, 1600);
+                    s.flash(G_MUTE, t!("Без звука", "Muted", tw: "已靜音").to_string(), -1, 1600);
                 } else {
                     s.flash(vol_glyph(v.0), String::new(), v.0, 1600);
                 }
@@ -502,7 +524,7 @@ unsafe fn watch(t: u64) {
         }
         let plugged = pct >= 0 && s.ac.is_some_and(|a| a != ac);
         if plugged && !open {
-            let what = if ac { t!("Заряжается", "Charging") } else { t!("От батареи", "On battery") };
+            let what = if ac { t!("Заряжается", "Charging", tw: "充電中") } else { t!("От батареи", "On battery", tw: "使用電池") };
             s.flash(if ac { "\u{E83E}" } else { "\u{E83F}" }, format!("{what} {pct}%"), -1, 2400);
         }
         if pct >= 0 {
@@ -543,33 +565,40 @@ unsafe fn step(fs: bool) -> bool {
             s.dirty = true;
         }
         let timer = s.timer_end != 0;
-        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov);
+        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov, stats());
         let wide = playing && !timer;
         let (tw, th) = dims(size, wide, m.is_some());
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
-        let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+        let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05) * speed();
         s.last_frame = t;
-        (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
-        (s.h, s.vh) = spring(s.h, s.vh, th, dt);
+        let animate = winrust_common::motion::enabled();
         let ta = match size {
             _ if !on() || fs => 0.0,
             Size::Hidden => 0.0,
             Size::Nub => NUB_ALPHA,
             _ => 1.0,
         };
-        s.alpha += (ta - s.alpha) * 0.3;
-        if (s.alpha - ta).abs() < 0.01 {
+        if animate {
+            (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
+            (s.h, s.vh) = spring(s.h, s.vh, th, dt);
+            s.alpha += (ta - s.alpha) * 0.3;
+            if (s.alpha - ta).abs() < 0.01 {
+                s.alpha = ta;
+            }
+            if playing {
+                s.phase += dt;
+            }
+        } else {
+            // with Windows' animation effects off it is there at its new size and opacity at once
+            (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
             s.alpha = ta;
-        }
-        if playing {
-            s.phase += dt;
         }
         let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
         if settled {
             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
         }
         // the equalizer moves in the clock pill while music plays; an open island is drawn while the pointer is on it anyway
-        let animating = !settled || (wide && size == Size::Compact && s.alpha > 0.0);
+        let animating = !settled || (animate && wide && size == Size::Compact && s.alpha > 0.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
@@ -605,7 +634,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (lw, lh, alpha, phase, hot, timer_end) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end));
     let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level)));
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
-    let sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    let sx = crate::barmon::left() + (crate::barmon::width() - w) / 2;
     let sy = top_y();
 
     let screen = GetDC(null_mut());
@@ -655,11 +684,11 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         // what the button under the pointer does, in the place of the second line
         let label: Option<String> = match hot {
             Some(Btn::Seek) => m.filter(|m| m.len > 0).map(|m| format!("{} / {}", mmss(pos_now(m)), mmss(m.len))),
-            Some(Btn::Mute) => Some(if muted { t!("Включить звук", "Unmute") } else { t!("Выключить звук", "Mute") }.to_string()),
-            Some(Btn::Output) => Some(OUTPUT_NAME.with_borrow(|n| if n.is_empty() { t!("Устройство звука", "Sound output").to_string() } else { n.clone() })),
-            Some(Btn::Shot) => Some(t!("Снимок экрана", "Screenshot").to_string()),
-            Some(Btn::Timer) if timer => Some(t!("+5 мин, правый клик — стоп", "+5 min, right click stops").to_string()),
-            Some(Btn::Timer) => Some(t!("Таймер: 5 мин", "Timer: 5 min").to_string()),
+            Some(Btn::Mute) => Some(if muted { t!("Включить звук", "Unmute", tw: "取消靜音") } else { t!("Выключить звук", "Mute", tw: "靜音") }.to_string()),
+            Some(Btn::Output) => Some(OUTPUT_NAME.with_borrow(|n| if n.is_empty() { t!("Устройство звука", "Sound output", tw: "音效輸出").to_string() } else { n.clone() })),
+            Some(Btn::Shot) => Some(t!("Снимок экрана", "Screenshot", tw: "截圖").to_string()),
+            Some(Btn::Timer) if timer => Some(t!("+5 мин, правый клик — стоп", "+5 min, right click stops", tw: "+5 分鐘，按右鍵停止").to_string()),
+            Some(Btn::Timer) => Some(t!("Таймер: 5 мин", "Timer: 5 min", tw: "計時器：5 分鐘").to_string()),
             _ => None,
         };
         match m {
@@ -784,6 +813,12 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             equalizer(dc, sc(12), mid, phase, accent);
             SelectObject(dc, fonts.small);
             text(dc, &m.title, RECT { left: sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
+        } else if stats() && lw > (COMPACT.0 + COMPACT_STATS.0) / 2.0 {
+            // the clock, then the processor, the memory and the network
+            SelectObject(dc, fonts.semi);
+            text(dc, &time, RECT { left: sc(14), top: top_pad, right: sc(70), bottom: h }, white, DT_LEFT);
+            SelectObject(dc, fonts.small);
+            text(dc, &crate::widgets::island_stats(), RECT { left: sc(70), top: top_pad, right: w - sc(14), bottom: h }, dim, DT_RIGHT);
         } else {
             SelectObject(dc, fonts.semi);
             text(dc, &time, RECT { left: 0, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
@@ -792,7 +827,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
 
     // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
     // the bar's transparency too; not in the macOS style, whose island is solid whatever the dock is made of
-    let see = if crate::mac() { 100 } else { i18n::style::bar_opacity() };
+    let see = if crate::mac() { 100 } else { i18n::style::bar_opacity().max(40) }; // a see-through bar must not make the island vanish
     let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * see as f32 / 100.0) as u32;
     for (p, &c) in px.iter_mut().zip(mask.iter()) {
         let a = c as u32 * a_all / 255;
@@ -942,7 +977,7 @@ unsafe fn pointer_in(hwnd: HWND, open: bool) -> Option<(i32, i32)> {
         let m = if open { sc(8) } else { 0 };
         return (p.x >= r.left - m && p.x < r.right + m && p.y >= edge && p.y < r.bottom + m).then(|| (p.x - r.left, p.y - r.top));
     }
-    let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    let cx = crate::barmon::left() + crate::barmon::width() / 2;
     ((p.x - cx).abs() <= sc(28) && p.y >= edge && p.y < edge + sc(3).max(2)).then_some((-1, -1))
 }
 
@@ -1023,7 +1058,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                     stays
                 } else {
-                    over.is_some() && !s.block && !pressed && t.saturating_sub(s.enter) >= DWELL_MS
+                    over.is_some() && !s.block && !pressed && t.saturating_sub(s.enter) >= dwell_ms()
                 };
                 let c = s.hover != hover || s.hot != hot;
                 (s.hover, s.hot) = (hover, hot);
@@ -1099,7 +1134,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_CAPS => {
             if hud_on() {
-                ST.with_borrow_mut(|s| s.flash(G_KEYS, if wp == 1 { t!("Caps Lock включён", "Caps Lock on") } else { t!("Caps Lock выключен", "Caps Lock off") }.to_string(), -1, 1500));
+                ST.with_borrow_mut(|s| s.flash(G_KEYS, if wp == 1 { t!("Caps Lock включён", "Caps Lock on", tw: "Caps Lock 已開啟") } else { t!("Caps Lock выключен", "Caps Lock off", tw: "Caps Lock 已關閉") }.to_string(), -1, 1500));
                 SetTimer(h, TIMER, FRAME_MS, None);
             }
             0
@@ -1186,21 +1221,23 @@ mod tests {
     #[test]
     fn opens_only_when_asked_and_shows_changes_small() {
         for rest in 0..3 {
-            assert_eq!(target(true, false, rest, false, false), Size::Expanded);
-            assert_eq!(target(true, true, rest, true, true), Size::Expanded);
-            assert_eq!(target(false, true, rest, false, true), Size::Hud);
-            assert_eq!(target(false, false, rest, true, true), Size::Compact); // a running timer shows its countdown
+            assert_eq!(target(true, false, rest, false, false, false), Size::Expanded);
+            assert_eq!(target(true, true, rest, true, true, false), Size::Expanded);
+            assert_eq!(target(false, true, rest, false, true, false), Size::Hud);
+            assert_eq!(target(false, false, rest, true, true, false), Size::Compact); // a running timer shows its countdown
         }
     }
 
     #[test]
     fn at_rest_it_is_a_line_nothing_or_the_clock() {
-        assert_eq!(target(false, false, 0, false, false), Size::Nub);
-        assert_eq!(target(false, false, 1, false, false), Size::Hidden);
-        assert_eq!(target(false, false, 2, false, false), Size::Compact);
+        assert_eq!(target(false, false, 0, false, false, false), Size::Nub);
+        assert_eq!(target(false, false, 1, false, false, false), Size::Hidden);
+        assert_eq!(target(false, false, 2, false, false, false), Size::Compact);
         // the clock gets out of a maximized window's way
-        assert_eq!(target(false, false, 2, false, true), Size::Nub);
-        assert_eq!(target(false, false, 1, false, true), Size::Hidden);
+        assert_eq!(target(false, false, 2, false, true, false), Size::Nub);
+        assert_eq!(target(false, false, 1, false, false, true), Size::Compact); // the stats show even with nothing at rest
+        assert_eq!(target(false, false, 1, false, true, true), Size::Hidden); // not on a maximized window's title bar
+        assert_eq!(target(false, false, 1, false, true, false), Size::Hidden);
     }
 
     #[test]

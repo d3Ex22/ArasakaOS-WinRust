@@ -291,6 +291,136 @@ fn upsert(list: &mut Vec<i18n::style::Theme>, t: i18n::style::Theme) {
     }
 }
 
+/// A style name on one line, at most 60 characters.
+pub(super) fn clean_name(s: &str) -> String {
+    let one: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    one.trim().chars().take(60).collect::<String>().trim_end().to_string()
+}
+
+/// `base`, or "base (2)", "base (3)"… when a saved style already has that name in any case.
+pub(super) fn unique_name(list: &[i18n::style::Theme], base: &str) -> String {
+    let taken = |n: &str| list.iter().any(|t| t.name.to_lowercase() == n.to_lowercase());
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base} ({i})")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+}
+
+/// Shows a refusal where the section's subtitle stands.
+fn say(r: Result<(), String>) {
+    if let Err(e) = r {
+        ERR.set(e);
+    }
+}
+
+/// Renames saved style `old`; Follow Windows keeps pointing at it.
+fn rename_style(old: &str, typed: &str) -> Result<(), String> {
+    use i18n::style as st;
+    let name = clean_name(typed);
+    if name.is_empty() {
+        return Err(t!("Имя не может быть пустым", "The name cannot be empty", ja: "名前は空にできません", pt: "O nome não pode ficar vazio", zh: "名称不能为空", fr: "Le nom ne peut pas être vide", tw: "名稱不可為空白").to_string());
+    }
+    let mut list = st::themes().map_err(|e| e.to_string())?;
+    let Some(k) = list.iter().position(|t| t.name == old) else {
+        return Err(t!("Этот вид больше не существует", "This look no longer exists", ja: "この外観はもうありません", pt: "Esta aparência não existe mais", zh: "此外观已不存在", fr: "Ce style n'existe plus", tw: "此外觀已不存在").to_string());
+    };
+    if name == old {
+        return Ok(());
+    }
+    if list.iter().enumerate().any(|(i, t)| i != k && t.name.to_lowercase() == name.to_lowercase()) {
+        return Err(t!("Такое имя уже есть", "That name is already used", ja: "その名前はすでに使われています", pt: "Esse nome já está em uso", zh: "该名称已被使用", fr: "Ce nom est déjà pris", tw: "此名稱已被使用").to_string());
+    }
+    list[k].name = name.clone();
+    st::save_themes(&list).map_err(|e| e.to_string())?;
+    let mut wn = st::windows_looks();
+    let before = wn.clone();
+    for slot in [&mut wn.light, &mut wn.dark] {
+        if *slot == old {
+            *slot = name.clone();
+        }
+    }
+    if wn != before {
+        st::set_windows_looks(&wn).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Adds the style a share code carries, under a name no other style has.
+fn import_code(code: &str) -> Result<(), String> {
+    use i18n::style as st;
+    let Some(mut th) = st::Theme::from_share_code(code) else {
+        return Err(t!("Это не код вида WinRust", "This is not a WinRust look code", ja: "WinRust の外観コードではありません", pt: "Este não é um código de aparência do WinRust", zh: "这不是 WinRust 外观代码", fr: "Ce n'est pas un code de style WinRust", tw: "這不是 WinRust 外觀代碼").to_string());
+    };
+    let mut list = st::themes().map_err(|e| e.to_string())?;
+    let name = clean_name(&th.name);
+    let base = if name.is_empty() { t!("Импортированный вид", "Imported look", ja: "インポートした外観", pt: "Aparência importada", zh: "导入的外观", fr: "Style importé", tw: "匯入的外觀").to_string() } else { name };
+    th.name = unique_name(&list, &base);
+    list.push(th);
+    st::save_themes(&list).map_err(|e| e.to_string())
+}
+
+/// A file to save the styles to (`save`) or to read them from, the usual dialog; None when cancelled.
+unsafe fn ask_file(save: bool) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    let mut buf = [0u16; windows_sys::Win32::Foundation::MAX_PATH as usize];
+    let name = wide(if save { "WinRust looks.txt" } else { "" });
+    buf[..name.len()].copy_from_slice(&name);
+    // the filter needs its second 0: `wide` appends one, the text itself carries the first
+    let filter = wide("Text (*.txt)\0*.txt\0All files (*.*)\0*.*\0");
+    let defext = wide("txt");
+    let mut ofn: OPENFILENAMEW = zeroed();
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = WIN.get();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    if save {
+        ofn.lpstrDefExt = defext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT;
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    }
+    (if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } != 0).then(|| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&buf[..end])
+    })
+}
+
+/// Writes every saved style to one text file, the lines themes.txt carries, so the set travels between machines.
+unsafe fn export_styles() -> Result<(), String> {
+    let list = i18n::style::themes().map_err(|e| e.to_string())?;
+    if list.is_empty() {
+        return Err(t!("Пока нечего экспортировать — сохраните вид", "Nothing to export yet — save a look first", ja: "まだ書き出すものがありません — 外観を保存してください", pt: "Nada para exportar ainda — salve uma aparência primeiro", zh: "暂无可导出的内容——请先保存外观", fr: "Rien à exporter pour l'instant : enregistrez d'abord un style", tw: "尚無可匯出的內容——請先儲存外觀").to_string());
+    }
+    let Some(path) = ask_file(true) else { return Ok(()) };
+    std::fs::write(&path, i18n::style::themes_text(&list)).map_err(|e| format!("{}{e}", fr(t!("Не удалось записать файл: ", "Could not write the file: "), "Écriture du fichier impossible : ")))
+}
+
+/// Adds the styles a text file carries: a name already taken comes in as "Name (2)", a style the set holds word for
+/// word stays out.
+unsafe fn import_styles() -> Result<(), String> {
+    let Some(path) = ask_file(false) else { return Ok(()) };
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}{e}", fr(t!("Не удалось прочитать файл: ", "Could not read the file: "), "Lecture du fichier impossible : ")))?;
+    // UTF-8, or the UTF-16 a Notepad "Unicode" save leaves
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>())
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut list = i18n::style::themes().map_err(|e| e.to_string())?;
+    let before = list.len();
+    for t in i18n::style::themes_from_text(&text) {
+        if !list.contains(&t) {
+            let name = unique_name(&list, &t.name);
+            list.push(i18n::style::Theme { name, ..t });
+        }
+    }
+    if list.len() == before {
+        return Err(t!("В файле нет новых видов", "No new looks in the file", ja: "ファイルに新しい外観はありません", pt: "Nenhuma aparência nova no arquivo", zh: "文件中没有新外观", fr: "Aucun nouveau style dans le fichier", tw: "檔案中沒有新外觀").to_string());
+    }
+    i18n::style::save_themes(&list).map_err(|e| e.to_string())
+}
+
 /// The colour rows of one look.txt key: swatches, the hex field, a reset when set, and the wheel when unfolded.
 /// `on`: the surface its text is graded on, and what the colour is for.
 fn color_rows(key: String, label: &str, cur: u32, set: bool, offer: &[u32], on: Option<(u32, &str)>, el: Option<Element>) -> Vec<Row> {
@@ -1091,6 +1221,20 @@ pub(super) fn theme_rows() -> Vec<Row> {
     });
     let button = keep.clone();
     v.push(Row::new(label, Kind::Action, move |_| keep()).btn(fr(t!("Сохранить", "Save"), "Enregistrer"), true, move || button()).field(shown, |s| NAME.set(s.to_string())));
+    // a style travels as a share code or as a file of styles
+    v.push(head(fr(t!("Переименовать и поделиться", "Rename and share"), "Renommer et partager")));
+    for th in &list {
+        let (old, code) = (th.name.clone(), th.share_code());
+        let copy = move || {
+            if !unsafe { crate::hist::set_text(WIN.get(), &code) } {
+                ERR.set(fr(t!("Буфер обмена занят", "The clipboard is busy"), "Le presse-papiers est occupé").to_string());
+            }
+        };
+        v.push(Row::new(th.name.clone(), Kind::Action, |_| {}).field(th.name.clone(), move |s| say(rename_style(&old, s))).btn(t!("Копировать код", "Copy code", ja: "コードをコピー", pt: "Copiar código", zh: "复制代码", fr: "Copier le code", tw: "複製代碼"), false, copy));
+    }
+    v.push(Row::new(t!("Вставить код вида", "Paste a look code", ja: "外観コードを貼り付け", pt: "Colar um código de aparência", zh: "粘贴外观代码", fr: "Coller un code de style", tw: "貼上外觀代碼"), Kind::Action, |_| {}).field(String::new(), |s| say(import_code(s))));
+    v.push(Row::new(fr(t!("Экспортировать стили в файл", "Export the styles to a file"), "Exporter les styles dans un fichier"), Kind::Action, |_| say(unsafe { export_styles() })).hint("›"));
+    v.push(Row::new(fr(t!("Импортировать стили из файла", "Import styles from a file"), "Importer des styles depuis un fichier"), Kind::Action, |_| say(unsafe { import_styles() })).hint("›"));
     if !list.is_empty() {
         v.push(head(fr(t!("Удалить стиль", "Delete a style"), "Supprimer un style")));
         for th in &list {

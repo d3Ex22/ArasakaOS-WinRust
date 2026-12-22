@@ -22,6 +22,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[path = "emoji_data.rs"]
 mod emoji_data;
 use emoji_data::EMOJIS;
+#[path = "emoji_tw.rs"]
+mod emoji_tw;
+use emoji_tw::{EMOJIS_TW, SYMBOLS_TW};
+
+fn labels_tw(sym_mode: bool) -> &'static [(&'static str, &'static str, &'static str)] {
+    if sym_mode { SYMBOLS_TW } else { EMOJIS_TW }
+}
 
 const W_DP: i32 = 340;
 const H_DP: i32 = 428;
@@ -177,13 +184,19 @@ fn push_mru(v: &mut Vec<&'static str>, ch: &'static str) {
 }
 
 fn filter_items(sym_mode: bool, cat: u8, query: &str, mru: &[&'static str]) -> Vec<&'static str> {
+    filter_localized(sym_mode, cat, query, mru, lang!() == winrust_common::Lang::ZhTw)
+}
+
+fn filter_localized(sym_mode: bool, cat: u8, query: &str, mru: &[&'static str], tw: bool) -> Vec<&'static str> {
     let q = query.trim().to_ascii_lowercase();
     let pool = if sym_mode { SYMBOLS } else { EMOJIS };
     if !q.is_empty() {
         return pool
             .iter()
-            .filter(|e| e.name.contains(&q) || e.kw.contains(&q))
-            .map(|e| e.ch)
+            .enumerate()
+            .filter(|(i, e)| e.name.contains(&q) || e.kw.contains(&q) ||
+                (tw && labels_tw(sym_mode).get(*i).is_some_and(|(_, name, kw)| name.contains(&q) || kw.contains(&q))))
+            .map(|(_, e)| e.ch)
             .collect();
     }
     if sym_mode {
@@ -281,6 +294,9 @@ unsafe fn pick_char(ch: &'static str) {
 }
 
 fn entry_name(sym_mode: bool, ch: &str) -> &'static str {
+    if lang!() == winrust_common::Lang::ZhTw {
+        return labels_tw(sym_mode).iter().find(|e| e.0 == ch).map(|e| e.1).unwrap_or("");
+    }
     let pool = if sym_mode { SYMBOLS } else { EMOJIS };
     pool.iter().find(|e| e.ch == ch).map(|e| e.name).unwrap_or("")
 }
@@ -289,127 +305,21 @@ fn current_items() -> Vec<&'static str> {
     QUERY.with_borrow(|q| MRU.with_borrow(|mru| filter_items(SYM_MODE.get(), CAT.get(), q, mru)))
 }
 
-
-struct ColorRenderer {
-    rt: windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
-    brush: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-    fmt_grid: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
-    fmt_tab: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
-    px_grid: i32,
-}
-
-impl ColorRenderer {
-    unsafe fn new(px_grid: i32, px_tab: i32) -> Option<Self> {
-        use windows::core::w;
-        use windows::Win32::Graphics::Direct2D::Common::{
-            D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
-        };
-        use windows::Win32::Graphics::Direct2D::{
-            D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-            D2D1_RENDER_TARGET_TYPE_DEFAULT, ID2D1Factory,
-        };
-        use windows::Win32::Graphics::DirectWrite::{
-            DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, IDWriteFactory,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_IGNORE,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let rt = factory.CreateDCRenderTarget(&props).ok()?;
-        let brush = rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
-            .ok()?;
-        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let make_fmt = |px: i32| -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextFormat> {
-            let f = dw
-                .CreateTextFormat(
-                    w!("Segoe UI Emoji"),
-                    None,
-                    DWRITE_FONT_WEIGHT_REGULAR,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    px as f32,
-                    w!(""),
-                )
-                .ok()?;
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            Some(f)
-        };
-        Some(Self {
-            rt,
-            brush,
-            fmt_grid: make_fmt(px_grid)?,
-            fmt_tab: make_fmt(px_tab)?,
-            px_grid,
-        })
-    }
-}
-
-thread_local! {
-    static D2D: RefCell<Option<ColorRenderer>> = const { RefCell::new(None) };
-}
-
 unsafe fn draw_color_emojis(mem: HDC, rc: &RECT, draws: &[(&str, RECT, bool, u32)]) -> bool {
-    use windows::Win32::Foundation::RECT as WRECT;
-    use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-    use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-    use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
-    use windows::Win32::Graphics::Gdi::HDC as WHDC;
-
-    if draws.is_empty() {
-        return true;
-    }
     let px_grid = sc(20);
     let px_tab = sc(14);
-    D2D.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|c| c.px_grid != px_grid) {
-            *slot = ColorRenderer::new(px_grid, px_tab);
-        }
-        let Some(cr) = slot.as_ref() else { return false };
-        let wrc = WRECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
-        if cr.rt.BindDC(WHDC(mem as _), &wrc).is_err() {
-            return false;
-        }
-        cr.rt.BeginDraw();
-        for &(ch, r, is_tab, col) in draws {
-            let color = D2D1_COLOR_F {
-                r: (col & 0xFF) as f32 / 255.0,
-                g: ((col >> 8) & 0xFF) as f32 / 255.0,
-                b: ((col >> 16) & 0xFF) as f32 / 255.0,
-                a: 1.0,
-            };
-            cr.brush.SetColor(&color);
-            let utf16: Vec<u16> = ch.encode_utf16().collect();
-            let fmt = if is_tab { &cr.fmt_tab } else { &cr.fmt_grid };
-            let dr = D2D_RECT_F {
-                left: r.left as f32,
-                top: r.top as f32,
-                right: r.right as f32,
-                bottom: r.bottom as f32,
-            };
-            cr.rt.DrawText(
-                &utf16,
-                fmt,
-                &dr,
-                &cr.brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        cr.rt.EndDraw(None, None).is_ok()
-    })
+    let batch: Vec<(&str, RECT, i32, u32)> = draws
+        .iter()
+        .map(|&(ch, r, is_tab, col)| (ch, r, if is_tab { px_tab } else { px_grid }, col))
+        .collect();
+    winrust_common::dwrite::draw_text_batch(
+        mem,
+        *rc,
+        "Segoe UI Emoji",
+        400,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        &batch,
+    )
 }
 
 unsafe fn paint(hw: HWND) {
@@ -485,9 +395,9 @@ unsafe fn paint(hw: HWND) {
             let icon_r = RECT { left: r.left + sc(14), top: r.top, right: r.left + sc(34), bottom: r.bottom - sc(2) };
             let txt_r = RECT { left: r.left + sc(36), top: r.top, right: r.right - sc(8), bottom: r.bottom - sc(2) };
             color_draws.push(("😊", icon_r, true, col));
-            text(mem, "Emoji", txt_r, col, DT_LEFT);
+            text(mem, t!("Emoji", "Emoji", tw: "表情符號"), txt_r, col, DT_LEFT);
         } else {
-            text(mem, "Ω  Symbols", r, col, DT_CENTER);
+            text(mem, t!("Ω  Symbols", "Ω  Symbols", tw: "Ω  符號"), r, col, DT_CENTER);
         }
         if active {
             let pill = RECT { left: (r.left + r.right) / 2 - sc(10), top: r.bottom - sc(3), right: (r.left + r.right) / 2 + sc(10), bottom: r.bottom };
@@ -509,7 +419,7 @@ unsafe fn paint(hw: HWND) {
         let caret_top = sr.top + sc(6);
         let caret_bot = sr.bottom - sc(7);
         if q.is_empty() {
-            let ph = if sym_mode { "Search symbols" } else { "Search emoji" };
+            let ph = if sym_mode { t!("Search symbols", "Search symbols", tw: "搜尋符號") } else { t!("Search emoji", "Search emoji", tw: "搜尋表情符號") };
             text(mem, ph, txt_r, p.dim, DT_LEFT);
             fill(mem, RECT { left: txt_r.left, top: caret_top, right: txt_r.left + sc(1).max(1), bottom: caret_bot }, p.text, 0);
         } else {
@@ -538,7 +448,7 @@ unsafe fn paint(hw: HWND) {
 
     if !sym_mode && query_empty && cat != 0 {
         SelectObject(mem, f_sec as _);
-        text(mem, "Most recently used", RECT { left: pad_x + sc(4), top: y, right: w - pad_x, bottom: y + sc(18) }, p.dim, DT_LEFT);
+        text(mem, t!("Most recently used", "Most recently used", tw: "最近使用"), RECT { left: pad_x + sc(4), top: y, right: w - pad_x, bottom: y + sc(18) }, p.dim, DT_LEFT);
         y += sc(20);
         MRU.with_borrow(|mru| {
             for (i, ch) in mru.iter().take(COLS).enumerate() {
@@ -555,11 +465,12 @@ unsafe fn paint(hw: HWND) {
     }
 
     let sec_title = if !query_empty {
-        "Search results"
+        t!("Search results", "Search results", tw: "搜尋結果")
     } else if sym_mode {
-        "General punctuation & symbols"
+        t!("General punctuation & symbols", "General punctuation & symbols", tw: "常用標點與符號")
     } else {
-        CATS[cat as usize].1
+        let category = CATS[cat as usize].1;
+        winrust_common::tables::extra(category, category)
     };
     SelectObject(mem, f_sec as _);
     text(mem, sec_title, RECT { left: pad_x + sc(4), top: y, right: w - pad_x, bottom: y + sc(18) }, p.dim, DT_LEFT);
@@ -572,7 +483,7 @@ unsafe fn paint(hw: HWND) {
     SelectObject(mem, if sym_mode { f_sym } else { f_emoji } as _);
     if items.is_empty() {
         SelectObject(mem, f_ui as _);
-        text(mem, "No results", RECT { left: pad_x, top: y + sc(16), right: w - pad_x, bottom: y + sc(44) }, p.dim, DT_CENTER);
+        text(mem, t!("No results", "No results", tw: "找不到符合的項目"), RECT { left: pad_x, top: y + sc(16), right: w - pad_x, bottom: y + sc(44) }, p.dim, DT_CENTER);
     } else {
         for (slot, ch) in items.iter().skip(start_idx).take(max_rows * COLS).enumerate() {
             let idx = start_idx + slot;
@@ -725,6 +636,31 @@ unsafe extern "system" fn wnd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 InvalidateRect(hw, null(), 0);
             }
             0
+        }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(hw);
+            DefWindowProcW(hw, msg, wp, lp)
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(steps) = winrust_common::touch::vertical_pan_steps(hw, lp, crate::sc(28).max(1)) {
+                if steps != 0 {
+                    let total_rows = current_items().len().div_ceil(COLS);
+                    let vis = VISIBLE_ROWS.get();
+                    let cur = SCROLL.get();
+                    let next = if steps < 0 {
+                        cur.saturating_sub(steps.unsigned_abs() as usize)
+                    } else {
+                        (cur + steps as usize).min(total_rows.saturating_sub(vis))
+                    };
+                    if next != cur {
+                        SCROLL.set(next);
+                        InvalidateRect(hw, null(), 0);
+                    }
+                }
+                0
+            } else {
+                DefWindowProcW(hw, msg, wp, lp)
+            }
         }
         WM_KEYDOWN => {
             let items = current_items();
@@ -883,6 +819,21 @@ mod tests {
         assert_eq!(r, vec!["🦀"]);
         assert_eq!(filter_items(false, 0, "", &mru), vec!["🔥", "👍"]);
         assert!(filter_items(true, 0, "arrow", &mru).contains(&"→"));
+    }
+
+    #[test]
+    fn traditional_chinese_labels_match_and_keep_english_search() {
+        for (items, labels) in [(EMOJIS, EMOJIS_TW), (SYMBOLS, SYMBOLS_TW)] {
+            assert_eq!(items.len(), labels.len());
+            for (item, label) in items.iter().zip(labels) {
+                assert_eq!(item.ch, label.0);
+                assert!(!label.1.is_empty());
+            }
+        }
+        assert!(filter_localized(false, 0, "螃蟹", &[], true).contains(&"🦀"));
+        assert!(filter_localized(false, 0, "crab", &[], true).contains(&"🦀"));
+        assert!(filter_localized(false, 0, "螃蟹", &[], false).is_empty());
+        assert!(filter_localized(true, 0, "箭頭", &[], true).contains(&"→"));
     }
 
     #[test]

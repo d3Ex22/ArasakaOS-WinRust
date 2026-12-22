@@ -3,8 +3,8 @@
 //! manager: a painted header (bin icon, title, summary, search box, pill buttons) over a list whose rows are drawn by hand.
 #![allow(unsafe_op_in_unsafe_fn)] // Win32 calls throughout, as in main.rs
 use super::{icon_of, menu, name_key, put, size_text, sort_by, ui, w, warn, SORT_ASC, SORT_COL};
-use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed}};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT}, Shell::*, WindowsAndMessaging::*}};
 use ui::dp;
 use winrust_common::{caption, style::{mix, WHITE}, t, tf};
 
@@ -19,10 +19,19 @@ const BTNS: [usize; 4] = [RESTORE, DELETE, RESTORE_ALL, EMPTY];
 
 const EDIT_ID: usize = 200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_BIN_LOADED: u32 = WM_APP + 50; // loader worker -> UI: wp = generation, lp = Box<Vec<Item>>
+const TIMER_LOAD: usize = 1;
+
+// how far the background scan of `list()` is: the header shows it while the window is still responsive
+static PHASE: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 looking at the bin folders, 2 reading the $I files
+static READ: AtomicUsize = AtomicUsize::new(0); // $I files taken up so far
+static TOTAL: AtomicUsize = AtomicUsize::new(0); // $I files to read
 
 thread_local! {
     static ALL: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) }; // the whole bin, in the current order
     static ITEMS: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) }; // what the search leaves: the list's rows
+    static GEN: Cell<u64> = const { Cell::new(0) }; // reload counter: a scan older than the last reload is dropped
+    static LOADING: Cell<bool> = const { Cell::new(false) }; // a scan is under way: show progress, grey the buttons
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static EDIT: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static EDIT_BRUSH: Cell<isize> = const { Cell::new(0) };
@@ -33,7 +42,7 @@ thread_local! {
 }
 
 /// The SID of the user this runs as: each user's bin is a folder named after it (an elevated window must not show others').
-fn user_sid() -> Option<String> {
+pub(super) fn user_sid() -> Option<String> {
     use windows_sys::Win32::{Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
     unsafe {
         let mut tok = ptr::null_mut();
@@ -51,13 +60,39 @@ fn user_sid() -> Option<String> {
     }
 }
 
+/// One item found by a directory listing, before its `$I` file is read.
+struct Found { info: PathBuf, data: PathBuf, dir: bool }
+
 fn item_from_info(info: &Path, data: &Path, only: Option<&[PathBuf]>) -> Option<Item> {
     let m = fs::symlink_metadata(data).ok()?; // a $I left without its file
-    let (size, deleted, orig) = fs::read(info).ok().as_deref().and_then(winrust_common::recycle::parse_info)?;
+    item_from_found(&Found { info: info.to_path_buf(), data: data.to_path_buf(), dir: m.is_dir() }, only, false)
+}
+
+/// Reads a `$I` file with one open and one read into a stack buffer. `fs::read` asks for the size and grows a buffer,
+/// which on 27k tiny files is a second call and an allocation each; longer ones (very long original paths) fall back.
+fn read_info(p: &Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE { return None; }
+    let mut buf = [0u8; 2048];
+    let mut got = 0u32;
+    let ok = unsafe { ReadFile(h, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, ptr::null_mut()) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 { return None; }
+    let n = got as usize;
+    if n < buf.len() { return Some(buf[..n].to_vec()); }
+    fs::read(p).ok()
+}
+
+fn item_from_found(f: &Found, only: Option<&[PathBuf]>, progress: bool) -> Option<Item> {
+    if progress { READ.fetch_add(1, Relaxed); }
+    let (size, deleted, orig) = winrust_common::recycle::parse_info(&read_info(&f.info)?)?;
     if let Some(only) = only {
         if !only.iter().any(|p| crate::pins::same_path(p, Path::new(&orig))) { return None; }
     }
-    Some(Item { info: info.to_path_buf(), data: data.to_path_buf(), orig: orig.into(), size, deleted, dir: m.is_dir(), icon: -1 })
+    Some(Item { info: f.info.clone(), data: f.data.clone(), orig: orig.into(), size, deleted, dir: f.dir, icon: -1 })
 }
 
 /// Rebuilds a bin item from its `$R...` data path (and the adjacent `$I...` metadata file).
@@ -68,14 +103,54 @@ pub fn item_for_data(data: &Path) -> Option<Item> {
     item_from_info(&info, data, None)
 }
 
-/// Everything in the user's bin.
+/// One bin folder from a single listing: every `$I` with the `$R` next to it. Whether the `$R` exists and is a folder
+/// comes from that same listing (the entry's cached attributes), so no per-item open is needed.
+fn collect_root(root: &str, sid: &str) -> Vec<Found> {
+    let dir = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
+    let Ok(rd) = fs::read_dir(&dir) else { return vec![] };
+    let (mut infos, mut datas) = (vec![], HashMap::new());
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix("$R") {
+            let is_dir = e.metadata().is_ok_and(|m| m.is_dir());
+            datas.insert(rest.to_lowercase(), (e.path(), is_dir));
+        } else if let Some(rest) = name.strip_prefix("$I") {
+            infos.push((rest.to_lowercase(), e.path()));
+        }
+    }
+    infos.into_iter().filter_map(|(k, info)| datas.remove(&k).map(|(data, dir)| Found { info, data, dir })).collect()
+}
+
+/// Reads and parses the `$I` files on a thread pool: each one is a file open, and a full bin has tens of thousands.
+fn read_items(found: Vec<Found>, only: Option<&[PathBuf]>, progress: bool) -> Vec<Item> {
+    if found.is_empty() { return vec![]; }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let chunk = found.len().div_ceil(workers);
+    let parts: Vec<Vec<Item>> = std::thread::scope(|s| {
+        let hs: Vec<_> = found.chunks(chunk).map(|part| s.spawn(move || part.iter().filter_map(|f| item_from_found(f, only, progress)).collect::<Vec<Item>>())).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    parts.into_iter().flatten().collect()
+}
+
+/// Everything in the user's bin. The drives are looked at at once and the `$I` files are read in parallel; `PHASE`,
+/// `READ` and `TOTAL` let the window paint how far it is.
 pub fn list() -> Vec<Item> {
     if winrust_common::bench::on() { return super::bench::bin_items(); }
     let Some(sid) = user_sid() else { return vec![] };
-    let mut v = vec![];
-    for root in winrust_common::recycle::drives() {
-        v.extend(list_root(&root, &sid, None));
-    }
+    PHASE.store(1, Relaxed);
+    READ.store(0, Relaxed);
+    TOTAL.store(0, Relaxed);
+    let roots = winrust_common::recycle::drives();
+    let found: Vec<Found> = std::thread::scope(|s| {
+        let sid: &str = &sid;
+        let hs: Vec<_> = roots.iter().map(|root| s.spawn(move || collect_root(root, sid))).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    TOTAL.store(found.len(), Relaxed);
+    PHASE.store(2, Relaxed);
+    let v = read_items(found, None, true);
+    PHASE.store(0, Relaxed);
     v
 }
 
@@ -90,19 +165,6 @@ fn drive_root(p: &Path) -> Option<String> {
     }
 }
 
-fn list_root(root: &str, sid: &str, only: Option<&[PathBuf]>) -> Vec<Item> {
-    let dir = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
-    let Ok(rd) = fs::read_dir(&dir) else { return vec![] };
-    let mut v = vec![];
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("$I") else { continue };
-        let data = dir.join(format!("$R{rest}"));
-        if let Some(it) = item_from_info(&e.path(), &data, only) { v.push(it); }
-    }
-    v
-}
-
 /// Bin items whose original paths are in `paths`, scanning only the volumes those paths live on.
 pub fn list_for(paths: &[PathBuf]) -> Vec<Item> {
     let Some(sid) = user_sid() else { return vec![] };
@@ -110,7 +172,8 @@ pub fn list_for(paths: &[PathBuf]) -> Vec<Item> {
     for root in paths.iter().filter_map(|p| drive_root(p)) {
         if !roots.iter().any(|r| crate::pins::same_path(Path::new(r), Path::new(&root))) { roots.push(root); }
     }
-    roots.iter().flat_map(|root| list_root(root, &sid, Some(paths))).collect()
+    let found: Vec<Found> = roots.iter().flat_map(|root| collect_root(root, &sid)).collect();
+    read_items(found, Some(paths), false)
 }
 
 /// Where a restored item goes: its old place, or "name (2).ext", "name (3).ext"... when something is there now.
@@ -254,6 +317,7 @@ fn glyph(id: usize) -> &'static str {
 fn count() -> usize { ITEMS.with_borrow(|v| v.len()) }
 
 fn enabled(id: usize) -> bool {
+    if LOADING.get() { return false; }
     match id { RESTORE | DELETE => !selected().is_empty(), _ => count() > 0 }
 }
 
@@ -289,8 +353,20 @@ unsafe fn search_rect(h: HWND) -> RECT {
     rc((right - dp(d.find_w[0])).max(dp(d.find_w[1])), top + dp(d.find_row[0]), right, top + dp(d.find_row[1]))
 }
 
+/// "Scanning the Recycle Bin…" while the folders are listed, then "Loading 12,400 / 27,259 (45%)".
+fn progress_text() -> String {
+    let (done, total) = (READ.load(Relaxed), TOTAL.load(Relaxed));
+    if PHASE.load(Relaxed) == 2 && total > 0 {
+        let (n, pct) = (done.min(total), done.min(total) * 100 / total);
+        tf!("Загрузка {} из {} ({}%)", "Loading {} of {} ({}%)", ja: "読み込み中 {} / {} ({}%)", pt: "Carregando {} de {} ({}%)", zh: "正在加载 {} / {}（{}%）", es: "Cargando {} de {} ({}%)", de: "Lade {} von {} ({}%)", fr: "Chargement de {} sur {} ({}%)", tr: "{} / {} yükleniyor (%{})", tw: "正在載入 {} / {}（{}%）", cs: "Načítání {} z {} ({}%)", ko: "{} / {} 불러오는 중 ({}%)", n, total, pct)
+    } else {
+        t!("Сканирование корзины…", "Scanning the Recycle Bin…", ja: "ごみ箱をスキャンしています…", pt: "Verificando a Lixeira…", zh: "正在扫描回收站…", es: "Analizando la Papelera de reciclaje…", de: "Papierkorb wird durchsucht…", fr: "Analyse de la Corbeille…", tr: "Geri Dönüşüm Kutusu taranıyor…", tw: "正在掃描資源回收筒…", cs: "Prohledávání koše…", ko: "휴지통을 살펴보는 중…").to_string()
+    }
+}
+
 /// "5 275 items · 12.4 GB", or that the bin is empty.
 fn summary() -> String {
+    if LOADING.get() { return progress_text(); }
     ALL.with_borrow(|v| {
         if v.is_empty() { return t!("Пусто", "Empty", ja: "空です", pt: "Vazia", zh: "空", es: "Vaciar", de: "Leer", fr: "Vider", tr: "Boşalt", tw: "空").to_string(); }
         let shown = ITEMS.with_borrow(|s| s.len());
@@ -331,13 +407,25 @@ unsafe fn paint(h: HWND, printed: HDC) {
     ui::text(dc, title(), rc(tx, bar + dp(d.head_title[0]), cr.right, bar + dp(d.head_title[1])), pal.text, DT_LEFT);
     SelectObject(dc, f_small as _);
     ui::text(dc, &summary(), rc(tx, bar + dp(d.head_sum[0]), cr.right, bar + dp(d.head_sum[1])), pal.dim, DT_LEFT);
+    // a thin bar along the header while the bin is being scanned, so a full bin shows how far it is
+    if LOADING.get() {
+        let y = bar + dp(d.btn_row[1] + d.glow_small);
+        let track = rc(dp(d.page_x), y, cr.right - dp(d.page_x), y + dp(d.btn_gap / 2.0));
+        ui::fill(dc, track, mix(pal.bg, pal.text, d.btn_rest), dp(d.glow_small));
+        let total = TOTAL.load(Relaxed);
+        if total > 0 {
+            let done = READ.load(Relaxed).min(total);
+            let w = (track.right - track.left) as i64 * done as i64 / total as i64;
+            if w > 0 { ui::fill(dc, rc(track.left, track.top, track.left + w as i32, track.bottom), pal.accent, dp(d.glow_small)); }
+        }
+    }
     // the search pill around the edit box: an accent ring while it has the focus
     let sr = search_rect(h);
     if GetFocus() == EDIT.get() { ui::fill(dc, sr, pal.accent, dp(d.glow)); }
     ui::fill(dc, rc(sr.left + 2, sr.top + 2, sr.right - 2, sr.bottom - 2), ui::pill(), dp(d.glow));
     SelectObject(dc, f_glyph as _);
     ui::text(dc, "\u{E721}", rc(sr.left + dp(d.find_glyph[0]), sr.top, sr.left + dp(d.find_glyph[1]), sr.bottom), pal.dim, DT_LEFT);
-    // pill buttons: restore in the accent colour, emptying in red, the rest plain; greyed when they have nothing to act on
+    // pill buttons: restore in the accent colour, the rest plain; greyed when they have nothing to act on
     for (id, r) in buttons(h) {
         let (en, hot) = (enabled(id), HOT.get() == id);
         let (bg, fg) = match id {
@@ -373,7 +461,14 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
-            if ui::end_rows(list, dc, cr) == 0 {
+            ui::clear_below_rows(list, dc, cr, count() as isize);
+            if count() == 0 && LOADING.get() {
+                let mid = cr.bottom / 3;
+                SetBkMode(dc, TRANSPARENT as i32);
+                let of = SelectObject(dc, f_body as _);
+                ui::text(dc, &progress_text(), rc(0, mid, cr.right, mid + dp(d.empty_msg[1] - d.empty_msg[0])), pal.dim, DT_CENTER);
+                SelectObject(dc, of);
+            } else if count() == 0 {
                 let big = ui::font(d.empty_glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT;
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
@@ -502,14 +597,36 @@ unsafe fn create(h: HWND) {
     reload(h);
 }
 
-/// Reads the bin again and shows it in the current order.
+/// Reads the bin again on a worker thread and shows it in the current order. The window is up at once and stays
+/// responsive; the header shows the scan's progress. A result that arrives after a newer reload is dropped.
 unsafe fn reload(h: HWND) {
-    let mut all = list();
-    sort(&mut all, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-    ALL.set(all);
-    let old = BIG_ICON.replace(0); // full / empty may have changed
+    let era = GEN.get().wrapping_add(1);
+    GEN.set(era);
+    LOADING.set(true);
+    READ.store(0, Relaxed);
+    TOTAL.store(0, Relaxed);
+    PHASE.store(1, Relaxed);
+    SetTimer(h, TIMER_LOAD, 100, None);
+    invalidate_header(h);
+    let hw = h as usize;
+    std::thread::spawn(move || {
+        let items = list();
+        let p = Box::into_raw(Box::new(items));
+        if PostMessageW(hw as HWND, WM_BIN_LOADED, era as usize, p as isize) == 0 { drop(Box::from_raw(p)); }
+    });
+}
+
+unsafe fn invalidate_header(h: HWND) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let head = rc(0, 0, cr.right, caption::content(h).top + dp(ui::dims().head));
+    InvalidateRect(h, &head, 0);
+}
+
+/// The bin's own icon is full or empty: throw the cached one away when that may have changed.
+unsafe fn drop_big_icon() {
+    let old = BIG_ICON.replace(0);
     if old != 0 { DestroyIcon(old as HICON); }
-    apply(h);
 }
 
 /// Shows what the search leaves of the bin, in the current order.
@@ -563,10 +680,25 @@ fn ask(h: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(h, w(text).as_ptr(), w(title()).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
 }
 
-/// Runs `op` on the items at `idx`; the ones that failed are named in one message.
+/// Runs `op` on the items at `idx`; the ones that failed are named in one message. The ones that succeeded leave the
+/// list right here: rescanning the bin after restoring one item of a full one would read every `$I` file again.
 unsafe fn each(h: HWND, idx: &[usize], op: impl Fn(&Item) -> io::Result<()>) {
-    let failed: Vec<String> = ITEMS.with_borrow(|v| idx.iter().filter_map(|&i| v.get(i)).filter_map(|it| op(it).err().map(|e| format!("{}: {e}", it.orig.display()))).collect());
-    reload(h);
+    let (done, failed): (HashSet<PathBuf>, Vec<String>) = ITEMS.with_borrow(|v| {
+        let (mut done, mut failed) = (HashSet::new(), vec![]);
+        for &i in idx {
+            let Some(it) = v.get(i) else { continue };
+            match op(it) {
+                Ok(()) => { done.insert(it.info.clone()); }
+                Err(e) => failed.push(format!("{}: {e}", it.orig.display())),
+            }
+        }
+        (done, failed)
+    });
+    if !done.is_empty() {
+        ALL.with_borrow_mut(|v| v.retain(|it| !done.contains(&it.info)));
+        drop_big_icon(); // full / empty may have changed
+        apply(h);
+    }
     if !failed.is_empty() { warn(h, &failed.join("\n")); }
 }
 
@@ -588,8 +720,13 @@ unsafe fn command(h: HWND, id: usize) {
         EMPTY => {
             let all: Vec<usize> = (0..ALL.with_borrow(|v| v.len())).collect(); // the whole bin, whatever the search shows
             if !all.is_empty() && ask(h, &tf!("Очистить корзину ({})? Это нельзя отменить.", "Empty the Recycle Bin ({} item(s))? This cannot be undone.", ja: "ごみ箱を空にしますか ({} 個)? 元に戻せません。", pt: "Esvaziar a Lixeira ({} item(ns))? Isso não pode ser desfeito.", zh: "清空回收站（{} 个项目）？此操作无法撤消。", es: "¿Vaciar la Papelera de reciclaje ({} elemento(s))? No se puede deshacer.", de: "Papierkorb leeren ({} Elemente)? Das kann nicht rückgängig gemacht werden.", fr: "Vider la Corbeille ({} élément(s)) ? Cette action est irréversible.", tr: "Geri Dönüşüm Kutusu boşaltılsın mı ({} öğe)? Bu işlem geri alınamaz.", tw: "確定要清理資源回收筒（{} 個項目）嗎？此動作無法復原。", all.len())) {
-                SHEmptyRecycleBinW(h, ptr::null(), SHERB_NOCONFIRMATION);
-                reload(h);
+                if SHEmptyRecycleBinW(h, ptr::null(), SHERB_NOCONFIRMATION) >= 0 {
+                    ALL.with_borrow_mut(|v| v.clear());
+                    drop_big_icon();
+                    apply(h);
+                } else {
+                    reload(h); // the shell could not empty it: show what is really there
+                }
             }
         }
         _ => {}
@@ -617,7 +754,7 @@ unsafe fn hit(h: HWND, lp: LPARAM) -> usize {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(r) = caption::message(h, m, wp, lp) { return r; }
-    let style_changed = m == winrust_common::style::msg();
+    let style_changed = m == winrust_common::style::msg() || (m == WM_SETTINGCHANGE && wp == SPI_SETNONCLIENTMETRICS as usize);
     let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
         && winrust_common::style::refresh_windows_look();
     if style_changed || windows_changed {
@@ -632,6 +769,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
     match m {
         WM_CREATE => { create(h); 0 }
+        WM_BIN_LOADED => {
+            let mut all = *Box::from_raw(lp as *mut Vec<Item>);
+            if wp as u64 == GEN.get() {
+                sort(&mut all, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+                ALL.set(all);
+                LOADING.set(false);
+                KillTimer(h, TIMER_LOAD);
+                drop_big_icon(); // full / empty may have changed
+                apply(h);
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_LOAD => {
+            if LOADING.get() { invalidate_header(h); } else { KillTimer(h, TIMER_LOAD); }
+            0
+        }
         WM_COMMAND if wp & 0xFFFF == EDIT_ID => {
             match (wp >> 16) as u32 {
                 EN_CHANGE => {
@@ -700,18 +853,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     apply(h);
                     InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 0);
                 }
-                LVN_KEYDOWN => match (*(lp as *const NMLVKEYDOWN)).wVKey {
-                    0x2E => command(h, DELETE),
-                    0x0D => command(h, RESTORE),
-                    0x74 => reload(h), // F5
-                    0x46 if GetKeyState(VK_CONTROL as i32) < 0 => { SetFocus(EDIT.get()); }
-                    0x41 if GetKeyState(VK_CONTROL as i32) < 0 => {
-                        let mut all: LVITEMW = std::mem::zeroed();
-                        (all.stateMask, all.state) = (LVIS_SELECTED, LVIS_SELECTED);
-                        put(list, LVM_SETITEMSTATE, usize::MAX, &all as *const _ as isize);
+                LVN_KEYDOWN => {
+                    use winrust_common::shortcuts::{current_mods, get, Action};
+                    let vk = (*(lp as *const NMLVKEYDOWN)).wVKey as u32;
+                    let mods = current_mods();
+                    if get(Action::ExplorerRefresh).matches(mods, vk) {
+                        reload(h);
+                    } else if get(Action::ExplorerSearch).matches(mods, vk) {
+                        SetFocus(EDIT.get());
+                    } else {
+                        match vk {
+                            0x2E => command(h, DELETE),
+                            0x0D => command(h, RESTORE),
+                            0x41 if mods == winrust_common::shortcuts::MOD_CONTROL => {
+                                let mut all: LVITEMW = std::mem::zeroed();
+                                (all.stateMask, all.state) = (LVIS_SELECTED, LVIS_SELECTED);
+                                put(list, LVM_SETITEMSTATE, usize::MAX, &all as *const _ as isize);
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
-                },
+                }
                 NM_RCLICK if !selected().is_empty() => {
                     let pm = CreatePopupMenu();
                     menu::item(pm, RESTORE, "\u{E7A7}", label(RESTORE), false);

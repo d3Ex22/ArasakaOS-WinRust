@@ -13,18 +13,25 @@ pub(super) fn address_focus() {
     put(edit, EM_SETSEL, 0, -1);
 }
 
+/// Updates the address box's search cue text and width for the active search scope.
+pub(super) fn update_search_hint() {
+    let (edit, tab) = ST.with_borrow(|st| (st.edit, st.tab));
+    let hint = w(&search_hint(ui::search_scope(), &cur_dir()));
+    unsafe { SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize) }; // EM_SETCUEBANNER, shown while focused too
+    ui::place_edit(tab);
+    unsafe { InvalidateRect(tab, ptr::null(), 0) };
+}
+
 /// Address box in search mode: empty, a grey hint says what typing does (a "?" in front still works, for those used to it).
 pub(super) fn search_focus() {
     let edit = ST.with_borrow(|st| st.edit);
     ui::set_asking(true);
-    let hint = w(t!("Поиск файлов на всех дисках", "Search files on every drive", ja: "すべてのドライブのファイルを検索", pt: "Pesquisar arquivos em todas as unidades", zh: "在所有驱动器中搜索文件", es: "Buscar archivos en todas las unidades", fr: "Rechercher des fichiers sur tous les lecteurs"));
     unsafe {
         SetWindowTextW(edit, w("").as_ptr());
-        SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
         SetFocus(edit);
     }
     ui::set_asking(true); // SetFocus ran the focus handlers; the box is still taking a search
-    unsafe { InvalidateRect(ST.with_borrow(|st| st.tab), ptr::null(), 0) }; // the pill's magnifier
+    update_search_hint();
 }
 
 /// Ctrl+Backspace in an edit box (it arrives as WM_CHAR 0x7F): deletes back to the start of the previous word.

@@ -3,7 +3,7 @@
 //! native list themed dark with taller rows. Its metrics follow the window DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
-use std::{cell::Cell, collections::HashMap, path::Path};
+use std::{cell::{Cell, RefCell}, collections::HashMap, path::Path};
 use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
 
 // The colours and the face are the Arasaka shell's (src/arasaka.rs).
@@ -28,6 +28,9 @@ const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
 const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
+const NEW: i32 = 9; // the New button with its drop-down
+const SCOPE: i32 = 20; // search scope chip inside the address pill
+const SIDE: i32 = 16; // the details pane on / off
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
@@ -44,10 +47,32 @@ thread_local! {
 pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
 pub fn searching() -> bool { SEARCHING.with_borrow(|query| query.is_some()) }
 
-thread_local! { static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SEARCH_SCOPE: std::cell::Cell<crate::finding::SearchScope> = const { std::cell::Cell::new(crate::finding::SearchScope::Folder) };
+    static SCOPE_RECT: std::cell::Cell<RECT> = const { std::cell::Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+}
 /// The address box is taking a search (Ctrl+F, the magnifier button): what is typed is a query, not a path.
 pub fn set_asking(on: bool) { ASKING.set(on); }
 pub fn asking() -> bool { ASKING.get() }
+pub fn search_query() -> Option<String> { SEARCHING.with_borrow(|q| q.clone()) }
+pub(crate) fn search_scope() -> crate::finding::SearchScope { SEARCH_SCOPE.get() }
+pub(crate) fn set_search_scope(s: crate::finding::SearchScope) { SEARCH_SCOPE.set(s); }
+
+unsafe fn scope_chip_metrics(chrome: HWND, dir: &Path) -> Option<(String, i32)> {
+    if !(asking() || searching()) { return None; }
+    let label = crate::finding::scope_chip_label(search_scope(), dir);
+    let dc = GetDC(chrome);
+    if dc.is_null() { return None; }
+    let f = font(dims().label, FW_NORMAL, ui_face()) as HFONT;
+    let of = SelectObject(dc, f);
+    let mut tr = rc(0, 0, 0, 0);
+    DrawTextW(dc, w(&label).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    ReleaseDC(chrome, dc);
+    Some((label, (tr.right + sp(&[S6, S1])).min(sc(150))))
+}
 
 /// Folder of the path part `i` of the address pill.
 pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
@@ -68,6 +93,9 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
     }).collect()
 }
 
+#[derive(Clone, Copy)]
+struct TabDrag { from: usize, x0: i32, y0: i32, x: i32, moved: bool, slot: usize, outside: bool, target: HWND }
+
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // eased hover per element: (0..1, last update)
@@ -75,6 +103,13 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
+    static TIPWND: Cell<isize> = const { Cell::new(0) }; // the toolbar tooltip popup
+    static TIPTEXT: RefCell<String> = const { RefCell::new(String::new()) };
+    static TIPSIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // size of the tooltip popup's last text
+    static NEW_W: Cell<i32> = const { Cell::new(0) }; // width of the New button at this DPI and font
+    static TABDRAG: Cell<Option<TabDrag>> = const { Cell::new(None) }; // a tab pressed on the bar: dragging reorders it, dragging out opens a window
+    static REMOTE_HOVER: Cell<Option<usize>> = const { Cell::new(None) }; // slot shown while a tab dragged from another explorer window is over this one
+
 }
 
 pub fn init_scale() {
@@ -83,10 +118,23 @@ pub fn init_scale() {
 
 /// The window's DPI; the render bench keeps its fixed scale.
 pub fn set_dpi(dpi: u32) {
-    if dpi != 0 && winrust_common::bench::scale().is_none() { SCALE.set(dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32); }
+    if dpi != 0 && winrust_common::bench::scale().is_none() { SCALE.set(dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32); NEW_W.set(0); }
 }
 
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
+
+pub(crate) use winrust_common::theme::Tok::{Space1 as S1, Space2 as S2, Space3 as S3, Space4 as S4, Space5 as S5, Space6 as S6, Space7 as S7};
+
+/// A gap made of the theme's spacing steps, scaled.
+pub(crate) fn sp(steps: &[winrust_common::theme::Tok]) -> i32 {
+    let look = winrust_common::theme::of(winrust_common::theme::Element::Apps);
+    dp(steps.iter().map(|&t| look.get(t)).sum())
+}
+/// The gap between the navigation pane and the file list (and after the last column), in pixels.
+/// The gutter before Name and after Size, inside the scrollbar.
+pub(super) fn list_margin() -> i32 { sp(&[S7, S4]) }
+/// The window's DPI scale factor (1.0 at 96 DPI).
+pub(crate) fn scale() -> f32 { SCALE.get() }
 
 /// A size of the apps' scales (DIP) in pixels.
 pub fn dp(v: f32) -> i32 { (v * SCALE.get()).round() as i32 }
@@ -100,10 +148,14 @@ pub(crate) fn ease(t: f32) -> f32 { t * t * (3.0 - t * 2.0) }
 
 pub(crate) use winrust_common::style::mix;
 
-/// Eased 0..1 hover value of one element; keeps the painter running while it moves.
+/// Eased 0..1 hover value of one element; keeps the painter running while it moves. With Windows' animation effects
+/// off it is simply the target value (no frames scheduled).
 fn hv(key: i32, on: bool) -> f32 {
-    let t = now();
     let target = if on { 1.0 } else { 0.0 };
+    if !winrust_common::motion::enabled() {
+        return target;
+    }
+    let t = now();
     let v = HV.with_borrow_mut(|m| {
         let e = m.entry(key).or_insert((0.0, t));
         let dt = t.saturating_sub(e.1).min(50) as f32;
@@ -115,14 +167,28 @@ fn hv(key: i32, on: bool) -> f32 {
     ease(v)
 }
 
-/// 1.0 right after a click, easing to 0 over 320 ms.
+/// 1.0 right after a click, easing to 0 over 320 ms. No flash when Windows' animation effects are off.
 fn press_t(key: i32) -> f32 {
+    if !winrust_common::motion::enabled() {
+        return 0.0;
+    }
     let (k, t0) = PRESS.get();
     let t = now().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 { return 0.0; }
     BUSY.set(true);
     (1.0 - t) * (1.0 - t)
 }
+
+/// Starts a paint pass of another child window that shares the hover / press easing (details pane).
+pub(crate) fn frame_begin() { BUSY.set(false); }
+/// Ends such a pass: another frame while something still eases.
+pub(crate) fn frame_end(h: HWND) { unsafe { if BUSY.get() { SetTimer(h, 4, 16, None); } else { KillTimer(h, 4); } } }
+/// Flashes `key` like a toolbar button click (the press easing).
+pub(crate) fn press(key: i32) { PRESS.set((key, now())); }
+/// Eased hover (0..1) of an element of another child window sharing this easing.
+pub(crate) fn hover_amt(key: i32, on: bool) -> f32 { hv(key, on) }
+/// Press flash (1..0) of such an element.
+pub(crate) fn press_amt(key: i32) -> f32 { press_t(key) }
 
 pub fn font(px: f32, weight: u32, face: &str) -> isize {
     unsafe { CreateFontW(-dp(px), 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w(face).as_ptr()) as isize }
@@ -160,6 +226,7 @@ pub unsafe fn restyle(h: HWND) {
         }
         1
     }
+    NEW_W.set(0); // the New button is measured again with the new style's font
     let old_brush = BRUSH.replace(0);
     if old_brush != 0 { DeleteObject(old_brush as HGDIOBJ); }
     let (a, b) = FONTS.replace((0, 0)); // keep old fonts alive until the controls switch to their replacements
@@ -167,6 +234,7 @@ pub unsafe fn restyle(h: HWND) {
     if list.is_null() { EnumChildWindows(h, Some(each), 0); } // Recycle Bin owns its controls
     else {
         style_browser_list(list, edit);
+        measure_columns(list, false);
         if !glist.is_null() {
             style_browser_list(glist, edit);
             // a new style or DPI changes the row height (and the border's colour): re-fit the date group boxes
@@ -192,7 +260,56 @@ pub fn style_list(list: HWND) {
 pub fn style_browser_list(list: HWND, edit: HWND) {
     let (body, _) = list_fonts();
     style_list_with_font(list, body);
-    unsafe { SendMessageW(edit, WM_SETFONT, body as usize, 1); }
+    unsafe {
+        SendMessageW(edit, WM_SETFONT, body as usize, 1);
+        let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !hdr.is_null() { SetWindowSubclass(hdr, Some(hdr_sub), 2, 0); } // divider drags go through `resize_column`
+    }
+}
+
+/// The column dividers are dragged here, not by the header itself: the header's own drag draws a tracking line and
+/// sets the widths too, which ghosts on fast moves. The header's own hit test (HDM_HITTEST) says what is a divider,
+/// so no press on a divider, however close to it, falls through to the header; a drag moves the divider right of
+/// column `k` through `resize_column`; the right edge of the last column does not move, so the columns always fill
+/// the list.
+unsafe extern "system" fn hdr_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match m {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let mut ht: HDHITTESTINFO = std::mem::zeroed();
+            ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            SendMessageW(h, HDM_HITTEST, 0, &mut ht as *mut _ as isize);
+            if ht.flags & HHT_ONDIVIDER != 0 {
+                let list = GetParent(h);
+                let k = ht.iItem;
+                if m == WM_LBUTTONDOWN && (0..3).contains(&k) && columns_resizable(list) {
+                    let kleft: i32 = (0..k).map(|j| SendMessageW(list, LVM_GETCOLUMNWIDTH, j as usize, 0) as i32).sum();
+                    COLDIM.set(Some((k as usize, kleft)));
+                    SetCapture(h);
+                }
+                return 0; // a divider: the header itself must not start a drag
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some((k, kleft)) = COLDIM.get() {
+                resize_column(GetParent(h), k, (lp & 0xFFFF) as i16 as i32 - kleft);
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
+                return 0;
+            }
+        }
+        WM_LBUTTONUP => {
+            if COLDIM.replace(None).is_some() {
+                ReleaseCapture();
+                return 0;
+            }
+        }
+        WM_CAPTURECHANGED => { COLDIM.set(None); }
+        WM_SETCURSOR if COLDIM.get().is_some() => {
+            SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
+            return 1;
+        }
+        _ => {}
+    }
+    DefSubclassProc(h, m, wp, lp)
 }
 
 fn style_list_with_font(list: HWND, body: isize) {
@@ -210,6 +327,11 @@ fn style_list_with_font(list: HWND, body: isize) {
 
 /// A details row's height.
 pub(crate) fn row_h() -> i32 { dp(dims().row) }
+/// The bottom of the tabs' band in the chrome: a press above it is on the tabs.
+fn tab_band() -> i32 { let d = dims(); dp((d.tab_y + d.tab_h + d.tool_y) / 2.0) }
+
+/// A type size of the theme that the apps' sizes do not carry.
+pub(crate) fn type_px(t: winrust_common::theme::Tok) -> f32 { winrust_common::theme::of(winrust_common::theme::Element::Apps).get(t) }
 
 /// Details rows get `row_h` tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
 /// The thumbnail view instead gets icon cells sized by `thumb_spacing`, which always leaves room for two lines.
@@ -223,14 +345,16 @@ pub fn row_height(list: HWND, on: bool) {
 }
 
 /// Room per thumbnail across: the picture plus a margin, never narrower than a short name needs.
-fn thumb_cell_w() -> i32 { (thumb() + sc(24)).max(sc(88)) }
+fn thumb_cell_w() -> i32 { (thumb() + sp(&[S7])).max(sc(88)) }
 
 /// Thumbnail cells of the grouped icon view: thumb() px for the picture plus `GROUP_HEAD_PAD` blank pixels above it
 /// for the date heading, and room for two lines of the list's current font, at any DPI.
 /// Labels are built on demand by `thumb_label` and cut to two lines, so the list never draws a selected item's
 /// label over the row below.
 pub(crate) unsafe fn thumb_spacing(list: HWND) {
-    let cx = thumb_cell_w();
+    // the plain thumbnail grid gets a gap between its cells; labels keep their own wrap width
+    let grid = ST.with(|c| c.try_borrow().is_ok_and(|st| st.thumbs && st.main_list == list && st.glist != list));
+    let cx = thumb_cell_w() + if grid { sp(&[S5]) } else { 0 };
     let dc = GetDC(list);
     let old = SelectObject(dc, SendMessageW(list, WM_GETFONT, 0, 0) as HGDIOBJ);
     let mut tm: TEXTMETRICW = std::mem::zeroed();
@@ -248,7 +372,7 @@ pub(crate) unsafe fn thumb_spacing(list: HWND) {
     });
     // the grouped icon view's pictures carry extra top padding for its date heading rows
     let pad = if ST.with(|c| c.try_borrow().is_ok_and(|st| st.glist == list)) { sc(GROUP_HEAD_PAD) } else { 0 };
-    let cy = thumb() + pad + line_h * 2 + sc(6);
+    let cy = thumb() + pad + line_h * 2 + sp(&[S3]) + if grid { sp(&[S3]) } else { 0 };
     let want = ((cy as isize) << 16) | cx as isize;
     if put(list, LVM_GETITEMSPACING, 0, 0) != want { put(list, LVM_SETICONSPACING, 0, want); }
 }
@@ -347,6 +471,13 @@ pub(crate) fn stem_utf16_len(name: &str, is_dir: bool) -> usize {
     }
 }
 
+/// The name to rename `from` to: a shortcut's `.lnk` / `.url` / `.pif` is never shown by Windows, so a typed name
+/// without it keeps it; the Shell's rename drops it otherwise and the shortcut no longer opens (#986).
+pub(crate) fn keep_link_ext(from: &std::path::Path, new: String) -> String {
+    let Some(ext) = from.extension().and_then(|e| e.to_str()).filter(|e| ["lnk", "url", "pif"].iter().any(|x| e.eq_ignore_ascii_case(x))) else { return new };
+    if std::path::Path::new(&new).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) { new } else { format!("{new}.{ext}") }
+}
+
 /// True when `name` cannot be a file name: \ / : * ? " < > | or a control character (a rename to it is refused with an explanation, #683).
 pub(crate) fn has_invalid_name_chars(name: &str) -> bool {
     name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
@@ -362,8 +493,8 @@ pub(crate) unsafe fn select_rename_stem(edit: HWND, is_dir: bool, name: &str) {
 pub unsafe fn begin_rename(list: HWND, edit: HWND, item: usize, is_dir: bool, name: &str) {
     let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
     if thumbs && !drives {
-        // the thumbnail view hands the list a shortened label: once the list has filled the box, put the whole name back
-        let full = Box::into_raw(Box::new((w(name), stem_utf16_len(name, is_dir))));
+        // the thumbnail view hands the list a shortened label: once the list has filled the box, put the full display name back
+        let full = Box::into_raw(Box::new((w(&crate::shown_name(name, false)), stem_utf16_len(name, is_dir))));
         PostMessageW(edit, WM_LABEL_FULL, 0, full as isize);
         return;
     }
@@ -374,9 +505,9 @@ pub unsafe fn begin_rename(list: HWND, edit: HWND, item: usize, is_dir: bool, na
     let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
     let (mut iw, mut ih) = (0, 0);
     ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-    let left = r.left + sc(16) + iw + sc(12);
-    let right = (r.left + cw0 - sc(12)).max(left + sc(48));
-    let eh = sc(20).min((r.bottom - r.top - sc(8)).max(sc(16)));
+    let left = r.left + sp(&[S6]) + iw + sp(&[S5]);
+    let right = (r.left + cw0 - sp(&[S5])).max(left + sp(&[S7, S7]));
+    let eh = sp(&[S6, S2]).min((r.bottom - r.top - sp(&[S4])).max(sp(&[S6])));
     let top = (r.top + r.bottom - eh) / 2;
     let er = rc(left, top, right, top + eh);
     EDIT_ROW.set(item as isize);
@@ -446,14 +577,28 @@ fn items_text(k: usize) -> String {
     }
 }
 
-/// Clears an empty list of the column lines the themed list draws down to the bottom; a full one keeps them, in the
-/// file manager and the recycle bin alike. The row count.
-pub(crate) unsafe fn end_rows(list: HWND, dc: HDC, cr: RECT) -> isize {
-    let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
-    if n == 0 {
-        fill(dc, cr, listbg(), 0);
+/// Top of the empty area below the last details row, or `None` when rows fill the view.
+fn empty_below_top(hdr_h: i32, last_bottom: Option<i32>, client_bottom: i32) -> Option<i32> {
+    let top = last_bottom.unwrap_or(hdr_h).max(hdr_h);
+    (top < client_bottom).then_some(top)
+}
+
+/// Paints over comctl32's themed `LVP_COLUMNDETAIL` divider lines below the last row in Details view.
+pub(crate) unsafe fn clear_below_rows(list: HWND, dc: HDC, cr: RECT, count: isize) {
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    let mut hr: RECT = std::mem::zeroed();
+    let hdr_h = if !hdr.is_null() && GetWindowRect(hdr, &mut hr) != 0 { hr.bottom - hr.top } else { 0 };
+    let last_bottom = if count > 0 {
+        let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+        if SendMessageW(list, LVM_GETITEMRECT, (count - 1) as usize, &mut r as *mut _ as isize) != 0 { Some(r.bottom) } else { Some(cr.bottom) }
+    } else {
+        None
+    };
+    if let Some(top) = empty_below_top(hdr_h, last_bottom, cr.bottom) {
+        let b = CreateSolidBrush(listbg());
+        FillRect(dc, &rc(0, top, cr.right, cr.bottom), b);
+        DeleteObject(b);
     }
-    n
 }
 
 /// The details rows, painted by hand (NM_CUSTOMDRAW of the list): a rounded accent pill with a marker for the selection,
@@ -463,7 +608,20 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let list = cd.nmcd.hdr.hwndFrom;
     let (drives, thumbs, grouped_icons) = ST.with(|c| c.try_borrow().map_or((false, true, false), |s| (this_pc(&s.dir) && !searching(), s.thumbs, s.grouped_icons && s.glist == list)));
     if grouped_icons { return grouped_icons_draw(lp); } // the system list's date headings, repainted like the details ones
-    if thumbs && !drives { return CDRF_DODEFAULT as isize; }
+    if thumbs && !drives {
+        // the list paints the pictures and labels; the drag box sits above them
+        return match cd.nmcd.dwDrawStage {
+            CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
+            CDDS_POSTPAINT => {
+                let list = cd.nmcd.hdr.hwndFrom;
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(list, &mut cr);
+                if let Some(mr) = marquee_rect_for(list) { draw_marquee(cd.nmcd.hdc, cr, mr); }
+                CDRF_DODEFAULT as isize
+            }
+            _ => CDRF_DODEFAULT as isize,
+        };
+    }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -471,7 +629,13 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
-            if end_rows(list, dc, cr) == 0 {
+            let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+            let mut hr: RECT = std::mem::zeroed();
+            let mut top = 0;
+            if !hdr.is_null() { GetClientRect(hdr, &mut hr); top = hr.bottom; }
+            let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
+            clear_below_rows(list, dc, cr, n);
+            if n == 0 {
                 // an empty folder says so instead of showing a blank list
                 let (f_big, f_txt) = (font(d.empty_glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT, font(d.body, FW_NORMAL, ui_face()) as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
@@ -480,8 +644,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let note = ST.with(|c| c.try_borrow().ok().and_then(|s| crate::sh::network_note(&s.dir)));
                 let (glyph, msg, hint) = match note {
                     Some((msg, hint)) => ("\u{E839}", msg, hint),
-                    None if SEARCHING.with_borrow(|s| s.is_some()) => ("\u{E8B7}", t!("Ничего не найдено", "Nothing found", fr: "Aucun résultat", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容"), ""),
-                    None => ("\u{E8B7}", t!("Эта папка пуста", "This folder is empty", fr: "Ce dossier est vide", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空"), ""),
+                    None if SEARCHING.with_borrow(|s| s.is_some()) && crate::finding::search_live() => ("\u{E721}", t!("Поиск…", "Searching…", ja: "検索中…", pt: "Procurando…", zh: "正在搜索…", es: "Buscando…", de: "Suche…", fr: "Recherche en cours…", tr: "Aranıyor…", tw: "搜尋中…", ko: "검색 중…"), ""),
+                    None if SEARCHING.with_borrow(|s| s.is_some()) => ("\u{E8B7}", t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다"), ""),
+                    None => ("\u{E8B7}", t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다"), ""),
                 };
                 text(dc, glyph, rc(0, mid - dp(d.empty_up), cr.right, mid + dp(d.empty_down)), mix(listbg(), pal().dim, d.empty_ink), DT_CENTER);
                 SelectObject(dc, f_txt);
@@ -490,6 +655,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, of);
                 DeleteObject(f_big);
                 DeleteObject(f_txt);
+            }
+            if let Some(mr) = marquee_rect_for(list) {
+                draw_marquee(dc, rc(0, top, cr.right, cr.bottom), mr); // the drag box sits above the margins and the rows
             }
             CDRF_DODEFAULT as isize
         }
@@ -503,12 +671,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             });
             let Some((name, is_dir, time, size, mut icon, hdr, grp, fetch, dir)) = row else { return CDRF_DODEFAULT as isize };
             if let Some((fname, fdir)) = fetch {
-                icon = listed_icon(&dir.join(&fname), fdir, i);
-                store_row_icon(&dir, i, &fname, fdir, icon);
+                icon = icon_soon(GetParent(list), &dir, i, &fname, fdir);
             }
             let clip = if hdr || !clipcue::any() { clipcue::NONE } else { clipcue::state(&dir.join(&name)) };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+            let right = columns_right(cr.right);
             let row_r = rc(0, r.top, cr.right, r.bottom);
             let b = CreateSolidBrush(listbg());
             FillRect(dc, &row_r, b);
@@ -516,13 +684,13 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             if hdr {
                 // a date heading: a chevron (folded / unfolded) and its name in the accent colour, never highlighted
                 let folded = ST.with_borrow(|st| (st.collapsed >> (grp.clamp(0, 7) as u8)) & 1 != 0);
-                draw_group_heading(dc, rc(r.left, r.top, cr.right, r.bottom), &name[1..], folded, ROWHOT.get() == i as isize);
+                draw_group_heading(dc, rc(r.left, r.top, right, r.bottom), &name[1..], folded, ROWHOT.get() == i as isize);
                 return CDRF_SKIPDEFAULT as isize;
             }
             let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0; // or a drag is over it
             let hot = ROWHOT.get() == i as isize;
             let focus = GetFocus() == list;
-            let pill = rc(dp(d.row_inset), r.top + dp(d.row_edge), cr.right - dp(d.row_inset), r.bottom - dp(d.row_edge));
+            let pill = rc(dp(d.row_inset), r.top + dp(d.row_edge), right - dp(d.row_inset), r.bottom - dp(d.row_edge));
             let hovered = winrust_common::theme::of(winrust_common::theme::Element::Apps).hovered(listbg());
             if sel { winrust_common::look::chosen(dc, pill, listbg(), corner(pill), focus); }
             else if clip == clipcue::COPY {
@@ -542,25 +710,28 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
-            let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
-            let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { shown_name(&name, false) };
+            let hit_of_search = p.is_absolute(); // search hits are absolute paths: the name column shows only the file name
+            let shown = if drives { drive_text(&name, 0) } else {
+                let raw = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
+                crate::shown_name(&raw, false)
+            };
             if EDIT_ROW.get() == i as isize {
                 let er = EDIT_RECT.get();
-                let frame = rc(er.left - sc(5), er.top - sc(3), er.right + sc(5), er.bottom + sc(3));
+                let frame = rc(er.left - (sp(&[S2]) + 1), er.top - (sp(&[S1]) + 1), er.right + (sp(&[S2]) + 1), er.bottom + (sp(&[S1]) + 1));
                 winrust_common::look::outline(dc, frame, pal().line, self::pill(), corner(frame), 1);
                 fill(dc, rc(frame.left + 1, frame.bottom - sc(2), frame.right - 1, frame.bottom), pal().accent, 0);
             } else {
-                text(dc, &shown, rc(ix + iw + dp(d.icon_gap), r.top, x[1] - dp(d.cell_end), r.bottom), pal().text, DT_LEFT);
+                text(dc, &shown, rc(ix + iw + dp(d.icon_gap), pill.top, x[1] - dp(d.cell_end), pill.bottom), pal().text, DT_LEFT);
             }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, d.sel_detail) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            text(dc, &details, rc(x[1] + dp(d.cell_x), r.top, x[2] - dp(d.cell_end), r.bottom), dim, DT_LEFT);
-            let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { kind_text(&dir, &name, is_dir) };
-            text(dc, &kind, rc(x[2] + dp(d.cell_x), r.top, x[3] - dp(d.cell_end), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-            if drives || !is_dir {
+            text(dc, &details, rc(x[1] + dp(d.cell_x), pill.top, x[2] - dp(d.cell_end), pill.bottom), dim, DT_LEFT);
+            let kind = if drives { drive_text(&name, 2) } else { kind_text(&dir, &name, is_dir) };
+            text(dc, &kind, rc(x[2] + dp(d.cell_x), pill.top, x[3] - dp(d.cell_end), pill.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+            if drives || size != SIZE_UNKNOWN { // folders show their size once the background walk has found it
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - dp(d.num_end), r.bottom), dim, DT_RIGHT);
+                text(dc, &capacity, rc(x[3] + sp(&[S4, S1]), pill.top, x[3] + cw[3] - dp(d.num_end), pill.bottom), dim, DT_LEFT);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -569,15 +740,19 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-/// The grouped view's pictures are padded by a DPI-scaled amount, so its image list follows the DPI. Resizing drops
-/// every picture: the rows are marked to be asked for again.
+/// The grouped view's pictures are padded by a DPI-scaled amount, so its image list follows the DPI. A new list
+/// replaces the old one: the rows are marked to be asked for again.
 unsafe fn resize_group_images() {
-    let himl = ST.with_borrow(|s| s.ghiml);
+    let (himl, glist) = ST.with_borrow(|s| (s.ghiml, s.glist));
     let (mut cx, mut cy) = (0, 0);
-    if himl == 0 || ImageList_GetIconSize(himl as _, &mut cx, &mut cy) == 0 || (cx, cy) == (thumb(), thumb() + sc(GROUP_HEAD_PAD)) { return; }
-    ImageList_SetIconSize(himl as _, thumb(), thumb() + sc(GROUP_HEAD_PAD));
+    let (w, h) = (thumb(), thumb() + sc(GROUP_HEAD_PAD));
+    if himl == 0 || ImageList_GetIconSize(himl as _, &mut cx, &mut cy) == 0 || (cx, cy) == (w, h) { return; }
+    let new = crate::replace_normal_imagelist(glist, himl, w, h);
+    ST.with_borrow_mut(|s| {
+        s.ghiml = new;
+        s.rows.iter_mut().for_each(|r| r.thumb = -2);
+    });
     reset_thumbs();
-    ST.with_borrow_mut(|s| s.rows.iter_mut().for_each(|r| r.thumb = -2));
 }
 
 /// Sizes the native group boxes so a heading row is one row_h tall in every state, folded or not, like the details
@@ -620,7 +795,7 @@ unsafe fn icon_heading_bands(list: HWND) -> Vec<(usize, RECT, bool)> {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let mut header_h = HDR_H.get();
-    let fallback = if header_h > 0 { header_h } else { sc(26) };
+    let fallback = if header_h > 0 { header_h } else { sp(&[S7, S1]) };
     let mut found: Vec<(usize, i32, bool, i32)> = Vec::new(); // bucket, top, folded, band bottom
     for b in 0..8usize {
         let mut g: LVGROUP = std::mem::zeroed();
@@ -644,9 +819,10 @@ unsafe fn icon_heading_bands(list: HWND) -> Vec<(usize, RECT, bool)> {
         let bottom = item_top.unwrap_or(r.top + fallback);
         if bottom > r.top { found.push((b, r.top, folded, bottom)); }
     }
-    if header_h <= 0 { header_h = sc(26); }
+    if header_h <= 0 { header_h = sp(&[S7, S1]); }
     HDR_H.set(header_h);
-    heading_rows(found, cr.right, cr.bottom, row_h())
+    // small icons have no blank strip above their first row, as the pictures do: the heading keeps to its own band
+    heading_rows(found, columns_right(cr.right), cr.bottom, if viewmode::small() { header_h } else { row_h() })
 }
 
 /// Builds the heading rows from the groups' boxes: `found` holds (bucket, group top, folded, band bottom) in any order.
@@ -678,14 +854,14 @@ unsafe fn draw_group_heading(dc: HDC, area: RECT, title: &str, folded: bool, hot
     if hot { fill(dc, area, winrust_common::theme::of(winrust_common::theme::Element::Apps).hovered(bg), 0); }
     SetBkMode(dc, TRANSPARENT as i32);
     let d = dims();
-    let x0 = area.left + sc(14);
+    let x0 = area.left + sp(&[S5, S1]);
     let glyph = font(d.note, FW_NORMAL, winrust_common::style::icon_face()) as HFONT;
     let ofg = SelectObject(dc, glyph);
-    text(dc, if folded { "\u{E76C}" } else { "\u{E70D}" }, rc(x0, area.top + sc(7), x0 + sc(18), area.bottom), pal().dim, DT_LEFT);
+    text(dc, if folded { "\u{E76C}" } else { "\u{E70D}" }, rc(x0, area.top + (sp(&[S3]) + 1).min((area.bottom - area.top - (sp(&[S6, S3]) + 1)).max(0)), x0 + sp(&[S6, S1]), area.bottom), pal().dim, DT_LEFT);
     SelectObject(dc, ofg);
     DeleteObject(glyph);
     let of = SelectObject(dc, list_fonts().0 as HFONT);
-    text(dc, title, rc(x0 + sc(20), area.top + sc(8), area.right, area.bottom), pal().accent, DT_LEFT);
+    text(dc, title, rc(x0 + sp(&[S6, S2]), area.top + sp(&[S4]).min((area.bottom - area.top - sp(&[S6, S3])).max(0)), area.right, area.bottom), pal().accent, DT_LEFT);
     SelectObject(dc, of);
     fill(dc, rc(area.left + dp(d.icon_x), area.bottom - 1, area.right - dp(d.icon_x), area.bottom), pal().line, 0);
 }
@@ -721,54 +897,583 @@ unsafe fn draw_dimmed(himl: isize, icon: i32, dc: HDC, x: i32, y: i32, w: i32, h
     DeleteDC(mdc);
 }
 
-/// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
+thread_local! {
+    static COL_W: Cell<[i32; 3]> = const { Cell::new([0; 3]) }; // current widths of Date modified, Type, Size (0: not measured yet)
+    static COL_MIN: Cell<[i32; 3]> = const { Cell::new([0; 3]) }; // their smallest widths: the header and the widest value must fit
+    static COLDIM: Cell<Option<(usize, i32)>> = const { Cell::new(None) }; // divider drag: column and its left edge
+}
+
+/// Splits `total` px across three columns in proportion to `base`; the parts sum to `total` exactly.
+fn share(base: [i32; 3], total: i32) -> [i32; 3] {
+    let sum: i32 = base.iter().sum();
+    if sum <= 0 || total <= 0 { return [0; 3]; }
+    let mut out = base.map(|b| b * total / sum);
+    let mut left = total - out.iter().sum::<i32>();
+    for k in 0..3 {
+        if left <= 0 { break; }
+        out[k] += 1;
+        left -= 1;
+    }
+    out
+}
+
+/// Column widths for a list `avail` px wide (`want` is never below `min`): Name keeps at least `min_name` while the
+/// list has that much room and takes what the other three leave; the other three keep their current widths while
+/// there is room, else shrink together toward their minimums (the header and widest value they must show), and
+/// below that share what room is left. Rounding is settled so the four widths always sum to `avail`: the list
+/// never gets a horizontal scrollbar.
+fn column_widths(avail: i32, want: [i32; 3], min: [i32; 3], min_name: i32) -> [i32; 4] {
+    let avail = avail.max(0);
+    let sum: i32 = want.iter().sum();
+    let (name, room) = if avail - sum >= min_name {
+        (avail - sum, sum)
+    } else if avail >= min_name {
+        (min_name, avail - min_name)
+    } else {
+        (avail, 0)
+    };
+    let floor: i32 = min.iter().sum();
+    let rest = if room >= sum {
+        want
+    } else if room >= floor {
+        let spare = sum - floor;
+        let take = room - floor;
+        let mut r = [0i32; 3];
+        for k in 0..3 {
+            r[k] = min[k] + ((want[k] - min[k]) * take + spare / 2) / spare;
+        }
+        // rounding can leave the three a pixel over (or under) their room: move that pixel to a column with room
+        let mut diff = room - r.iter().sum::<i32>();
+        while diff != 0 {
+            let step = diff.signum();
+            let Some(k) = (0..3).find(|&k| if step > 0 { r[k] < want[k] } else { r[k] > min[k] }) else { break };
+            r[k] += step;
+            diff -= step;
+        }
+        r
+    } else {
+        share(min, room)
+    };
+    [name, rest[0], rest[1], rest[2]]
+}
+
+/// Name column takes what the other three leave, so the list never needs a horizontal scrollbar (Recycle Bin).
 pub unsafe fn fit_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
-    fit_columns_w(list, cr.right, dp(dims().name_min));
-}
-
-unsafe fn fit_columns_w(list: HWND, client_w: i32, min_name_w: i32) {
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
-    let was = COL_ADJUST.replace(true); // our own fit: not a user drag, the header guard lets it through
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (client_w - rest).max(min_name_w) as isize);
-    COL_ADJUST.set(was);
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(dp(dims().name_min)) as isize);
 }
 
-thread_local! { static COL_ADJUST: Cell<bool> = const { Cell::new(false) }; }
+/// The list's client width already excludes the scrollbar. Leave the margin between it and the last divider.
+fn columns_right(client_width: i32) -> i32 { (client_width - list_margin()).max(0) }
 
-/// Clamps a manually dragged column width so it never shrinks below `min_w` and never pushes columns past `client_w`.
-fn clamp_col_drag(idx: usize, widths: &[i32], wanted: i32, client_w: i32, min_w: i32) -> i32 {
-    let cur = widths[idx];
-    if wanted <= cur { return wanted.max(min_w); }
-    let others: i32 = widths.iter().enumerate().filter(|&(k, _)| k != idx).map(|(_, w)| *w).sum();
-    wanted.min((client_w - others).max(cur))
-}
-
-/// A header divider drag (or double-click): keeps all columns inside the list frame without shifting other columns.
-unsafe fn header_width_guard(list: HWND, idx: i32, item: &mut HDITEMW) {
-    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-    let n = SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
-    let Ok(idx) = usize::try_from(idx) else { return };
-    if idx >= n { return; }
+/// Fits the browser list's columns to its width: Name takes what the other three leave; the other three never get
+/// narrower than the header and widest value they must show, and the user can make them wider by dragging.
+pub unsafe fn fit_browser_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
-    let widths: Vec<i32> = (0..n).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
-    let min_w = if idx == 0 { sc(80) } else { sc(40) };
-    item.cxy = clamp_col_drag(idx, &widths, item.cxy, cr.right, min_w);
+    if cr.right > 0 { fit_browser_columns_w(list, cr.right); }
+}
+
+unsafe fn fit_browser_columns_w(list: HWND, client_width: i32) {
+    if client_width <= 0 { return; } // not sized yet: the columns wait for the first WM_SIZE
+    let (mut want, mut min) = (COL_W.with(|c| c.get()), COL_MIN.with(|c| c.get()));
+    if want == [0; 3] {
+        want = [1, 2, 3].map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32);
+        min = want;
+    }
+    let widths = column_widths(columns_right(client_width), want, min, dp(dims().name_min));
+    let cur: [i32; 4] = [0, 1, 2, 3].map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32);
+    if widths == cur { return; }
+    // all changed widths at once, then one complete repaint: a drag or a folder-size arrival never paints a column
+    // beside an old layout or leaves an old divider line behind (that looked like ghosting on fast moves)
+    SendMessageW(list, WM_SETREDRAW, 0, 0);
+    for k in 0..4 {
+        if widths[k] != cur[k] { SendMessageW(list, LVM_SETCOLUMNWIDTH, k, widths[k] as isize); }
+    }
+    SendMessageW(list, WM_SETREDRAW, 1, 0);
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if !hdr.is_null() { InvalidateRect(hdr, ptr::null(), 0); }
+    InvalidateRect(list, ptr::null(), 0);
+}
+
+/// Column widths after the user drags the divider right of column `k` to `target` px. A column never goes below
+/// its minimum; a growing column takes the room from the columns to its right, which stop at their minimums (the
+/// divider stops there); a shrinking column gives the freed room to the column right of the divider. The four
+/// widths keep summing to the list width. None = nothing changes.
+fn resized(cur: [i32; 4], mins: [i32; 4], k: usize, target: i32) -> Option<[i32; 4]> {
+    if k >= 3 { return None; }
+    let old = cur[k];
+    let new = target.max(mins[k]);
+    if new == old { return None; }
+    let mut next = cur;
+    if new > old {
+        let (mut need, mut taken) = (new - old, 0);
+        for j in k + 1..4 {
+            let t = need.min(next[j] - mins[j]);
+            next[j] -= t;
+            need -= t;
+            taken += t;
+        }
+        if taken == 0 { return None; } // everything to the right is at its minimum
+        next[k] += taken;
+    } else {
+        next[k] = new;
+        next[k + 1] += old - new;
+    }
+    Some(next)
+}
+
+/// The list is wide enough for every column minimum, so the user can resize the columns.
+unsafe fn columns_resizable(list: HWND) -> bool {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let min = COL_MIN.with(|c| c.get());
+    min != [0; 3] && columns_right(cr.right) >= dp(dims().name_min) + min.iter().sum::<i32>()
+}
+
+/// Applies a divider drag on the list: column `k` goes to `target` px within the limits (see `resized`).
+pub unsafe fn resize_column(list: HWND, k: usize, target: i32) {
+    if k > 2 || !columns_resizable(list) { return; }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let min_name = dp(dims().name_min);
+    let (want, min) = (COL_W.with(|c| c.get()), COL_MIN.with(|c| c.get()));
+    let cur = column_widths(columns_right(cr.right), want, min, min_name);
+    let mins = [min_name, min[0], min[1], min[2]];
+    if let Some(next) = resized(cur, mins, k, target) {
+        COL_W.set([next[1], next[2], next[3]]);
+        fit_browser_columns(list);
+    }
+}
+
+/// Measures the header and the widest value of the Date modified, Type and Size columns: those widths are each
+/// column's minimum, so a column never shrinks below the text it shows. With `keep` the widths the user dragged
+/// stay (a sort, or a reload of the same folder); without it they fit the content again (another folder, another
+/// style). Call after a load, a search, a sort, or a style / DPI change.
+pub unsafe fn measure_columns(list: HWND, keep: bool) {
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() { return; }
+    let dc = GetDC(list);
+    let (f_reg, f_bold) = (list_fonts().1 as HFONT, font(dims().detail, FW_SEMIBOLD, ui_face()) as HFONT); // the detail font is cached
+    let search = searching();
+    let drives = ST.with_borrow(|st| this_pc(&st.dir)) && !search;
+    let sorted = if drives { 4 } else { SORT_COL.load(Relaxed).min(3) }; // This PC draws no sort arrow
+    let mut min = [0i32; 3];
+    for (k, m) in min.iter_mut().enumerate() {
+        let i = k + 1;
+        let mut buf = [0u16; 128];
+        let mut it: HDITEMW = std::mem::zeroed();
+        it.mask = HDI_TEXT;
+        it.pszText = buf.as_mut_ptr();
+        it.cchTextMax = 128;
+        SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
+        let mut label = wstr(buf.as_ptr());
+        if sorted == i { label.push_str(if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" }); }
+        let old = SelectObject(dc, if sorted == i { f_bold } else { f_reg } as HGDIOBJ);
+        *m = label_width(dc, &label) + sp(&[S6, S3]);
+        SelectObject(dc, old);
+    }
+    let old = SelectObject(dc, f_reg as HGDIOBJ);
+    let d = dims();
+    // room around a cell's text: its inset, then the end of a text or of a number
+    let (text_pad, num_pad) = (dp(d.cell_x + d.cell_end), dp(d.cell_x + d.num_end));
+    let mut fit = |k: usize, s: &str, pad: i32| {
+        let width = label_width(dc, s) + pad;
+        min[k] = min[k].max(width.min(sc(280)));
+    };
+    ST.with_borrow(|st| {
+        for r in st.rows.iter().filter(|r| !r.hdr).take(2000) {
+            if drives {
+                fit(0, &drive_text(&r.name, 1), text_pad);
+                fit(1, &drive_text(&r.name, 2), text_pad);
+                fit(2, &drive_text(&r.name, 3), num_pad);
+            } else {
+                fit(0, &friendly_date(r.time), text_pad);
+                let kind = if search && Path::new(&r.name).is_absolute() {
+                    Path::new(&r.name).parent().map_or(String::new(), |p| p.to_string_lossy().into_owned())
+                } else { type_text(&r.name, r.dir) };
+                fit(1, &kind, text_pad);
+                if r.size != SIZE_UNKNOWN { fit(2, &size_text(r.size), num_pad); }
+            }
+        }
+    });
+    SelectObject(dc, old);
+    ReleaseDC(list, dc);
+    DeleteObject(f_bold as HGDIOBJ);
+    let prev = COL_W.with(|c| c.get());
+    COL_MIN.set(min);
+    COL_W.set(if keep { [prev[0].max(min[0]), prev[1].max(min[1]), prev[2].max(min[2])] } else { min });
+    fit_browser_columns(list);
+}
+
+/// A folder size arrived from the background walk: widen the Size column (and its minimum) when the new value
+/// needs more room than any value before it, so folder sizes are never cut off.
+pub unsafe fn folder_size_fits(list: HWND, size: u64) {
+    if list.is_null() || COL_MIN.with(|c| c.get()) == [0; 3] { return; }
+    let dc = GetDC(list);
+    let f = list_fonts().1 as HFONT; // the cached detail font: one of these arrives per folder
+    let old = SelectObject(dc, f as HGDIOBJ);
+    let width = (label_width(dc, &size_text(size)) + dp(dims().cell_x + dims().num_end)).min(sc(280));
+    SelectObject(dc, old);
+    ReleaseDC(list, dc);
+    let mut min = COL_MIN.with(|c| c.get());
+    if width <= min[2] { return; }
+    min[2] = width;
+    let mut want = COL_W.with(|c| c.get());
+    want[2] = want[2].max(width);
+    COL_MIN.set(min);
+    COL_W.set(want);
+    fit_browser_columns(list);
 }
 
 /// This PC shows free and total space where a folder shows date and size.
 pub fn drive_columns(list: HWND, drives: bool) {
     let date = t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期");
-    let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间");
+    let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间", tw: "可用空間");
     let size = t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기");
-    let cap = t!("Ёмкость", "Capacity", ja: "容量", pt: "Capacidade", zh: "容量");
+    let cap = t!("Ёмкость", "Capacity", ja: "容量", pt: "Capacidade", zh: "容量", tw: "容量");
     for (i, txt) in [(1, if drives { free } else { date }), (3, if drives { cap } else { size })] {
         let mut text = w(txt);
         let col = LVCOLUMNW { mask: LVCF_TEXT, pszText: text.as_mut_ptr(), ..Default::default() };
         put(list, LVM_SETCOLUMNW, i, &col as *const _ as isize);
     }
+}
+
+/// True when the point (x, y) is inside list rectangle `r` or within `margin` pixels left of it.
+fn in_list_area(r: RECT, x: i32, y: i32, margin: i32) -> bool {
+    x >= r.left - margin && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// True when a wheel message at the screen point in `lp` lies over the folder area: the list itself, its empty space
+/// and its margins (the strip left of the list belongs to the parent window).
+pub unsafe fn over_list_area(list: HWND, lp: LPARAM) -> bool {
+    if list.is_null() { return false; }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(list, &mut r) == 0 { return false; }
+    let margin = if desk() { 0 } else { list_margin() };
+    in_list_area(r, lp as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32, margin)
+}
+
+/// A left press in the list margins (the gap left of the list and the strip right of the last column) is sent to the
+/// list, so a drag from a margin selects rows the same way as a drag inside the list.
+pub unsafe fn forward_margin_press(h: HWND, wp: WPARAM, lp: LPARAM) -> bool {
+    let list = ST.with(|c| c.try_borrow().ok().map_or(ptr::null_mut(), |s| s.list));
+    if list.is_null() { return false; }
+    let mut pt = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    MapWindowPoints(h, list, &mut pt as *mut POINT, 1);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    if pt.y < 0 || pt.y >= cr.bottom { return false; }
+    let grid = grid_view(list);
+    if !grid {
+        // the header band beside the margins is not part of the row area
+        let hdr: HWND = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !hdr.is_null() {
+            let mut hr: RECT = std::mem::zeroed();
+            if GetWindowRect(hdr, &mut hr) != 0 && pt.y < hr.bottom - hr.top { return false; }
+        }
+    }
+    if custom_rows(list) {
+        if point_on_row(list, cr, pt) { return false; }
+        start_margin_drag(list, pt);
+        return true;
+    }
+    if grid {
+        if point_on_grid(list, cr, pt) { return false; }
+        start_margin_drag(list, pt);
+        return true;
+    }
+    let left_margin = pt.x < 0;
+    let right_margin = pt.x >= columns_right(cr.right) && pt.x < cr.right;
+    if !left_margin && !right_margin { return false; }
+    let l = (((pt.y & 0xFFFF) as isize) << 16) | ((pt.x & 0xFFFF) as isize);
+    SendMessageW(list, WM_LBUTTONDOWN, wp | 1, l);
+    true
+}
+
+struct Marquee {
+    hwnd: HWND,
+    start: POINT,
+    cur: POINT,
+    base: Vec<usize>,
+    applied: Vec<bool>,
+}
+
+thread_local! {
+    static MARQUEE: RefCell<Option<Marquee>> = const { RefCell::new(None) };
+}
+
+fn norm_rect(a: POINT, b: POINT) -> RECT {
+    rc(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
+}
+
+/// True when the list paints its own detail row cards (details views, This PC; not thumbnails or grouped icons).
+unsafe fn custom_rows(h: HWND) -> bool {
+    ST.with(|c| c.try_borrow().ok().is_some_and(|s| s.main_list == h && (!s.thumbs || (this_pc(&s.dir) && !searching()))))
+}
+
+/// True when the list is the plain thumbnail grid (not details, This PC or the grouped icon list).
+unsafe fn grid_view(h: HWND) -> bool {
+    ST.with(|c| c.try_borrow().ok().is_some_and(|s| (searching() || !this_pc(&s.dir)) && !s.grouped_icons && s.thumbs && s.main_list == h))
+}
+
+/// The visible card of a detail row; the space around it is a margin.
+fn card_rect(item: RECT, cr: RECT) -> RECT {
+    rc(dp(dims().row_inset), item.top + dp(dims().row_edge), columns_right(cr.right) - dp(dims().row_inset), item.bottom - dp(dims().row_edge))
+}
+
+/// The visible card of a thumbnail grid item; the space around it is a margin.
+fn grid_card_rect(item: RECT) -> RECT {
+    rc(item.left + dp(dims().row_inset), item.top + dp(dims().row_edge), item.right - dp(dims().row_inset), item.bottom - dp(dims().row_edge))
+}
+
+/// True when the client point is on a detail row card, or on a date heading row (which is still a clickable row).
+unsafe fn point_on_row(h: HWND, cr: RECT, pt: POINT) -> bool {
+    if pt.y < 0 || pt.y >= cr.bottom { return false; }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = pt;
+    let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+    let Some(i) = usize::try_from(i).ok() else { return false };
+    let hdr = ST.with(|c| c.try_borrow().ok().and_then(|s| s.rows.get(i).map(|r| r.hdr)).unwrap_or(false));
+    if hdr { return pt.x >= 0 && pt.x < columns_right(cr.right); }
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if SendMessageW(h, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { return false; }
+    let card = card_rect(r, cr);
+    pt.x >= card.left && pt.x < card.right && pt.y >= card.top && pt.y < card.bottom
+}
+
+/// True when the client point is on a thumbnail grid item card; the gaps between the cards are margins.
+unsafe fn point_on_grid(h: HWND, cr: RECT, pt: POINT) -> bool {
+    if pt.x < 0 || pt.y < 0 || pt.x >= cr.right || pt.y >= cr.bottom { return false; }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = pt;
+    let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+    let Some(i) = usize::try_from(i).ok() else { return false };
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if SendMessageW(h, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { return false; }
+    let card = grid_card_rect(r);
+    pt.x >= card.left && pt.x < card.right && pt.y >= card.top && pt.y < card.bottom
+}
+
+fn marquee_rect_for(h: HWND) -> Option<RECT> {
+    MARQUEE.with_borrow(|m| m.as_ref().filter(|m| m.hwnd == h).map(|m| norm_rect(m.start, m.cur)))
+}
+
+fn marquee_active(h: HWND) -> bool {
+    MARQUEE.with_borrow(|m| m.as_ref().is_some_and(|m| m.hwnd == h))
+}
+
+unsafe fn invalidate_marquee(h: HWND, r: RECT) {
+    if (r.right > r.left || r.bottom > r.top) && r.right >= r.left && r.bottom >= r.top {
+        let d = RECT { left: r.left - 2, top: r.top - 2, right: r.right + 2, bottom: r.bottom + 2 };
+        InvalidateRect(h, &d, 0);
+        // the strip left of the list belongs to the main window: repaint the part of the box that lies in it
+        let parent = GetParent(h);
+        if !parent.is_null() {
+            let mut o = POINT { x: 0, y: 0 };
+            MapWindowPoints(h, parent, &mut o, 1);
+            let mut m = r;
+            MapWindowPoints(h, parent, &mut m as *mut RECT as *mut POINT, 2);
+            let strip = rc(o.x - list_margin(), m.top, o.x, m.bottom);
+            let inter = rc(m.left.max(strip.left), m.top.max(strip.top), m.right.min(strip.right), m.bottom.min(strip.bottom));
+            if inter.right > inter.left && inter.bottom > inter.top {
+                let ir = RECT { left: inter.left - 2, top: inter.top - 2, right: inter.right + 2, bottom: inter.bottom + 2 };
+                InvalidateRect(parent, &ir, 0);
+            }
+        }
+    }
+}
+
+/// Starts a marquee drag from a margin of the details list. The press clears the old selection (Ctrl keeps and adds to
+/// it), takes the mouse so the drag stays on the list, and lets the moves select the rows the box crosses.
+pub unsafe fn start_margin_drag(list: HWND, pt: POINT) {
+    if !(custom_rows(list) || grid_view(list)) || marquee_active(list) { return; }
+    SetFocus(list);
+    SetCapture(list);
+    let ctrl = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL as i32) < 0;
+    let n = ST.with(|c| c.try_borrow().map_or(0, |s| s.rows.len()));
+    let mut applied = vec![false; n];
+    let mut selected = vec![];
+    if ctrl {
+        let mut i = -1isize;
+        loop {
+            i = SendMessageW(list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+            let Some(u) = usize::try_from(i).ok() else { break };
+            if u < n { applied[u] = true; selected.push(u); }
+        }
+    } else {
+        let mut old = vec![];
+        let mut i = -1isize;
+        loop {
+            i = SendMessageW(list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+            let Some(u) = usize::try_from(i).ok() else { break };
+            old.push(u);
+        }
+        let mut it: LVITEMW = std::mem::zeroed();
+        it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+        if custom_rows(list) { for u in old { redraw_row(list, u as isize); } }
+    }
+    let hot = ROWHOT.replace(-1);
+    if hot >= 0 && custom_rows(list) { redraw_row(list, hot); }
+    MARQUEE.with_borrow_mut(|m| *m = Some(Marquee { hwnd: list, start: pt, cur: pt, base: selected, applied }));
+}
+
+/// Moves the margin drag to `pt`: selects the rows whose cards the box crosses (plus the Ctrl base rows) and repaints
+/// the old and new box regions.
+unsafe fn move_margin_drag(h: HWND, pt: POINT) {
+    let Some((start, old_cur, base)) = MARQUEE.with_borrow(|m| m.as_ref().filter(|m| m.hwnd == h).map(|m| (m.start, m.cur, m.base.clone()))) else { return };
+    let old_r = norm_rect(start, old_cur);
+    let new_r = norm_rect(start, pt);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let (n, hdrs) = ST.with(|c| c.try_borrow().map_or((0, vec![]), |s| (s.rows.len(), s.rows.iter().map(|r| r.hdr).collect::<Vec<_>>())));
+    let mut wanted = vec![false; n];
+    if n > 0 && grid_view(h) {
+        let spacing = SendMessageW(h, LVM_GETITEMSPACING, viewmode::small() as usize, 0) as u32;
+        let (cx, cy) = ((spacing & 0xFFFF) as i32, ((spacing >> 16) & 0xFFFF) as i32);
+        let mut r0 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+        if cx > 0 && cy > 0 && SendMessageW(h, LVM_GETITEMRECT, 0, &mut r0 as *mut _ as isize) != 0 {
+            let cols = ((cr.right / cx).max(1)) as usize;
+            let slack = sp(&[S4]); // a card can sit a few pixels past its cell
+            for i in 0..n {
+                if hdrs.get(i).copied().unwrap_or(false) { continue; }
+                let (col, row) = (i % cols, i / cols);
+                let cell = rc(r0.left + col as i32 * cx, r0.top + row as i32 * cy, r0.left + (col as i32 + 1) * cx, r0.top + (row as i32 + 1) * cy);
+                if cell.right < new_r.left - slack || cell.left > new_r.right + slack || cell.bottom < new_r.top - slack || cell.top > new_r.bottom + slack { continue; }
+                let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                if SendMessageW(h, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { continue; }
+                let card = grid_card_rect(r);
+                wanted[i] = card.right > new_r.left && card.left < new_r.right && card.bottom > new_r.top && card.top < new_r.bottom;
+            }
+        }
+    } else if n > 0 {
+        let (left, right) = (dp(dims().row_inset), columns_right(cr.right) - dp(dims().row_inset));
+        let x_hit = new_r.left < right && new_r.right > left;
+        if x_hit {
+            let row_h = row_h().max(1);
+            let top_idx = (SendMessageW(h, LVM_GETTOPINDEX, 0, 0) as i32).max(0);
+            let mut tr = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            let top_top = if SendMessageW(h, LVM_GETITEMRECT, top_idx as usize, &mut tr as *mut _ as isize) != 0 { tr.top } else {
+                let hdr: HWND = SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND;
+                let mut hr: RECT = std::mem::zeroed();
+                if !hdr.is_null() && GetClientRect(hdr, &mut hr) != 0 { hr.bottom } else { 0 }
+            };
+            let i0 = (top_idx + (new_r.top - top_top) / row_h - 2).max(0) as usize;
+            let i1 = ((top_idx + (new_r.bottom - top_top) / row_h + 2).max(0) as usize).min(n);
+            for i in i0..i1 {
+                if hdrs.get(i).copied().unwrap_or(false) { continue; }
+                let y = top_top + (i as i32 - top_idx) * row_h;
+                let (ctop, cbot) = (y + dp(dims().row_edge), y + row_h - dp(dims().row_edge));
+                wanted[i] = cbot > new_r.top && ctop < new_r.bottom;
+            }
+        }
+    }
+    for i in base { if let Some(want) = wanted.get_mut(i) { *want = true; } }
+    // Rows outside today's box can have been selected by an earlier, larger box.
+    let changed = MARQUEE.with_borrow_mut(|m| {
+        let Some(m) = m.as_mut().filter(|m| m.hwnd == h) else { return Vec::new(); };
+        m.applied.resize(n, false);
+        m.applied.iter_mut().zip(wanted).enumerate().filter_map(|(i, (was, want))| {
+            (std::mem::replace(was, want) != want).then_some((i, want))
+        }).collect::<Vec<_>>()
+    });
+    for (i, want) in changed {
+        let mut it: LVITEMW = std::mem::zeroed();
+        it.stateMask = LVIS_SELECTED;
+        it.state = if want { LVIS_SELECTED } else { 0 };
+        SendMessageW(h, LVM_SETITEMSTATE, i, &it as *const _ as isize);
+        if custom_rows(h) { redraw_row(h, i as isize); }
+    }
+    MARQUEE.with_borrow_mut(|m| if let Some(m) = m.as_mut() { if m.hwnd == h { m.cur = pt; } });
+    let mut dirty = old_r;
+    if new_r.right > new_r.left || new_r.bottom > new_r.top {
+        if dirty.right <= dirty.left && dirty.bottom <= dirty.top { dirty = new_r; } else {
+            dirty = rc(dirty.left.min(new_r.left), dirty.top.min(new_r.top), dirty.right.max(new_r.right), dirty.bottom.max(new_r.bottom));
+        }
+    }
+    invalidate_marquee(h, dirty);
+}
+
+
+#[cfg(test)]
+#[test]
+fn shrinking_a_details_marquee_deselects_rows_outside_the_box() {
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
+        let inst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null());
+        let host = CreateWindowExW(0, w("STATIC").as_ptr(), ptr::null(), WS_POPUP, 0, 0, 360, 400, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
+        assert!(!host.is_null());
+        struct Window(HWND);
+        impl Drop for Window { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
+        let _host = Window(host);
+        let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_REPORT | LVS_OWNERDATA, 0, 0, 340, 380, host, ptr::null_mut(), inst, ptr::null());
+        assert!(!list.is_null());
+        col(list, 0, "Name", 250);
+        put(list, LVM_SETITEMCOUNT, 8, 0);
+        ST.with_borrow_mut(|s| {
+            s.main_list = list;
+            s.rows = (0..8).map(|i| row(i.to_string(), None)).collect();
+        });
+        let base = LVITEMW { state: LVIS_SELECTED, stateMask: LVIS_SELECTED, ..std::mem::zeroed() };
+        put(list, LVM_SETITEMSTATE, 7, &base as *const _ as isize);
+        let mut top: RECT = std::mem::zeroed();
+        assert_ne!(put(list, LVM_GETITEMRECT, 0, &mut top as *mut _ as isize), 0);
+        let start = POINT { x: 0, y: top.top + 1 };
+        let mut applied = vec![false; 8];
+        applied[7] = true;
+        MARQUEE.with_borrow_mut(|m| *m = Some(Marquee { hwnd: list, start, cur: start, base: vec![7], applied }));
+        let selected = || (0..8).filter(|&i| put(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) != 0).collect::<Vec<_>>();
+        move_margin_drag(list, POINT { x: 200, y: top.top + row_h() * 3 + dp(dims().row_edge) + 3 });
+        assert_eq!(selected(), [0, 1, 2, 3, 7]);
+        move_margin_drag(list, POINT { x: 200, y: top.top + dp(dims().row_edge) + 3 });
+        assert_eq!(selected(), [0, 7]);
+        move_margin_drag(list, POINT { x: 0, y: top.top + row_h() });
+        assert_eq!(selected(), [7]);
+        MARQUEE.with_borrow_mut(|m| *m = None);
+    }
+}
+
+/// Ends the margin drag: applies the last point, removes the box and releases the mouse capture.
+unsafe fn finish_margin_drag(h: HWND, release: bool, pt: Option<POINT>) {
+    if !marquee_active(h) { return; }
+    if let Some(p) = pt { move_margin_drag(h, p); }
+    if let Some(m) = MARQUEE.with_borrow_mut(|m| m.take()) {
+        if m.hwnd == h { invalidate_marquee(h, norm_rect(m.start, m.cur)); }
+    }
+    if release && GetCapture() == h { ReleaseCapture(); }
+}
+
+/// Paints the drag box above the list: a translucent accent fill (the rows stay visible) and a crisp 1 px border,
+/// clipped to `clip`.
+unsafe fn draw_marquee(dc: HDC, clip: RECT, mut mr: RECT) {
+    if mr.right == mr.left && mr.bottom > mr.top { mr.right += 1; } // a straight vertical drag still shows a 1 px box
+    if mr.bottom == mr.top && mr.right > mr.left { mr.bottom += 1; }
+    if mr.right <= mr.left || mr.bottom <= mr.top { return; }
+    if mr.right <= clip.left || mr.left >= clip.right || mr.bottom <= clip.top || mr.top >= clip.bottom { return; }
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+    let (w, h) = (mr.right - mr.left, mr.bottom - mr.top);
+    let mdc = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, w, h);
+    let old = SelectObject(mdc, bmp);
+    let b = CreateSolidBrush(pal().accent);
+    FillRect(mdc, &rc(0, 0, w, h), b);
+    DeleteObject(b);
+    let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 30, AlphaFormat: 0 };
+    AlphaBlend(dc, mr.left, mr.top, w, h, mdc, 0, 0, w, h, bf);
+    SelectObject(mdc, old);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+    let line = mix(pal().accent, pal().text, dims().main_hot);
+    let t = sc(1).max(1);
+    fill(dc, rc(mr.left, mr.top, mr.right, mr.top + t), line, 0);
+    fill(dc, rc(mr.left, mr.bottom - t, mr.right, mr.bottom), line, 0);
+    fill(dc, rc(mr.left, mr.top, mr.left + t, mr.bottom), line, 0);
+    fill(dc, rc(mr.right - t, mr.top, mr.right, mr.bottom), line, 0);
+    RestoreDC(dc, saved);
 }
 
 /// The list row under the pointer (-1: none), kept by the list's subclass.
@@ -788,6 +1493,37 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_PAINT && viewmode::small() { crate::listing::small_columns(h); } // a new size reset them some messages ago
+    if matches!(m, LVM_SETITEMCOUNT | WM_NCHITTEST) && ST.with(|c| c.try_borrow().is_ok_and(|s| s.main_list == h || s.glist == h)) {
+        if m == LVM_SETITEMCOUNT && marquee_active(h) { finish_margin_drag(h, true, None); }
+        let result = DefSubclassProc(h, m, wp, lp);
+        if m == LVM_SETITEMCOUNT {
+            crate::listing::small_columns(h); // a new row count resets them
+            if SendMessageW(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize { fit_browser_columns(h); } // the new row count may have added or removed the scrollbar
+        } else if result == HTCLIENT as isize {
+            // Margins do not belong to a row: they pass through to the window, which starts the margin drag or opens
+            // the folder menu. The grouped icon view keeps the right margin only.
+            let mut pt = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            ScreenToClient(h, &mut pt);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if custom_rows(h) {
+                if !point_on_row(h, cr, pt) { return HTTRANSPARENT as isize; }
+            } else if grid_view(h) {
+                if !point_on_grid(h, cr, pt) { return HTTRANSPARENT as isize; }
+            } else if pt.x >= columns_right(cr.right) { return HTTRANSPARENT as isize; }
+        }
+        return result;
+    }
+    if (m == WM_MOUSEMOVE || m == WM_LBUTTONUP || m == WM_CAPTURECHANGED) && marquee_active(h) {
+        let pt = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+        match m {
+            WM_MOUSEMOVE => { move_margin_drag(h, pt); }
+            WM_LBUTTONUP => { finish_margin_drag(h, true, Some(pt)); }
+            _ => { finish_margin_drag(h, false, None); }
+        }
+        return 0;
+    }
     if m == WM_ERASEBKGND && NAV_DRAG.get().is_some() {
         return 1; // LVS_EX_DOUBLEBUFFER paints the full background; skipping erase eliminates resize flicker
     }
@@ -810,13 +1546,38 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 return 0; // the second press of a double click must not fold it back
             }
         }
+        // touch double-taps in margins/gaps can still reach SysListView32; ignore if outside every card (#1292)
+        if m == WM_LBUTTONDBLCLK {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let pt = POINT { x, y };
+            let grouped = ST.with(|c| c.try_borrow().is_ok_and(|st| st.grouped_icons && st.glist == h));
+            let miss = if custom_rows(h) {
+                !point_on_row(h, cr, pt)
+            } else if grid_view(h) {
+                !point_on_grid(h, cr, pt)
+            } else if grouped {
+                let mut ht: LVHITTESTINFO = std::mem::zeroed();
+                ht.pt = pt;
+                SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize) < 0
+            } else {
+                false
+            };
+            if miss { return 0; }
+        }
     }
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
         let (mx, my) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-        ht.pt = POINT { x: mx, y: my };
-        let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        let pt = POINT { x: mx, y: my };
+        ht.pt = pt;
+        let mut i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        if custom_rows(h) {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if !point_on_row(h, cr, pt) { i = -1; } // the space around the cards is margin, not a row
+        }
         let old = ROWHOT.replace(i);
         let mut moved = old != i;
         if moved {
@@ -838,18 +1599,6 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         if HDRHOT.replace(-1) != -1 { InvalidateRect(h, ptr::null(), 0); }
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
         InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
-    }
-    if m == WM_NOTIFY {
-        let code = (*(lp as *const NMHDR)).code;
-        if (code == HDN_ITEMCHANGINGW || code == HDN_ITEMCHANGINGA)
-            && (*(lp as *const NMHDR)).hwndFrom == SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND
-            && !COL_ADJUST.get()
-        {
-            let nh = &*(lp as *const NMHEADERW);
-            if !nh.pitem.is_null() && (*nh.pitem).mask & HDI_WIDTH != 0 {
-                header_width_guard(h, nh.iItem, &mut *nh.pitem);
-            }
-        }
     }
     if m == WM_NOTIFY {
         let nm = &*(lp as *const NMCUSTOMDRAW);
@@ -903,9 +1652,31 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, new: RECT, pill: RECT, search: RECT, view: RECT, side: RECT, more: RECT, cmds: Vec<RECT> }
 
 pub(crate) fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+
+/// Width of the New button: glyph, the translated label and the drop-down chevron at the window DPI.
+fn new_button_w() -> i32 {
+    NEW_W.with(|c| {
+        if c.get() > 0 { return c.get(); }
+        let text_w = unsafe {
+            let dc = GetDC(ptr::null_mut());
+            let f = font(dims().detail, FW_NORMAL, ui_face()) as HFONT;
+            let old = SelectObject(dc, f);
+            let label = w(new_label());
+            let mut sz: SIZE = std::mem::zeroed();
+            GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut sz);
+            SelectObject(dc, old);
+            DeleteObject(f);
+            ReleaseDC(ptr::null_mut(), dc);
+            sz.cx
+        };
+        let width = (text_w + sp(&[S7, S7, S3])).max(sp(&[S7, S7, S7, S1]));
+        c.set(width);
+        width
+    })
+}
 
 fn layout(cw: i32, n: usize) -> Layout {
     let d = dims();
@@ -918,15 +1689,22 @@ fn layout(cw: i32, n: usize) -> Layout {
     let (by0, by1, bs) = (dp(d.tool_y), dp(d.tool_y + d.tool), dp(d.tool));
     let (m, gap) = (dp(d.margin), dp(d.tool_gap));
     let btn = |i: i32| rc(m + i * (bs + gap), by0, m + i * (bs + gap) + bs, by1);
+    // the right-hand buttons: the details pane toggle sits between View and the folder menu, so the address pill
+    // (which ends where Search begins) gets shorter by its width
     let more = rc(cw - m - bs, by0, cw - m, by1);
-    let view = rc(more.left - gap - bs, by0, more.left - gap, by1);
+    let side = rc(more.left - gap - bs, by0, more.left - gap, by1);
+    let view = rc(side.left - gap - bs, by0, side.left - gap, by1);
     let search = rc(view.left - gap - bs, by0, view.left - gap, by1);
     let reload = btn(RELOAD - 1);
+    let (can_new, drives) = ST.with(|s| s.try_borrow().map_or((false, false), |s| (can_create(&s.dir), this_pc(&s.dir))));
+    let new = if can_new { let l = reload.right + gap; rc(l, by0, l + new_button_w(), by1) } else { rc(0, 0, 0, 0) };
+    let start = if can_new { new.right } else { reload.right } + dp(d.pill_gap);
     // command buttons only while the address pill keeps a usable width
-    let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir)));
-    let cmds: Vec<RECT> = if cw >= dp(d.cmds_from) && !drives { (RELOAD..RELOAD + CMD_GLYPHS.len() as i32).map(btn).collect() } else { vec![] };
-    let pill = rc(cmds.last().unwrap_or(&reload).right + dp(d.pill_gap), by0, search.left - dp(d.pill_gap), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    let cmds: Vec<RECT> = if cw >= dp(d.cmds_from) && !drives {
+        (0..CMD_GLYPHS.len() as i32).map(|i| { let l = start + i * (bs + gap); rc(l, by0, l + bs, by1) }).collect()
+    } else { vec![] };
+    let pill = rc(cmds.last().map_or(start, |r| r.right + dp(d.pill_gap)), by0, search.left - dp(d.pill_gap), by1);
+    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, new, pill, search, view, side, more, cmds }
 }
 
 pub(crate) fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -939,27 +1717,128 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
     layout(r.right, n).tabs.iter().position(|t| inside(t, x, y))
 }
 
+/// The gap between the tabs (0..=len) nearest to client x: where a dragged tab lands.
+fn tab_gap(tabs: &[RECT], x: i32) -> usize {
+    tabs.iter().position(|t| x < (t.left + t.right) / 2).unwrap_or(tabs.len())
+}
+
+/// The other explorer window under the screen point `sp` (None: empty desktop, another app, or this same window).
+unsafe fn other_explorer_at(sp: POINT, own: HWND) -> HWND {
+    let hit = WindowFromPoint(sp);
+    if hit.is_null() { return ptr::null_mut(); }
+    let root = GetAncestor(hit, GA_ROOT);
+    if root.is_null() || root == own { return ptr::null_mut(); }
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(root, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+    if String::from_utf16_lossy(&cls[..n.min(cls.len())]) == "RustExplorer" { root } else { ptr::null_mut() }
+}
+
+/// Tells another explorer window that a dragged tab is over it at screen point `sp`; Some(slot) = it accepted the drop.
+unsafe fn send_tab_hover(target: HWND, sp: POINT) -> Option<usize> {
+    if target.is_null() { return None; }
+    let mut res = 0usize;
+    let ok = SendMessageTimeoutW(target, WM_TAB_DRAG, sp.x as isize as usize, sp.y as isize, SMTO_ABORTIFHUNG, 500, &mut res) != 0 && res > 0;
+    ok.then(|| res - 1)
+}
+
+unsafe fn send_tab_leave(target: HWND) {
+    if target.is_null() { return; }
+    let mut res = 0usize;
+    let _ = SendMessageTimeoutW(target, WM_TAB_DRAG_LEAVE, 0, 0, SMTO_ABORTIFHUNG, 300, &mut res);
+}
+
+/// Hands `dir` to the other window `target`, to become its tab at `slot`; true when it took it.
+unsafe fn send_tab_move(target: HWND, slot: usize, dir: &Path) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    let text = format!("{slot}\0{}", dir.to_string_lossy());
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let c = COPYDATASTRUCT { dwData: TAB_MOVE_MAGIC, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut _ };
+    let mut res = 0usize;
+    SendMessageTimeoutW(target, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut res) != 0 && res == 1
+}
+
+/// Hover of a dragged tab from another explorer window: marks the gap in this window's tab bar (or the end when over the
+/// list). Returns the insert slot, or None when the point is outside this window.
+pub unsafe fn remote_tab_drag(h: HWND, sx: i32, sy: i32) -> Option<usize> {
+    let (chrome, n) = ST.with_borrow(|st| (st.tab, st.tabs.len()));
+    if chrome.is_null() { return None; }
+    let mut wr: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut wr);
+    if sx < wr.left || sx >= wr.right || sy < wr.top || sy >= wr.bottom {
+        clear_remote_tab_drag(h);
+        return None;
+    }
+    let mut p = POINT { x: sx, y: sy };
+    ScreenToClient(chrome, &mut p);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(chrome, &mut cr);
+    let slot = if p.y >= 0 && p.y < tab_band() { tab_gap(&layout(cr.right, n).tabs, p.x) } else { n };
+    if REMOTE_HOVER.replace(Some(slot)) != Some(slot) { InvalidateRect(chrome, ptr::null(), 0); }
+    Some(slot)
+}
+
+pub unsafe fn clear_remote_tab_drag(_h: HWND) {
+    if REMOTE_HOVER.replace(None).is_some() {
+        let chrome = ST.with_borrow(|st| st.tab);
+        if !chrome.is_null() { InvalidateRect(chrome, ptr::null(), 0); }
+    }
+}
+
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (NEW, &l.new), (SEARCH, &l.search), (VIEW, &l.view), (SIDE, &l.side), (MORE, &l.more), (PLUS, &l.plus)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) && cmd_enabled(i) { return CMD + i as i32; } }
+    let sr = SCOPE_RECT.get();
+    if (asking() || searching()) && sr.right > sr.left && inside(&sr, x, y) { return SCOPE; }
     NONE
+}
+
+/// Screen point under the New button: where its drop-down opens.
+pub fn new_menu_anchor() -> Option<POINT> {
+    let (chrome, n) = ST.with_borrow(|st| (st.tab, st.tabs.len()));
+    if chrome.is_null() { return None; }
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        let mut cr: RECT = std::mem::zeroed();
+        GetWindowRect(chrome, &mut wr);
+        GetClientRect(chrome, &mut cr);
+        let l = layout(cr.right, n);
+        (l.new.right > l.new.left).then(|| POINT { x: wr.left + l.new.left, y: wr.bottom + sc(2) })
+    }
+}
+
+/// Where the View button's menu opens.
+pub fn view_menu_anchor() -> Option<POINT> {
+    let (chrome, n) = ST.with_borrow(|st| (st.tab, st.tabs.len()));
+    if chrome.is_null() { return None; }
+    unsafe {
+        let (mut wr, mut cr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
+        GetWindowRect(chrome, &mut wr);
+        GetClientRect(chrome, &mut cr);
+        let v = layout(cr.right, n).view;
+        (v.right > v.left).then(|| POINT { x: wr.left + v.left, y: wr.bottom + sc(2) })
+    }
 }
 
 /// Puts the address box inside the pill.
 pub fn place_edit(chrome: HWND) {
     unsafe {
-        let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+        let Some((edit, dir)) = ST.with(|c| c.try_borrow().ok().map(|s| (s.edit, s.dir.clone()))) else { return };
         if edit.is_null() { return; }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
         let p = layout(r.right, 1).pill;
         let d = dims();
         let eh = dp(d.edit_h);
-        MoveWindow(edit, p.left + dp(d.pill_text), (p.top + p.bottom - eh) / 2, (p.right - p.left - dp(d.pill_text) - dp(d.edit_end)).max(0), eh, 1);
+        let right_pad = if asking() || searching() {
+            scope_chip_metrics(chrome, &dir).map_or(dp(d.edit_end), |(_, w)| w + dp(d.edit_end))
+        } else {
+            dp(d.edit_end)
+        };
+        MoveWindow(edit, p.left + dp(d.pill_text), (p.top + p.bottom - eh) / 2, (p.right - p.left - dp(d.pill_text) - right_pad).max(0), eh, 1);
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
     }
 }
@@ -1020,7 +1899,7 @@ pub(crate) unsafe fn caps(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
 }
 
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
-unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
+pub(crate) unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
     let (t, p) = (hv(key, on), press_t(key));
     if t > f32::EPSILON || p > 0.0 { fill(dc, r, mix(mix(base, to, t), pal().accent, dims().press * p), rad); }
 }
@@ -1031,7 +1910,7 @@ unsafe fn paint_chrome(hwnd: HWND, printed: HDC) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing
-    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone(), SendMessageW(s.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0)));
+    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(|t| label(&t.dir)).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone(), SendMessageW(s.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0)));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir, selected)) = snap else { return };
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
@@ -1043,15 +1922,22 @@ unsafe fn paint_chrome(hwnd: HWND, printed: HDC) {
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
     let d = dims();
-    let (f_txt, f_glyph, f_small) = (font(d.detail, FW_NORMAL, ui_face()) as HFONT, font(d.glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT, font(d.label, FW_NORMAL, winrust_common::style::icon_face()) as HFONT);
+    let (f_txt, f_glyph, f_small, f_chip) = (font(d.detail, FW_NORMAL, ui_face()) as HFONT, font(d.glyph, FW_NORMAL, winrust_common::style::icon_face()) as HFONT, font(d.label, FW_NORMAL, winrust_common::style::icon_face()) as HFONT, font(d.label, FW_NORMAL, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
     // tabs
+    let drag = TABDRAG.get().filter(|d| d.moved);
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        if on { winrust_common::look::chosen(dc, *t, pal().bg, corner(*t), true); } else { fill(dc, *t, mix(mix(pal().bg, pal().hover, th), pal().accent, d.press * p), dp(d.glow)); }
+        let base = mix(mix(pal().bg, pal().hover, th), pal().accent, d.press * p);
+        let (picked, pulled) = drag.map_or((false, false), |d| (d.from == i, d.from == i && d.outside && (l.tabs.len() > 1 || !d.target.is_null())));
+        // the dragged tab is dimmed in its old place (or lit while it is being pulled out into a new window)
+        if pulled { fill(dc, *t, mix(base, pal().accent, d.press), dp(d.glow)); }
+        else if picked { fill(dc, *t, mix(base, pal().bg, 1.0 - d.press), dp(d.glow)); }
+        else if on { winrust_common::look::chosen(dc, *t, pal().bg, corner(*t), true); }
+        else { fill(dc, *t, base, dp(d.glow)); }
         SelectObject(dc, f_txt);
         text(dc, &labels[i], rc(t.left + dp(d.tab_text), t.top, t.right - dp(if labels.len() > 1 { d.tab_close_room } else { d.tab_end }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
         if labels.len() > 1 && (on || th > f32::EPSILON) {
@@ -1061,15 +1947,58 @@ unsafe fn paint_chrome(hwnd: HWND, printed: HDC) {
             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { d.close_idle }), DT_CENTER);
         }
     }
+    // where a dragged tab would land: the halo in that gap (also while a tab from another explorer is over this window),
+    // and a ghost of a locally dragged tab following the pointer
+    let local = drag.filter(|d| !d.outside && l.tabs.len() > 1);
+    let (ty0, ty1) = (dp(d.tab_y), dp(d.tab_y + d.tab_h));
+    if let Some(slot) = local.map(|d| d.slot).or(REMOTE_HOVER.get()) {
+        let n = l.tabs.len();
+        let gx = if slot == 0 {
+            l.tabs.first().map_or(dp(d.margin), |t| t.left - dp(d.tab_gap) / 2)
+        } else if slot >= n {
+            l.tabs.last().map_or(dp(d.margin), |t| t.right + dp(d.tab_gap) / 2)
+        } else {
+            l.tabs[slot].left - dp(d.tab_gap) / 2
+        };
+        fill(dc, rc(gx - dp(d.tab_gap), ty0 + dp(d.tab_gap), gx + dp(d.tab_gap), ty1 - dp(d.tab_gap)), mix(pal().bg, pal().accent, d.press), dp(d.tab_gap));
+    }
+    if let Some(dr) = local {
+        if let Some(from_t) = l.tabs.get(dr.from) {
+            let gw = (from_t.right - from_t.left).clamp(dp(d.tab_min), dp(d.tab_max));
+            let gl = (dr.x - gw / 2).clamp(dp(d.margin), (cr.right - dp(d.margin) - gw).max(dp(d.margin)));
+            let g = rc(gl, ty0, gl + gw, ty1);
+            winrust_common::look::chosen(dc, g, pal().bg, corner(g), true);
+            SelectObject(dc, f_txt);
+            text(dc, &labels[dr.from], rc(g.left + dp(d.tab_text), g.top, g.right - dp(d.tab_text), g.bottom), pal().text, DT_LEFT);
+        }
+    }
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, dp(d.glow_small), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
-    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
+    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E80A}" } else { "\u{E8FD}" }, true), (MORE, l.more, "\u{E712}", true)] {
         if enabled { glow(dc, k, r, pal().bg, pal().hover, dp(d.glow), hot == k); }
         text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
+    }
+    // the details pane toggle: lit while the pane is shown
+    let side_on = crate::details::enabled();
+    let side_base = if side_on { mix(pal().bg, pal().accent, dims().btn_hot) } else { pal().bg };
+    if side_on { fill(dc, l.side, side_base, sp(&[S4])); }
+    glow(dc, SIDE, l.side, side_base, pal().hover, sp(&[S4]), hot == SIDE);
+    text(dc, "\u{E946}", l.side, if side_on { pal().accent } else { pal().text }, DT_CENTER);
+
+    // New button with its drop-down chevron
+    if l.new.right > l.new.left {
+        glow(dc, NEW, l.new, pal().bg, pal().hover, sp(&[S4]), hot == NEW);
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E710}", rc(l.new.left + sp(&[S4, S1]), l.new.top, l.new.left + sp(&[S7, S1]), l.new.bottom), pal().text, DT_CENTER);
+        SelectObject(dc, f_txt);
+        text(dc, new_label(), rc(l.new.left + sp(&[S7, S3]), l.new.top, l.new.right - sp(&[S6, S2]), l.new.bottom), pal().text, DT_LEFT);
+        SelectObject(dc, f_small);
+        text(dc, "\u{E70D}", rc(l.new.right - sp(&[S6, S2]), l.new.top, l.new.right - sp(&[S3]), l.new.bottom), pal().dim, DT_CENTER);
+        SelectObject(dc, f_glyph);
     }
 
     SELECTED.set(selected);
@@ -1086,14 +2015,28 @@ unsafe fn paint_chrome(hwnd: HWND, printed: HDC) {
     SelectObject(dc, f_glyph);
     let searching = SEARCHING.with_borrow(|s| s.clone());
     text(dc, if searching.is_some() || asking() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + dp(d.pill_glyph_x), l.pill.top, l.pill.left + dp(d.pill_glyph_x + d.pill_glyph_w), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
+    let sr = if let Some((chip_label, chip_w)) = scope_chip_metrics(hwnd, &dir) {
+        let sr = rc((l.pill.right - dp(d.glow_small) - chip_w).max(l.pill.left + dp(d.pill_text)), l.pill.top + dp(d.crumb_inset), l.pill.right - dp(d.glow_small), l.pill.bottom - dp(d.crumb_inset));
+        SCOPE_RECT.set(sr);
+        let chip_base = mix(pill(), pal().text, d.btn_rest);
+        fill(dc, sr, chip_base, dp(d.glow));
+        glow(dc, SCOPE, sr, chip_base, pal().hover, dp(d.glow), hot == SCOPE);
+        SelectObject(dc, f_chip);
+        text(dc, &chip_label, sr, if hot == SCOPE { pal().text } else { pal().accent }, DT_CENTER);
+        sr
+    } else {
+        let empty = rc(0, 0, 0, 0);
+        SCOPE_RECT.set(empty);
+        empty
+    };
     // not being edited: the path as clickable parts, like Windows 11 Explorer ("C: > Users > me"); the edit box is hidden
     let mut crumbs = vec![];
     if !focused {
-        let (x0, x1) = (l.pill.left + dp(d.pill_text), l.pill.right - dp(d.pill_end));
+        let (x0, x1) = (l.pill.left + dp(d.pill_text), if sr.right > sr.left { sr.left - sp(&[S4]) } else { l.pill.right - dp(d.pill_end) });
         let (t, b) = (l.pill.top + dp(d.crumb_inset), l.pill.bottom - dp(d.crumb_inset));
         if let Some(q) = &searching {
             SelectObject(dc, f_txt);
-            text(dc, &tf!("Результаты для \u{201C}{}\u{201D}", "Results for \u{201C}{}\u{201D}", fr: "Résultats pour \u{201C}{}\u{201D}", ja: "\u{201C}{}\u{201D} の検索結果", pt: "Resultados para \u{201C}{}\u{201D}", zh: "\u{201C}{}\u{201D} 的搜索结果", q), rc(x0 + dp(d.crumb_x), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
+            text(dc, &tf!("Результаты для \u{201C}{}\u{201D}", "Results for \u{201C}{}\u{201D}", fr: "Résultats pour \u{201C}{}\u{201D}", ja: "\u{201C}{}\u{201D} の検索結果", pt: "Resultados para \u{201C}{}\u{201D}", zh: "\u{201C}{}\u{201D} 的搜索结果", q), rc(x0 + dp(d.crumb_x), l.pill.top, x1.max(x0 + sp(&[S3])), l.pill.bottom), pal().accent, DT_LEFT);
         } else {
             let parts = crumbs_of(&crate::bench::shown(&dir));
             let width = |s: &str| { let mut r = rc(0, 0, 0, 0); DrawTextW(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + dp(d.crumb_pad) };
@@ -1128,7 +2071,7 @@ unsafe fn paint_chrome(hwnd: HWND, printed: HDC) {
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_glyph, f_small] { DeleteObject(f); }
+    for f in [f_txt, f_glyph, f_small, f_chip] { DeleteObject(f); }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -1146,8 +2089,39 @@ unsafe fn strip(h: HWND) -> RECT {
 pub unsafe fn paint_main(h: HWND, printed: HDC) {
     let p = winrust_common::look::Painting::new(h, printed);
     let strip = strip(h);
+    paint_margin(h, p.dc);
     if p.area().bottom > strip.top { paint_status(p.dc, strip); }
     winrust_common::caption::paint(h, p.dc);
+}
+
+/// The gutter between the side pane and the list: the list's background, the header's bar along its top, and the drag
+/// box of a selection that started there.
+unsafe fn paint_margin(h: HWND, dc: HDC) {
+    let c = winrust_common::caption::content(h);
+    let d = dims();
+    let (top, bottom) = (c.top + dp(d.chrome), c.bottom - dp(d.status));
+    if bottom <= top { return; }
+    let nav = NAVWND.get() as HWND;
+    let mut left = c.left;
+    let mut nr: RECT = std::mem::zeroed();
+    if !nav.is_null() && GetWindowRect(nav, &mut nr) != 0 {
+        let mut p = POINT { x: nr.right, y: 0 };
+        ScreenToClient(h, &mut p);
+        left = p.x.max(c.left);
+    }
+    let right = left + list_margin();
+    fill(dc, rc(left, top, right, bottom), listbg(), 0);
+    let list = ST.with(|c| c.try_borrow().ok().map_or(ptr::null_mut(), |s| s.list));
+    let hdr: HWND = if list.is_null() { ptr::null_mut() } else { SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND };
+    let mut hr: RECT = std::mem::zeroed();
+    if !hdr.is_null() && IsWindowVisible(hdr) != 0 && GetClientRect(hdr, &mut hr) != 0 && hr.bottom > 0 {
+        fill(dc, rc(left, top, right, (top + hr.bottom).min(bottom)), pal().bg, 0);
+    }
+    if let Some(mr) = marquee_rect_for(list) {
+        let mut m = mr;
+        MapWindowPoints(list, h, &mut m as *mut RECT as *mut POINT, 2);
+        draw_marquee(dc, rc(left, top, right, bottom), m);
+    }
 }
 
 unsafe fn paint_status(dc: HDC, strip: RECT) {
@@ -1155,7 +2129,7 @@ unsafe fn paint_status(dc: HDC, strip: RECT) {
     FillRect(dc, &strip, bg);
     DeleteObject(bg);
     fill(dc, rc(strip.left, strip.top, strip.right, strip.top + 1), pal().line, 0); // hairline above the status line
-    if let Some(p) = crate::jobs::progress() {
+    if let Some(p) = crate::jobs::progress().map(|s| s.pct as f32 / 100.0) {
         // a copy, a pack or an unpack fills the rule, 2 px tall
         fill(dc, rc(strip.left, strip.top, strip.left + ((strip.right - strip.left) as f32 * p) as i32, strip.top + sc(2).max(2)), pal().accent, 0);
     }
@@ -1168,7 +2142,7 @@ unsafe fn paint_status(dc: HDC, strip: RECT) {
                 let Some(r) = usize::try_from(i).ok().and_then(|i| s.rows.get(i)) else { break };
                 if r.hdr { continue; }
                 n += 1;
-                if !r.dir { bytes += r.size; }
+                if r.size != SIZE_UNKNOWN { bytes += r.size; } // folders count once their size is known
             }
             let total = s.rows.iter().filter(|r| !r.hdr).count() + s.hidden.iter().map(Vec::len).sum::<usize>();
             (total, n, bytes, this_pc(&s.dir) && !searching(), crate::sh::is_network(&s.dir))
@@ -1229,6 +2203,176 @@ pub unsafe fn selection_dirty(h: HWND) {
     if selected != SELECTED.get() && !tab.is_null() { InvalidateRect(tab, ptr::null(), 0); }
 }
 
+// ---------- toolbar tooltips ----------
+
+const TIP_TIMER: usize = 5;
+const TIP_DELAY: u32 = 450; // how long the pointer rests on a button before its tooltip shows
+
+/// Tooltip text of a toolbar element ("" = none), so every button says what it does.
+fn tip_text(k: i32) -> &'static str {
+    match k {
+        BACK => t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "后退", es: "Atrás", de: "Zurück", fr: "Précédent", tr: "Geri", tw: "上一頁"),
+        FWD => t!("Вперёд", "Forward", ja: "進む", pt: "Avançar", zh: "前进", es: "Adelante", de: "Vorwärts", fr: "Suivant", tr: "İleri", tw: "下一頁"),
+        UP => t!("Вверх", "Up", ja: "上へ", pt: "Acima", zh: "向上一级", es: "Subir", de: "Nach oben", fr: "Monter", tr: "Yukarı", tw: "上一層"),
+        RELOAD => t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"),
+        NEW => new_label(),
+        SEARCH => t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋"),
+        VIEW => viewmode::title(),
+        MORE => t!("Меню папки", "Folder menu", ja: "フォルダー メニュー", pt: "Menu da pasta", zh: "文件夹菜单", es: "Menú de carpeta", de: "Ordner-Menü", fr: "Menu du dossier", tr: "Klasör menüsü", tw: "資料夾功能表"),
+        SCOPE => t!("Область поиска (нажмите для смены)", "Search scope (click to switch)", ja: "検索範囲（クリックして切替）", pt: "Escopo da pesquisa (clique para alternar)", zh: "搜索范围（点击切换）", es: "Ámbito de búsqueda (clic para cambiar)", de: "Suchbereich (Klick zum Wechseln)", fr: "Portée de recherche (cliquer pour changer)", tr: "Arama kapsamı (değiştirmek için tıkla)", tw: "搜尋範圍（點擊切換）", ko: "검색 범위 (클릭하여 전환)"),
+        SIDE => t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창"),
+        PLUS => t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁"),
+        k if (CMD..CMD + 5).contains(&k) => [
+            t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper", tw: "剪下"),
+            t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"),
+            t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上"),
+            t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
+            t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除"),
+        ][(k - CMD) as usize],
+        _ => "",
+    }
+}
+
+/// The box of toolbar element `k` in the chrome's client coordinates.
+fn key_rect(l: &Layout, k: i32) -> Option<RECT> {
+    match k {
+        BACK => Some(l.back), FWD => Some(l.fwd), UP => Some(l.up), RELOAD => Some(l.reload), NEW => Some(l.new),
+        SEARCH => Some(l.search), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more), PLUS => Some(l.plus),
+        SCOPE => { let r = SCOPE_RECT.get(); (r.right > r.left).then_some(r) }
+        k if (CMD..CMD + 5).contains(&k) => l.cmds.get((k - CMD) as usize).copied(),
+        _ => None,
+    }
+}
+
+/// Top-left of a `w` x `h` tooltip centered under the screen rect `anchor`, inside `area` (the monitor's work area).
+/// Below the button; above it when there is no room below.
+fn tip_pos(anchor: RECT, (tw, th): (i32, i32), area: RECT, gap: i32) -> (i32, i32) {
+    let x = (anchor.left + (anchor.right - anchor.left - tw) / 2).min(area.right - tw).max(area.left);
+    let y = if anchor.bottom + gap + th <= area.bottom { anchor.bottom + gap } else { (anchor.top - gap - th).max(area.top) };
+    (x, y)
+}
+
+unsafe extern "system" fn tip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m != WM_PAINT { return DefWindowProcW(h, m, wp, lp); }
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(h, &mut ps);
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    fill(dc, r, pal().line, sp(&[S4]));
+    fill(dc, rc(1, 1, r.right - 1, r.bottom - 1), pal().bg, sp(&[S3]) + 1);
+    let f = font(dims().label, FW_NORMAL, ui_face()) as HFONT;
+    let of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, pal().text); // the tip follows the current style, so its label stays readable in dark and light themes
+    let mut tr = rc(sp(&[S4, S1]), sp(&[S2]) + 1, r.right - (sp(&[S4]) + 1), r.bottom - (sp(&[S2]) + 1));
+    TIPTEXT.with_borrow(|s| { DrawTextW(dc, w(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK); });
+    SelectObject(dc, of);
+    DeleteObject(f);
+    EndPaint(h, &ps);
+    0
+}
+
+unsafe fn hide_tip(hwnd: HWND) {
+    KillTimer(hwnd, TIP_TIMER);
+    let tw = TIPWND.get() as HWND;
+    if !tw.is_null() && IsWindowVisible(tw) != 0 { ShowWindow(tw, SW_HIDE); }
+}
+
+/// Shows the tooltip of toolbar element `k` right under its button.
+unsafe fn show_tip(hwnd: HWND, k: i32) {
+    let text = tip_text(k);
+    if text.is_empty() { return; }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let l = layout(cr.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())));
+    let Some(r) = key_rect(&l, k) else { return };
+    let mut tw = TIPWND.get() as HWND;
+    if tw.is_null() {
+        let inst = GetModuleHandleW(ptr::null());
+        let class = w("RxTip");
+        let wc = WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: inst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        tw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1, GetAncestor(hwnd, GA_ROOT), ptr::null_mut(), inst, ptr::null());
+        TIPWND.set(tw as isize);
+    }
+    if tw.is_null() { return; }
+    // measure the text at 12 px, the same font the painter uses
+    let dc = GetDC(tw);
+    let f = font(dims().label, FW_NORMAL, ui_face()) as HFONT;
+    let of = SelectObject(dc, f);
+    let mut tr = rc(0, 0, 0, 0);
+    DrawTextW(dc, w(text).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    ReleaseDC(tw, dc);
+    let (t_w, t_h) = (tr.right + sp(&[S6, S2]), tr.bottom + sp(&[S4, S1]));
+    let mut at = POINT { x: r.left, y: r.top };
+    ClientToScreen(hwnd, &mut at);
+    let bw = r.right - r.left;
+    let anchor = rc(at.x, at.y, at.x + bw, at.y + (r.bottom - r.top));
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let area = if GetMonitorInfoW(MonitorFromPoint(POINT { x: at.x + bw / 2, y: at.y }, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rc(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let (x, y) = tip_pos(anchor, (t_w, t_h), area, sp(&[S3]));
+    TIPTEXT.replace(text.to_owned());
+    SetWindowRgn(tw, CreateRoundRectRgn(0, 0, t_w + 1, t_h + 1, sp(&[S4]), sp(&[S4])), 1);
+    SetWindowPos(tw, HWND_TOPMOST, x, y, t_w, t_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(tw, ptr::null(), 1);
+}
+
+/// Floating hint that follows the pointer while a dragged tab is outside the tab bar.
+unsafe fn show_drag_hint(hwnd: HWND, x: i32, y: i32, text: &str) {
+    let mut tw = TIPWND.get() as HWND;
+    if tw.is_null() {
+        let inst = GetModuleHandleW(ptr::null());
+        let class = w("RxTip");
+        let wc = WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: inst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        tw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1, GetAncestor(hwnd, GA_ROOT), ptr::null_mut(), inst, ptr::null());
+        TIPWND.set(tw as isize);
+    }
+    if tw.is_null() { return; }
+    let fresh = TIPTEXT.with_borrow(|s| s.as_str() != text);
+    if fresh {
+        let dc = GetDC(tw);
+        let f = font(dims().label, FW_NORMAL, ui_face()) as HFONT;
+        let of = SelectObject(dc, f);
+        let mut tr = rc(0, 0, 0, 0);
+        DrawTextW(dc, w(text).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+        SelectObject(dc, of);
+        DeleteObject(f);
+        ReleaseDC(tw, dc);
+        let (t_w, t_h) = (tr.right + sp(&[S6, S2]), tr.bottom + sp(&[S4, S1]));
+        TIPSIZE.set((t_w, t_h));
+        TIPTEXT.replace(text.to_owned());
+        SetWindowRgn(tw, CreateRoundRectRgn(0, 0, t_w + 1, t_h + 1, sp(&[S4]), sp(&[S4])), 1);
+        InvalidateRect(tw, ptr::null(), 1);
+    }
+    let (t_w, t_h) = TIPSIZE.get();
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let area = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rc(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let px = (pt.x + sp(&[S6])).clamp(area.left, (area.right - t_w).max(area.left));
+    let py = if pt.y + sp(&[S6, S1]) + t_h <= area.bottom { pt.y + sp(&[S6, S1]) } else { (pt.y - t_h - sp(&[S5])).max(area.top) };
+    SetWindowPos(tw, HWND_TOPMOST, px, py, t_w, t_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// Hides the toolbar tooltip now (the window went inactive while the pointer still rested on a button).
+pub unsafe fn dismiss_tip() {
+    let tab = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
+    if !tab.is_null() { hide_tip(tab); }
+}
+
 // ---------- chrome window ----------
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1241,19 +2385,63 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     match m {
         WM_PAINT | WM_PRINTCLIENT => paint_chrome(h, winrust_common::look::printed(m, wp)),
         WM_ERASEBKGND => return 1,
-        WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
+        WM_SIZE => { hide_tip(h); place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_TIMER if wp == TIP_TIMER => { KillTimer(h, TIP_TIMER); show_tip(h, HOT.get()); }
         WM_MOUSEMOVE => {
-            let k = match hit(&layout_now(), x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
+            if let Some(mut d) = TABDRAG.get() {
+                if !d.moved && (x - d.x0).abs().max((y - d.y0).abs()) > sp(&[S3]) { d.moved = true; }
+                if d.moved {
+                    let l = layout_now();
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut cr);
+                    d.x = x;
+                    d.slot = tab_gap(&l.tabs, x);
+                    d.outside = x < 0 || x >= cr.right || y < 0 || y >= tab_band();
+                    // over another explorer window? then that window shows the gap and takes the tab on release
+                    let mut sp = POINT { x, y };
+                    ClientToScreen(h, &mut sp);
+                    let hit = other_explorer_at(sp, GetAncestor(h, GA_ROOT));
+                    if hit != d.target {
+                        send_tab_leave(d.target);
+                        d.target = ptr::null_mut();
+                    }
+                    if !hit.is_null() && send_tab_hover(hit, sp).is_some() { d.target = hit; }
+                    TABDRAG.set(Some(d));
+                    if d.outside {
+                        if !d.target.is_null() {
+                            let hint = t!("Отпустите, чтобы перенести в это окно", "Release to move to this window", ja: "離すとこのウィンドウに移動します", pt: "Solte para mover para esta janela", zh: "松开以移动到该窗口", es: "Suelta para mover a esta ventana", de: "Loslassen, um in dieses Fenster zu verschieben", fr: "Relâchez pour déplacer dans cette fenêtre", tr: "Bırakınca bu pencereye taşınır", tw: "放開即可移到此視窗", ko: "놓으면 이 창으로 이동합니다");
+                            show_drag_hint(h, x, y, hint);
+                        } else if l.tabs.len() > 1 {
+                            let hint = t!("Отпустите, чтобы открыть в новом окне", "Release to open in a new window", ja: "離すと新しいウィンドウで開きます", pt: "Solte para abrir em uma nova janela", zh: "松开以在新窗口中打开", es: "Suelta para abrir en una ventana nueva", de: "Loslassen, um in einem neuen Fenster zu öffnen", fr: "Relâchez pour ouvrir dans une nouvelle fenêtre", tr: "Bırakınca yeni bir pencerede açılır", tw: "放開即可在新視窗中開啟", ko: "놓으면 새 창에서 열립니다");
+                            show_drag_hint(h, x, y, hint);
+                        } else {
+                            hide_tip(h);
+                        }
+                    } else {
+                        hide_tip(h);
+                    }
+                    InvalidateRect(h, ptr::null(), 0);
+                    return 0;
+                }
+            }
+            let l = layout_now();
+            let k = match hit(&l, x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
+            if HOT.replace(k) != k {
+                hide_tip(h);
+                if key_rect(&l, k).is_some() && !tip_text(k).is_empty() { SetTimer(h, TIP_TIMER, TIP_DELAY, None); }
+                InvalidateRect(h, ptr::null(), 0);
+            }
         }
         WM_MOUSELEAVE => {
+            hide_tip(h);
             HOT.set(NONE);
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            hide_tip(h);
             let l = layout_now();
             let k = hit(&l, x, y);
             if k == NONE {
@@ -1261,7 +2449,11 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     PRESS.set((CRUMB + i as i32, now()));
                     PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
                 } else if inside(&l.pill, x, y) {
-                    // the rest of the pill: type a path
+                    // the rest of the pill: type a path (or refine the active search)
+                    if searching() {
+                        set_asking(true);
+                        crate::edits::update_search_hint();
+                    }
                     let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
                     SetFocus(edit);
                     SendMessageW(edit, EM_SETSEL, 0, -1);
@@ -1271,12 +2463,71 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            // a tab pressed can be dragged along the bar, pulled out into a window of its own, or dropped on another explorer
+            if m == WM_LBUTTONDOWN && (TAB..CLOSE).contains(&k) {
+                let from = (k - TAB) as usize;
+                TABDRAG.set(Some(TabDrag { from, x0: x, y0: y, x, moved: false, slot: from, outside: false, target: ptr::null_mut() }));
+                SetCapture(h);
+            }
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);
+        }
+        WM_LBUTTONUP => {
+            if let Some(d) = TABDRAG.take() {
+                if GetCapture() == h { ReleaseCapture(); }
+                HOT.set(NONE);
+                hide_tip(h);
+                InvalidateRect(h, ptr::null(), 0);
+                if !d.moved { return 0; }
+                if !d.target.is_null() {
+                    // dropped on another explorer window: hand the folder over, then drop the tab here (the last tab closes this window)
+                    let mut sp = POINT { x, y };
+                    ClientToScreen(h, &mut sp);
+                    let slot = send_tab_hover(d.target, sp);
+                    let dir = ST.with_borrow(|st| st.tabs.get(d.from).map(|t| t.dir.clone()));
+                    if let (Some(slot), Some(dir)) = (slot, dir) {
+                        if send_tab_move(d.target, slot, &dir) {
+                            PostMessageW(GetParent(h), WM_UI, 29, d.from as isize);
+                            return 0;
+                        }
+                    }
+                    send_tab_leave(d.target);
+                    return 0;
+                }
+                let l = layout_now();
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let outside = x < 0 || x >= cr.right || y < 0 || y >= tab_band();
+                if outside {
+                    // pulled out of the tab bar: the tab opens in a new explorer window
+                    if l.tabs.len() > 1 { PostMessageW(GetParent(h), WM_UI, 28, d.from as isize); }
+                } else {
+                    let to = crate::navigate::tab_drop_index(d.from, tab_gap(&l.tabs, x));
+                    if to != d.from && to < l.tabs.len() { PostMessageW(GetParent(h), WM_UI, 27, (d.from | (to << 16)) as isize); }
+                }
+            }
+            return 0;
+        }
+        // the capture went elsewhere (Alt+Tab, a popup): the drag is called off
+        WM_CAPTURECHANGED => {
+            if let Some(d) = TABDRAG.take() {
+                send_tab_leave(d.target);
+                hide_tip(h);
+                InvalidateRect(h, ptr::null(), 0);
+            }
+            return 0;
+        }
+        WM_RBUTTONDOWN => return 0, // handled on the release; the painted chrome has no default menu
+        WM_RBUTTONUP => {
+            // unused toolbar space (not a button, a tab or the address pill): the current folder's own menu
+            let l = layout_now();
+            if y >= tab_band() && hit(&l, x, y) == NONE && !inside(&l.pill, x, y) {
+                PostMessageW(GetParent(h), WM_UI, 23, 0);
+            }
         }
         WM_COMMAND if matches!((wp >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
             // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour
@@ -1336,6 +2587,7 @@ thread_local! {
     static NAV_ANIM_ON: Cell<bool> = const { Cell::new(false) };
     static NAV_ANIM_T: Cell<u64> = const { Cell::new(0) };
     static NAV_LAST_NW: Cell<i32> = const { Cell::new(-1) };
+    static NAV_LAST_DW: Cell<i32> = const { Cell::new(-1) };
     static NAV_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // (screen x at drag start, nav width px at drag start)
     static NAV_GRIP_HOT: Cell<bool> = const { Cell::new(false) };
 }
@@ -1344,6 +2596,11 @@ thread_local! {
 unsafe extern "system" {
     fn timeBeginPeriod(uPeriod: u32) -> u32;
     fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+/// Raises the timer resolution while a drag runs, so its 8 ms layout timer ticks smoothly; pair every call with `false`.
+pub(super) unsafe fn timer_precise(on: bool) {
+    if on { timeBeginPeriod(1); } else { timeEndPeriod(1); }
 }
 
 fn nav_w_cur() -> i32 {
@@ -1368,7 +2625,11 @@ unsafe fn nav_on_grip(h: HWND, x: i32) -> bool {
     cr.right > 0 && x >= cr.right - sc(NAV_GRIP)
 }
 
-const FIRST_PIN: usize = 2; // after the Quick access heading and Home
+/// The Home row: its menu offers "Show OneDrive in Quick access" while that row is hidden.
+pub const HOME_ROW: usize = 1;
+const FIRST_PIN: usize = HOME_ROW + 1; // after the Quick access heading and Home
+/// The fixed OneDrive row's glyph; pinned rows never use it, so it tells that row apart from a pin of the same folder.
+const ONEDRIVE_GLYPH: &str = "\u{E753}";
 
 fn is_pin(i: usize) -> bool {
     (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i)
@@ -1391,7 +2652,7 @@ unsafe fn in_pane(h: HWND, x: i32) -> bool {
 
 /// The gap between the pins nearest to height `y`: 0 above the first pin, PIN_COUNT below the last.
 fn pin_gap(y: i32) -> usize {
-    let mut top = sc(8) - NAVSCROLL.get();
+    let mut top = sp(&[S4]) - NAVSCROLL.get();
     NAV.with_borrow(|n| {
         let mut gap = 0;
         for (i, it) in n.iter().enumerate().take(FIRST_PIN + PIN_COUNT.get()) {
@@ -1433,9 +2694,35 @@ pub fn save_pin_place(path: &Path, to: usize) -> std::io::Result<()> {
     KNOWN_FOLDERS.with(|cell| pins::move_to(path, to, cell.get_or_init(pins::known_folders)))
 }
 
+/// The OneDrive folder, when OneDrive is set up for this user.
+pub fn onedrive() -> Option<PathBuf> { env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) }
+
+/// "Hide from Quick access" on the OneDrive row is a marker file, shared by every window and kept across restarts.
+fn onedrive_marker() -> PathBuf {
+    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\quick-access-onedrive-hidden.txt")
+}
+pub fn onedrive_hidden() -> bool { onedrive_marker().exists() }
+
+/// Hides or shows the OneDrive row in this window. The caller broadcasts pins::changed_msg so that other windows follow
+/// (they also check when activated).
+pub fn set_onedrive_hidden(hide: bool) -> std::io::Result<()> {
+    let m = onedrive_marker();
+    if hide {
+        if let Some(d) = m.parent() { std::fs::create_dir_all(d)?; }
+        std::fs::write(&m, "hidden\r\n")?;
+    } else if m.exists() {
+        std::fs::remove_file(&m)?;
+    }
+    nav_refresh();
+    Ok(())
+}
+
 /// Update pins without rescanning the drives and portable devices.
 pub fn nav_refresh_pins() {
     if NAVWND.get() == 0 { return; }
+    // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder)
+    let shown = NAV.with_borrow(|nav| nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH));
+    if shown != (onedrive().is_some() && !onedrive_hidden()) { nav_refresh(); return; }
     let rows = pin_rows();
     let changed = NAV.with_borrow_mut(|nav| {
         let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();
@@ -1517,11 +2804,11 @@ fn drive_inventory() -> Vec<Drive> {
             let root = format!("{letter}:\\");
             let path = w(&root);
             let (kind, icon) = match GetDriveTypeW(path.as_ptr()) {
-                DRIVE_REMOVABLE => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器"), SIID_DRIVEREMOVE),
+                DRIVE_REMOVABLE => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器", tw: "卸除式磁碟機"), SIID_DRIVEREMOVE),
                 DRIVE_FIXED => (local, SIID_DRIVEFIXED),
-                DRIVE_REMOTE => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器"), SIID_DRIVENET),
-                DRIVE_CDROM => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱"), SIID_DRIVECD),
-                DRIVE_RAMDISK => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘"), SIID_DRIVEFIXED),
+                DRIVE_REMOTE => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器", tw: "網路磁碟機"), SIID_DRIVENET),
+                DRIVE_CDROM => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱", tw: "光碟機"), SIID_DRIVECD),
+                DRIVE_RAMDISK => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘", tw: "RAM 磁碟"), SIID_DRIVEFIXED),
                 _ => continue,
             };
             // Do not query a network share's metadata: an unavailable share can stall the UI.
@@ -1536,7 +2823,15 @@ fn drive_inventory() -> Vec<Drive> {
                     cap = Some((free, total));
                 }
             }
-            let label = wstr(label.as_ptr());
+            let mut label = wstr(label.as_ptr());
+            if icon == SIID_DRIVENET {
+                // the local redirector's table, not the server: a dead share answers at once (#1109)
+                let (local, mut remote) = (w(&format!("{letter}:")), [0u16; 300]);
+                let mut len = remote.len() as u32;
+                if windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW(local.as_ptr(), remote.as_mut_ptr(), &mut len) == 0 {
+                    label = share_title(&wstr(remote.as_ptr())).unwrap_or_default();
+                }
+            }
             let name = if icon == SIID_DRIVECD { disc_name(read, &label) } else if label.is_empty() { kind } else { &label };
             // The drive's own icon, as Explorer shows it (Windows logo on the system drive, Google Drive, a stick's autorun icon).
             // A network drive keeps the stock icon: asking the shell about a dead share can stall the UI.
@@ -1557,6 +2852,21 @@ fn disc_name(disc: bool, label: &str) -> &str {
     }
 }
 
+/// `\\server\share` as Explorer names a mapped drive: `share (\\server)`.
+fn share_title(remote: &str) -> Option<String> {
+    let (server, share) = remote.strip_prefix(r"\\")?.trim_end_matches('\\').split_once('\\')?;
+    (!server.is_empty() && !share.is_empty()).then(|| format!(r"{share} (\\{server})"))
+}
+
+#[cfg(test)]
+mod share_title_tests {
+    #[test]
+    fn a_mapped_drive_is_named_like_in_explorer() {
+        assert_eq!(super::share_title(r"\\nas\leo").as_deref(), Some(r"leo (\\nas)"));
+        assert_eq!(super::share_title(r"\\nas"), None);
+    }
+}
+
 /// System image-list index of a drive root's own icon (`root` is a NUL-terminated wide string); -1 = the shell has none.
 fn own_icon(root: &[u16]) -> i32 {
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
@@ -1565,7 +2875,7 @@ fn own_icon(root: &[u16]) -> i32 {
 }
 
 /// System image-list index of a stock icon; -1 = none.
-fn stock_icon(id: SHSTOCKICONID) -> i32 {
+pub(super) fn stock_icon(id: SHSTOCKICONID) -> i32 {
     let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
     if unsafe { SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut info) } >= 0 { info.iSysImageIndex } else { -1 }
 }
@@ -1573,10 +2883,25 @@ fn stock_icon(id: SHSTOCKICONID) -> i32 {
 /// The icon a drive row shows: its own, else the stock icon of its kind (both looked up once, in drive_inventory).
 fn drive_icon(d: &Drive) -> i32 { d.sys }
 
+/// The system image list's small icons (the same list the file list draws from).
+pub(crate) fn small_icons() -> isize {
+    thread_local! { static IL: Cell<isize> = const { Cell::new(0) }; }
+    if IL.get() == 0 {
+        let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        IL.set(unsafe { SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) } as isize);
+    }
+    IL.get()
+}
+
 pub fn drive_rows() -> Vec<Row> {
     DRIVES.with_borrow(|drives| drives.iter().map(|d| {
         Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon: drive_icon(d), thumb: -1, hdr: false, grp: -1 }
     }).collect())
+}
+
+/// Title, kind and (free, total) bytes of the drive with root `root`, from the last drive_inventory.
+pub(super) fn drive_info(root: &str) -> Option<(String, &'static str, Option<(u64, u64)>)> {
+    DRIVES.with_borrow(|drives| drives.iter().find(|d| d.root == root).map(|d| (d.title.clone(), d.kind, d.cap)))
 }
 
 pub fn drive_text(root: &str, column: i32) -> String {
@@ -1597,8 +2922,8 @@ pub fn nav_init(h: HWND) {
     let rows = pin_rows();
     let pin_count = rows.len();
     v.extend(rows);
-    if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
-        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
+    if let Some(p) = onedrive().filter(|_| !onedrive_hidden()) {
+        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: ONEDRIVE_GLYPH, cap: None });
     }
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
@@ -1608,7 +2933,7 @@ pub fn nav_init(h: HWND) {
     }));
     DRIVES.set(drives);
     if !winrust_common::bench::on() {
-        v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
+        v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…", tw: "連線網路磁碟機…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
         for d in wsl_distros() {
             v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
         }
@@ -1654,49 +2979,66 @@ unsafe fn layout_nav_and_list(win: HWND) {
     }
     let mut nw = if cw > dp(d.side_from) { sc(clamp_nav_w(nav_w_vis().round() as i32, cw, SCALE.get())) } else { 0 };
     if nw > 0 && !main_list.is_null() {
-        let max_nw = (cw - rest - nc_w - min_name).max(sc(NAV_MIN_W));
+        let max_nw = (cw - rest - nc_w - min_name - list_margin()).max(sc(NAV_MIN_W));
         nw = nw.min(max_nw);
     }
     let h = (c.bottom - c.top - top - status).max(0);
-    let new_list_w = (cw - nw).max(0);
+    let lx = nw + list_margin();
+    let side = crate::details::window();
+    let dw = crate::details::pane_w((cw - list_margin()).max(0), nw);
+    let new_list_w = (cw - lx - dw).max(0);
     let new_client_w = (new_list_w - nc_w).max(0);
-    let live = NAV_DRAG.get().is_some() || NAV_ANIM_ON.get();
-    if live && NAV_LAST_NW.replace(nw) == nw {
+    let live = NAV_DRAG.get().is_some() || NAV_ANIM_ON.get() || crate::details::dragging();
+    let (prev_nw, prev_dw) = (NAV_LAST_NW.get(), NAV_LAST_DW.get());
+    if live && prev_nw == nw && prev_dw == dw {
         return;
     }
-    if !live { NAV_LAST_NW.set(nw); }
+    NAV_LAST_NW.set(nw);
+    NAV_LAST_DW.set(dw);
     // Live resize (drag / animation): the list moves sideways by the same amount its Name column changes, so Date, Type and
     // Size stay put on screen. Two blits used to break that: SetWindowPos copied the old picture to the new origin (the
     // columns jumped by the move) and LVM_SETCOLUMNWIDTH scrolled them back. Freeze the list, move it without copying its
     // bits, fix the column, then paint it once.
     if live && !active_list.is_null() { SendMessageW(active_list, WM_SETREDRAW, 0, 0); }
-    if !main_list.is_null() && new_client_w < old_client_w { fit_columns_w(main_list, new_client_w, min_name); }
+    if !main_list.is_null() && new_client_w < old_client_w { fit_browser_columns_w(main_list, new_client_w); }
     let (x, y) = (c.left, c.top + top);
     let list_flags = SWP_NOZORDER | SWP_NOACTIVATE | if live { SWP_NOCOPYBITS } else { 0 };
-    let count = 1 + (!main_list.is_null() as i32) + (!glist.is_null() as i32);
+    let count = 1 + (!main_list.is_null() as i32) + (!glist.is_null() as i32) + (!side.is_null() as i32);
     let mut hdwp = BeginDeferWindowPos(count);
     if !hdwp.is_null() {
         hdwp = DeferWindowPos(hdwp, nav, ptr::null_mut(), x, y, nw, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        if !hdwp.is_null() && !side.is_null() {
+            hdwp = DeferWindowPos(hdwp, side, ptr::null_mut(), x + cw - dw, y, dw, h, list_flags);
+        }
         if !hdwp.is_null() && !main_list.is_null() {
-            hdwp = DeferWindowPos(hdwp, main_list, ptr::null_mut(), x + nw, y, new_list_w, h, list_flags);
+            hdwp = DeferWindowPos(hdwp, main_list, ptr::null_mut(), x + lx, y, new_list_w, h, list_flags);
         }
         if !hdwp.is_null() && !glist.is_null() {
-            hdwp = DeferWindowPos(hdwp, glist, ptr::null_mut(), x + nw, y, new_list_w, h, list_flags);
+            hdwp = DeferWindowPos(hdwp, glist, ptr::null_mut(), x + lx, y, new_list_w, h, list_flags);
         }
         if !hdwp.is_null() { EndDeferWindowPos(hdwp); }
     } else {
         MoveWindow(nav, x, y, nw, h, 1);
-        if !main_list.is_null() { MoveWindow(main_list, x + nw, y, new_list_w, h, 1); }
-        if !glist.is_null() { MoveWindow(glist, x + nw, y, new_list_w, h, 1); }
+        if !side.is_null() { MoveWindow(side, x + cw - dw, y, dw, h, 1); }
+        if !main_list.is_null() { MoveWindow(main_list, x + lx, y, new_list_w, h, 1); }
+        if !glist.is_null() { MoveWindow(glist, x + lx, y, new_list_w, h, 1); }
     }
-    if !main_list.is_null() && new_client_w >= old_client_w { fit_columns_w(main_list, new_client_w, min_name); }
+    if !main_list.is_null() && new_client_w >= old_client_w { fit_browser_columns_w(main_list, new_client_w); }
     if live {
         if !active_list.is_null() {
             SendMessageW(active_list, WM_SETREDRAW, 1, 0);
             RedrawWindow(active_list, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_UPDATENOW);
         }
-        RedrawWindow(nav, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+        // repaint only what moved, in the same frame as the list: the navigation pane stays put during a details pane drag,
+        // and the pane repaints right away instead of waiting behind the pointer messages
+        if prev_nw != nw { RedrawWindow(nav, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW); }
+        if prev_dw != dw && !side.is_null() { RedrawWindow(side, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW); }
     }
+}
+
+/// Lays out the navigation pane, the file list views and the details pane again (used while the details pane is dragged).
+pub(super) unsafe fn relayout_pane(h: HWND) {
+    layout_nav_and_list(GetParent(h));
 }
 
 /// Inside the caption and the border (painted by the window itself): the chrome on top, the pane on the left (hidden when
@@ -1900,12 +3242,23 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(h);
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(dy) = winrust_common::touch::vertical_pan(h, lp) {
+                if dy != 0 { nav_scroll(h, dy); }
+                return 0;
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         WM_RBUTTONUP => {
             if NAV_DRAG.get().is_none() && !nav_on_grip(h, x) {
                 if let Some((i, path)) = nav_at(y).filter(|(_, p)| p.as_os_str() != MAPDRIVE) {
                     let mut at = POINT { x, y };
                     ClientToScreen(h, &mut at);
-                    crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
+                    crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), i, at);
                 }
             }
         }
@@ -1992,19 +3345,6 @@ mod nav_tests {
         assert_eq!(clamp_nav_w(480, 761, 1.0), 441); // leaves 320 DIP for the file list
         assert_eq!(clamp_nav_w(400, 1522, 2.0), 400); // 1522px at 200% DPI = 761 DIP
     }
-
-    #[test]
-    fn a_dragged_column_never_pushes_size_out_of_the_list() {
-        use super::clamp_col_drag;
-        let w = [400, 160, 140, 96]; // sum = 796 in an 820 px list
-        assert_eq!(clamp_col_drag(3, &w, 200, 820, 40), 120); // Size stops at list right edge (820 - 700 = 120)
-        assert_eq!(clamp_col_drag(3, &w, 60, 820, 40), 60);   // shrinking Size left is allowed
-        assert_eq!(clamp_col_drag(3, &w, 10, 820, 40), 40);   // never below min_w
-        assert_eq!(clamp_col_drag(0, &w, 500, 820, 80), 424); // widening Name stops once Size hits list right edge
-        assert_eq!(clamp_col_drag(2, &w, 300, 820, 40), 164); // widening Type stops once Size hits list right edge
-        assert_eq!(clamp_col_drag(3, &w, 120, 700, 40), 96);  // already wider than list: cannot grow further
-        assert_eq!(clamp_col_drag(3, &w, 70, 700, 40), 70);   // already wider than list: shrinking still works
-    }
 }
 
 #[cfg(test)]
@@ -2029,6 +3369,70 @@ mod rename_tests {
         assert!(!has_invalid_name_chars("a file (copy) [1].txt"));
         assert!(!has_invalid_name_chars("新建文档.txt"));
         assert!(!has_invalid_name_chars(""));
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    #[test]
+    fn detail_columns_fit_their_content_and_name_takes_the_rest() {
+        // a wide list: the detail columns keep their wanted widths, Name gets the rest
+        assert_eq!(column_widths(900, [120, 80, 60], [100, 60, 50], 200), [640, 120, 80, 60]);
+        // a narrow list: the detail columns shrink toward their header widths, Name stays usable
+        let w = column_widths(420, [120, 80, 60], [100, 60, 50], 200);
+        assert_eq!(w[0], 200);
+        assert!(w[1] >= 100 && w[1] <= 120);
+        assert!(w[2] >= 60 && w[2] <= 80);
+        assert!(w[3] >= 50 && w[3] <= 60);
+        assert_eq!(w.iter().sum::<i32>(), 420, "the columns fit the list exactly");
+        // rounding up: both detail columns round up and would be one pixel too wide without settling
+        let w = column_widths(411, [101, 61, 50], [100, 60, 50], 200);
+        assert_eq!(w, [200, 100, 61, 50]);
+        assert_eq!(w.iter().sum::<i32>(), 411, "rounding never makes the columns wider than the list");
+        // narrower than Name plus the headers: Name keeps its minimum, the headers share the room left
+        let w = column_widths(300, [120, 80, 60], [100, 60, 50], 200);
+        assert_eq!(w, [200, 48, 29, 23]);
+        assert_eq!(w.iter().sum::<i32>(), 300);
+        // narrower than Name itself: Name takes the whole list
+        let w = column_widths(150, [120, 80, 60], [100, 60, 50], 200);
+        assert_eq!(w, [150, 0, 0, 0]);
+        // room left for Name below its minimum: Name keeps that room, the headers share the rest
+        let w = column_widths(150, [120, 80, 60], [100, 60, 50], 100);
+        assert_eq!(w, [100, 24, 15, 11]);
+        assert_eq!(w.iter().sum::<i32>(), 150);
+    }
+
+    #[test]
+    fn a_drag_stops_at_the_column_minimums_and_the_neighbours_follow() {
+        let mins = [200, 130, 90, 70];
+        // all detail columns are at their minimums: Name cannot grow
+        assert_eq!(resized([500, 130, 90, 70], mins, 0, 520), None);
+        // Name shrinks toward its minimum and Date modified takes the room
+        assert_eq!(resized([500, 130, 90, 70], mins, 0, 450), Some([450, 180, 90, 70]));
+        assert_eq!(resized([500, 130, 90, 70], mins, 0, 100), Some([200, 430, 90, 70]));
+        // Date modified is at its minimum already: a drag left changes nothing
+        assert_eq!(resized([500, 130, 90, 70], mins, 1, 100), None);
+        // Name grows: Date modified shrinks first, then Type, then Size, and the drag stops
+        assert_eq!(resized([500, 200, 150, 100], mins, 0, 600), Some([600, 130, 120, 100]));
+        assert_eq!(resized([500, 200, 150, 100], mins, 0, 700), Some([660, 130, 90, 70]));
+        // Date modified grows: Type gives the room; Type grows: Size gives it; Size is the last column
+        assert_eq!(resized([500, 200, 150, 100], mins, 1, 250), Some([500, 250, 100, 100]));
+        assert_eq!(resized([500, 200, 150, 100], mins, 2, 300), Some([500, 200, 180, 70]));
+        assert_eq!(resized([500, 200, 150, 100], mins, 2, 400), Some([500, 200, 180, 70]));
+        assert_eq!(resized([500, 200, 150, 100], mins, 3, 300), None);
+        // a shrink below the minimum stops at the minimum and gives the rest to the next column
+        assert_eq!(resized([500, 200, 150, 100], mins, 1, 50), Some([500, 130, 220, 100]));
+        // whatever the drag, the four widths still sum to the list width
+        for k in 0..3 {
+            for target in [0, 50, 100, 150, 200, 300, 500, 900] {
+                if let Some(w) = resized([500, 200, 150, 100], mins, k, target) {
+                    assert_eq!(w.iter().sum::<i32>(), 950, "drag {k} to {target}");
+                    assert!(w.iter().zip(mins).all(|(a, b)| *a >= b), "drag {k} to {target}: {w:?}");
+                }
+            }
+        }
     }
 }
 
@@ -2185,5 +3589,145 @@ mod heading_tests {
             assert_eq!(heading_at(list, 10, folded[1].1.top + row / 2), Some(1));
             DestroyWindow(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::*;
+
+    #[test]
+    fn every_toolbar_button_has_a_tooltip() {
+        // unit tests read Russian (lang!() in t!)
+        assert_eq!(tip_text(BACK), "Назад");
+        assert_eq!(tip_text(FWD), "Вперёд");
+        assert_eq!(tip_text(UP), "Вверх");
+        assert_eq!(tip_text(RELOAD), "Обновить");
+        assert_eq!(tip_text(NEW), "Создать");
+        assert_eq!(tip_text(SEARCH), "Поиск");
+        assert_eq!(tip_text(VIEW), "Просмотр");
+        assert_eq!(tip_text(SIDE), "Панель сведений");
+        assert_eq!(tip_text(MORE), "Меню папки");
+        assert_eq!(tip_text(PLUS), "Новая вкладка");
+        assert_eq!(tip_text(CMD), "Вырезать");
+        assert_eq!(tip_text(CMD + 1), "Копировать");
+        assert_eq!(tip_text(CMD + 2), "Вставить");
+        assert_eq!(tip_text(CMD + 3), "Переименовать");
+        assert_eq!(tip_text(CMD + 4), "Удалить");
+        assert_eq!(tip_text(TAB), "");
+        assert_eq!(tip_text(CRUMB), "");
+        assert_eq!(tip_text(CLOSE), "");
+    }
+
+    #[test]
+    fn tooltip_sits_under_the_button_and_stays_on_screen() {
+        let area = RECT { left: 0, top: 0, right: 1000, bottom: 800 };
+        let btn = RECT { left: 100, top: 40, right: 136, bottom: 76 };
+        // centered under the button
+        assert_eq!(tip_pos(btn, (80, 30), area, 6), (78, 82));
+        // near the right edge it shifts left, and near the bottom it flips above the button
+        let edge = RECT { left: 960, top: 780, right: 996, bottom: 790 };
+        assert_eq!(tip_pos(edge, (80, 30), area, 6), (920, 744));
+        // never left of the work area
+        assert_eq!(tip_pos(RECT { left: 0, top: 40, right: 20, bottom: 76 }, (120, 30), area, 6), (0, 82));
+    }
+
+    #[test]
+    fn toolbar_keys_map_to_their_boxes() {
+        let l = layout(1200, 1);
+        let box_of = |r: Option<RECT>| r.map(|r| (r.left, r.top, r.right, r.bottom));
+        assert_eq!(box_of(key_rect(&l, BACK)), box_of(Some(l.back)));
+        assert_eq!(box_of(key_rect(&l, NEW)), box_of(Some(l.new)));
+        assert_eq!(box_of(key_rect(&l, MORE)), box_of(Some(l.more)));
+        assert_eq!(box_of(key_rect(&l, CMD + 2)), box_of(l.cmds.get(2).copied()));
+        assert_eq!(box_of(key_rect(&l, TAB)), None);
+        assert_eq!(box_of(key_rect(&l, CMD + 5)), None);
+    }
+
+    /// WCAG 2.x relative luminance of a COLORREF (0x00BBGGRR).
+    fn luminance(c: u32) -> f64 {
+        let lin = |v: u32| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c & 0xFF) + 0.7152 * lin((c >> 8) & 0xFF) + 0.0722 * lin((c >> 16) & 0xFF)
+    }
+
+    /// The tooltip paints its label with `pal().text` on `pal().bg`. That pair must stay legible in every style,
+    /// otherwise a fix for one theme (e.g. forcing white for dark mode) would break the light ones.
+    #[test]
+    fn tooltip_label_contrasts_with_its_background_in_every_theme() {
+        use winrust_common::style::{PALS, MAC_LIGHT};
+        let mut palettes: Vec<(String, u32, u32)> = PALS.iter().enumerate()
+            .map(|(i, p)| (format!("PALS[{i}]"), p.bg, p.text)).collect();
+        palettes.push(("MAC_LIGHT".into(), MAC_LIGHT.bg, MAC_LIGHT.text));
+        for (name, bg, text) in palettes {
+            let (a, b) = (luminance(bg), luminance(text));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "{name}: tooltip text {text:#08X} on {bg:#08X} has only {ratio:.2}:1 contrast");
+        }
+    }
+}
+
+#[cfg(test)]
+mod new_button_tests {
+    use super::*;
+
+    #[test]
+    fn new_button_sits_between_reload_and_the_command_buttons() {
+        set_dpi(96);
+        ST.with_borrow_mut(|st| st.dir = PathBuf::from(r"C:\Users"));
+        let l = layout(sc(900), 1);
+        assert!(l.new.right > l.new.left, "the New button is shown in a folder");
+        assert!(l.new.left >= l.reload.right);
+        assert_eq!(l.cmds.len(), 5);
+        assert!(l.new.right <= l.cmds[0].left);
+        assert!(l.cmds.windows(2).all(|p| p[0].right <= p[1].left));
+        assert!(l.cmds[4].right <= l.pill.left);
+        assert!(l.pill.right - l.pill.left >= sc(120), "the address pill keeps a usable width");
+        let narrow = layout(sc(700), 1);
+        assert!(narrow.cmds.is_empty() && narrow.new.right > narrow.new.left);
+        assert!(narrow.pill.left >= narrow.new.right);
+        ST.with_borrow_mut(|st| st.dir = PathBuf::from(THIS_PC));
+        let pc = layout(sc(1000), 1);
+        assert_eq!((pc.new.left, pc.new.right), (0, 0), "no New button in This PC");
+    }
+}
+
+#[cfg(test)]
+mod wheel_area_tests {
+    use super::{in_list_area, RECT};
+    #[test]
+    fn ctrl_wheel_area_includes_the_list_and_its_left_margin() {
+        let r = RECT { left: 100, top: 50, right: 500, bottom: 400 };
+        assert!(in_list_area(r, 100, 50, 14));
+        assert!(in_list_area(r, 499, 399, 14));
+        assert!(in_list_area(r, 90, 200, 14), "the left margin strip belongs to the folder area");
+        assert!(in_list_area(r, 86, 200, 14));
+        assert!(!in_list_area(r, 85, 200, 14));
+        assert!(!in_list_area(r, 500, 200, 14));
+        assert!(!in_list_area(r, 200, 400, 14));
+        assert!(!in_list_area(r, 200, 49, 14));
+    }
+}
+
+#[cfg(test)]
+mod link_ext_tests {
+    use super::{empty_below_top, keep_link_ext};
+    #[test]
+    fn a_renamed_shortcut_stays_a_shortcut() {
+        let f = |from: &str, new: &str| keep_link_ext(std::path::Path::new(from), new.into());
+        assert_eq!(f(r"C:\d\a.lnk", "new"), "new.lnk");
+        assert_eq!(f(r"C:\d\a.LNK", "new.lnk"), "new.lnk");
+        assert_eq!(f(r"C:\d\a.url", "v1.2"), "v1.2.url");
+        assert_eq!(f(r"C:\d\a.txt", "b"), "b");
+    }
+    #[test]
+    fn empty_below_top_covers_only_the_gap_below_the_last_row() {
+        assert_eq!(empty_below_top(28, None, 400), Some(28));
+        assert_eq!(empty_below_top(28, Some(180), 400), Some(180));
+        assert_eq!(empty_below_top(28, Some(10), 400), Some(28));
+        assert_eq!(empty_below_top(28, Some(400), 400), None);
+        assert_eq!(empty_below_top(28, Some(460), 400), None);
     }
 }
