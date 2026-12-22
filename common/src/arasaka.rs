@@ -181,11 +181,24 @@ pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = PathBuf::from(tmp);
     let done = std::fs::File::create(&tmp)
         .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| rename_patiently(&tmp, path, std::time::Duration::from_secs(1)));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     done
+}
+
+/// Renames over `to`, tried again for `most` while Windows refuses it: a program that looks at each file just written, an
+/// indexer or an antivirus, holds one written twice in a row for a few hundred ms.
+fn rename_patiently(from: &Path, to: &Path, most: std::time::Duration) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    let since = std::time::Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.raw_os_error().is_some_and(|c| [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].contains(&(c as u32))) && since.elapsed() < most => std::thread::sleep(std::time::Duration::from_millis(10)),
+            r => return r,
+        }
+    }
 }
 
 /// What follows `"key":` for each place `key` is a key in `json`, trimmed. The same text can also be a value
@@ -313,6 +326,30 @@ pub fn key_stats() -> Option<([u32; 3], bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_held_for_a_moment_is_still_written() {
+        use std::{os::windows::fs::OpenOptionsExt, time::Duration};
+        let dir = std::env::temp_dir().join(format!("arasaka-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (f, new) = (dir.join("look.txt"), dir.join("new"));
+        std::fs::write(&f, "old").unwrap();
+        // read by one that lets others read and write, not rename
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(3).open(&f).unwrap();
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        write_whole(&f, "new").unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        let held = hold();
+        std::fs::write(&new, "newer").unwrap();
+        assert!(rename_patiently(&new, &f, Duration::from_millis(50)).is_err(), "not for ever");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn theme_values_are_read_in_their_section() {
