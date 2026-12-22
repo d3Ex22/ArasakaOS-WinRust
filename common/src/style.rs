@@ -39,7 +39,7 @@ pub const SHARED_FILES: &[&str] = &[
     "style.txt", "colors.txt", "side.txt", "autohide.txt", "bar-size.txt", "icon-size.txt",
     "bar-opacity.txt", "align-left.txt", "start-left.txt", "floating.txt", "themes.txt",
     "lang.txt", "glass.txt", "dock-apps.txt", "oxid-welcome.txt", "icons.txt",
-    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "look.txt", "tray-size.txt", "ui-font.txt",
+    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "look.txt", "ui-font.txt",
 ];
 
 /// %ProgramData%\WinRust, where shared look and bar settings live.
@@ -337,6 +337,13 @@ static STYLE: Cached = Cached::new(); // index into ALL
 
 fn index(s: Style) -> u8 {
     ALL.iter().position(|&v| v == s).unwrap_or(0) as u8
+}
+
+/// Held by a test that calls `reload`, or counts on nothing calling it: the caches of the whole process are read again.
+#[cfg(test)]
+pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Forgets every cached setting, so each is read from its file again when next asked (on the broadcast `msg()`).
@@ -1104,10 +1111,9 @@ pub fn themes_from_text(text: &str) -> Vec<Theme> {
 pub fn reset_all() -> io::Result<()> {
     TRAY_ALL.clear("tray-all.txt");
     batch(|| {
-        let bar = [set_side(Side::Bottom), set_bar_size(1), set_tray_size(1), set_icon_size(60), set_autohide_mode(AutoHide::Off), set_floating(false), set_align_left(false), set_start_left(false), set_dock_place(0)];
-        let choices = ["tray-place", "bars-order", "bars-gap", "dock-lift", "dock-side", "tray-lift", "tray-side", "dock-look", "tray-look"].map(|n| set_choice(n, 0));
+        let bar = [set_side(Side::Bottom), set_bar_size(1), set_icon_size(60), set_autohide_mode(AutoHide::Off), set_floating(false), set_align_left(false), set_start_left(false)];
         let rest = [set_alttab_per_monitor(false), Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100, look: crate::theme::Setup::default() }.apply()];
-        all(bar.into_iter().chain(choices).chain(rest))
+        all(bar.into_iter().chain(rest))
     })
 }
 
@@ -1429,36 +1435,14 @@ pub fn set_bar_size(v: u8) -> io::Result<()> {
     save("bar-size.txt", &v.min(SIZE_MAX).to_string())
 }
 
-/// Height class of ArasakaOS's status bar, the right one, as `bar_size`; the bar's until set apart.
-pub fn tray_size() -> u8 {
-    read_size("tray-size.txt").unwrap_or_else(bar_size)
-}
-
-pub fn set_tray_size(v: u8) -> io::Result<()> {
-    save("tray-size.txt", &v.min(SIZE_MAX).to_string())
-}
-
-fn read_choice(name: &str, max: u8) -> Option<u8> {
-    read_file(&format!("{name}.txt")).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= max)
-}
-
 /// One of ArasakaOS's bar choices, %ProgramData%\WinRust\<name>.txt: 0, the default, to `max`. Read when asked:
 /// arasaka-shell reads them once at its start.
 pub fn choice(name: &str, max: u8) -> u8 {
-    read_choice(name, max).unwrap_or(0)
+    read_file(&format!("{name}.txt")).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= max).unwrap_or(0)
 }
 
 pub fn set_choice(name: &str, v: u8) -> io::Result<()> {
     save(&format!("{name}.txt"), &v.to_string())
-}
-
-/// Where ArasakaOS's dock sits along the bottom: 0 centred, 1 left, 2 right; WinRust's left alignment until set.
-pub fn dock_place() -> u8 {
-    read_choice("dock-place", 2).unwrap_or(align_left() as u8)
-}
-
-pub fn set_dock_place(v: u8) -> io::Result<()> {
-    batch(|| all([set_choice("dock-place", v), set_align_left(v == 1)]))
 }
 
 static ICON_SIZE: Cached = Cached::new();
@@ -1515,6 +1499,7 @@ mod tests {
 
     #[test]
     fn glass_settings_are_written_and_read_back() {
+        let _alone = alone();
         let c = GlassCfg { tint: 42, round: 7, ..GLASS_DEFAULT };
         set_glass_cfg(&c).unwrap();
         assert_eq!(glass_cfg(), c);
@@ -1699,6 +1684,7 @@ mod tests {
 
     #[test]
     fn cached_and_custom_ui_font_sync_glass_and_leave_no_temp_files() {
+        let _alone = alone();
         let dir = std::env::temp_dir().join(format!("winrust-style-font-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let font_cache = Parsed::new("ui-font.txt", None);

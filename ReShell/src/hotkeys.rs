@@ -59,9 +59,9 @@ fn open_settings() {
 /// What Win+<key> does here instead of in Explorer.
 fn win_action(vk: u32) -> Option<fn()> {
     match vk {
-        0x45 => Some(open_files),                        // E
-        0x44 => Some(winrust_common::desktop::toggle),   // D
-        0x49 => Some(open_settings),                     // I
+        0x45 => Some(open_files),                               // E
+        0x44 => Some(winrust_common::desktop::toggle_shortcut), // D
+        0x49 => Some(open_settings),                            // I
         _ => None,
     }
 }
@@ -194,6 +194,11 @@ mod tests {
         let ids = [[1u8; 16], [2; 16], [3; 16]].concat();
         assert_eq!(super::index_in(&ids, &[2; 16]), Some((1, 3)));
         assert_eq!(super::index_in(&ids, &[9; 16]), None);
+    }
+
+    #[test]
+    fn win_d_follows_the_primary_monitor_choice() {
+        assert!(super::win_action(0x44).is_some_and(|f| std::ptr::fn_addr_eq(f, winrust_common::desktop::toggle_shortcut as fn())));
     }
 
     #[test]

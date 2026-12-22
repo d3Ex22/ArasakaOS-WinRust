@@ -13,6 +13,11 @@ pub fn dir() -> PathBuf {
     if old.is_dir() { old } else { new }
 }
 
+/// ArasakaOS is installed: its shell sits in its Program Files folder.
+pub fn installed() -> bool {
+    crate::program_files().join(r"ArasakaOS\arasaka-shell.exe").is_file()
+}
+
 fn data_dir() -> PathBuf {
     crate::env_dir("LOCALAPPDATA").unwrap_or_default().join("ArasakaOS-Data")
 }

@@ -1,8 +1,8 @@
 //! Opens a Settings page (`ms-settings:...`). The shell's protocol handler opens it directly while Windows' immersive shell
 //! services run, with or without Explorer as the shell. Where activation fails (0x80040900) and no other process holds the
-//! shell window: start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. Done on a
-//! background thread: it waits for processes, a hook or UI thread must not. Shared by Win+I (reshell), the topbar's menus
-//! and arasaka-shell.
+//! shell window: start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. ArasakaOS
+//! never does: it starts ShellAppRuntime and asks again. Done on a background thread: it waits for processes, a hook or UI
+//! thread must not. Shared by Win+I (reshell), the topbar's menus and arasaka-shell.
 use crate::proc;
 use std::{os::windows::process::CommandExt, process::{Command, Stdio}, thread::sleep, time::Duration};
 use windows_sys::Win32::{
@@ -181,9 +181,28 @@ pub fn mark_autostart_done() {
     }
 }
 
+/// Store apps (Calculator, Settings) need the immersive shell services Explorer hosted: without them activation fails with
+/// "Class not registered" or a hidden window (#242). ShellAppRuntime provides them without an Explorer shell. Started only
+/// once the session's autostart has run, and with no shell window up.
+pub fn ensure_app_runtime() {
+    const RUNTIME: &str = "ShellAppRuntime.exe";
+    let Some(root) = std::env::var_os("SystemRoot") else { return };
+    let exe = std::path::PathBuf::from(root).join("System32").join(RUNTIME);
+    if unsafe { !GetShellWindow().is_null() } || !exe.exists() || !proc::pids(RUNTIME).is_empty() {
+        return;
+    }
+    // without the marker ShellAppRuntime runs the Run keys itself, including the entries turned off in Task Manager
+    mark_autostart_done();
+    crate::shell_log(&format!("{RUNTIME} started: {}", crate::launch::executable_args(&exe, &[])));
+}
+
 /// After WinRust's shell parts are gone: makes sure Explorer is the shell with its taskbar. An explorer.exe started while
-/// our desktop (a Progman window) was up stays a plain folder host, and the user was left with no taskbar (#324).
+/// our desktop (a Progman window) was up stays a plain folder host, and the user was left with no taskbar (#324). Not under
+/// ArasakaOS, which stays the shell.
 pub fn ensure_explorer_shell() {
+    if crate::arasaka::installed() {
+        return;
+    }
     wait(30, explorer_ready);
     if explorer_ready() {
         return;
@@ -294,13 +313,51 @@ fn foreign_shell() -> bool {
     shell_pid().is_some_and(|p| !proc::pids("rust-explorer.exe").contains(&p) && !proc::pids("explorer.exe").contains(&p))
 }
 
+/// How often, and how far apart, a page is asked for again while ShellAppRuntime comes up.
+const HOST_TRIES: u32 = 20;
+const HOST_PAUSE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, PartialEq)]
+enum Opened {
+    Shown,
+    Refused,
+    /// Only Explorer as the shell can show the page.
+    NeedsExplorer,
+}
+
+/// Asks for a page with `open`. Under ArasakaOS (`ours`) one that fails is asked for again after `host`, never through
+/// Explorer.
+fn open_page(ours: bool, mut open: impl FnMut() -> bool, host: impl FnOnce(), pause: Duration) -> Opened {
+    if open() {
+        return Opened::Shown;
+    }
+    if !ours {
+        return Opened::NeedsExplorer;
+    }
+    host();
+    let shown = (0..HOST_TRIES).any(|_| {
+        sleep(pause);
+        open()
+    });
+    if shown { Opened::Shown } else { Opened::Refused }
+}
+
 fn run(uri: &str) {
     kill_stale();
-    if direct(uri) {
-        wait(50, || !proc::pids(SETTINGS).is_empty());
-        sleep(Duration::from_secs(1));
-        return raise();
+    // an Explorer still there runs the session's autostart: rs-shell starts the runtime after it
+    let host = || if proc::shell_explorers().is_empty() { ensure_app_runtime() };
+    match open_page(crate::arasaka::installed(), || direct(uri), host, HOST_PAUSE) {
+        Opened::Shown => {
+            wait(50, || !proc::pids(SETTINGS).is_empty());
+            sleep(Duration::from_secs(1));
+            raise();
+        }
+        Opened::Refused => crate::shell_log(&format!("{uri} not opened: Windows refused it with ShellAppRuntime as the host")),
+        Opened::NeedsExplorer => through_explorer(uri),
     }
+}
+
+fn through_explorer(uri: &str) {
     let mut started = false;
     let mut lent = std::ptr::null_mut();
     if !settings_shell() && !foreign_shell() {
@@ -491,7 +548,27 @@ pub fn default_apps_uri(app: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Own, own_page, should_wait_for_explorer};
+    use super::{HOST_TRIES, Opened, Own, open_page, own_page, should_wait_for_explorer};
+    use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn arasaka_asks_again_and_never_needs_explorer() {
+        let (asked, hosts) = (Cell::new(0), Cell::new(0));
+        let ask = |ours, opens_at| {
+            asked.set(0);
+            hosts.set(0);
+            let open = || {
+                asked.set(asked.get() + 1);
+                asked.get() == opens_at
+            };
+            let r = open_page(ours, open, || hosts.set(hosts.get() + 1), Duration::ZERO);
+            (r, asked.get(), hosts.get())
+        };
+        assert_eq!(ask(true, 1), (Opened::Shown, 1, 0));
+        assert_eq!(ask(true, 4), (Opened::Shown, 4, 1), "once the host is up");
+        assert_eq!(ask(true, 0), (Opened::Refused, 1 + HOST_TRIES, 1), "given up, without Explorer");
+        assert_eq!(ask(false, 0), (Opened::NeedsExplorer, 1, 0));
+    }
 
     #[test]
     fn default_apps_page_escapes_the_registered_name() {

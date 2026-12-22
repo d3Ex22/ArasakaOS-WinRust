@@ -53,7 +53,7 @@ use pace::{KillTimer, SetTimer};
 use arasaka_ui::{D2D_RECT_F, Gpu, Instant, Surface, motion, rect, rgba};
 use live::Change;
 use slots::Prim;
-use winrust_common::{style::Side, theme::{self, Element, Slot, Tok}};
+use winrust_common::{power::Action, style::Side, theme::{self, Element, Slot, Tok}};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -463,6 +463,7 @@ enum Op {
     Run(&'static str, &'static str),
     Keys(&'static [VIRTUAL_KEY]),
     RunBox,
+    Power(Action),
     Sleep,
     NetConnect,
     NetDisconnect,
@@ -506,10 +507,10 @@ const START_MENU: &[(lang::Tr, bool, Op)] = &[
     (lang::SEARCH, false, Op::Keys(&[VK_LWIN, VK_S])),
     (lang::RUN, false, Op::RunBox),
     (lang::DESKTOP, false, Op::Keys(&[VK_LWIN, VK_D])),
-    (lang::SIGN_OUT, true, Op::Run("shutdown.exe", "/l")),
+    (lang::SIGN_OUT, true, Op::Power(Action::SignOut)),
     (lang::SLEEP, true, Op::Sleep),
-    (lang::RESTART, true, Op::Run("shutdown.exe", "/r /t 0")),
-    (lang::SHUT_DOWN, true, Op::Run("shutdown.exe", "/s /hybrid /t 0")),
+    (lang::RESTART, true, Op::Power(Action::Restart)),
+    (lang::SHUT_DOWN, true, Op::Power(Action::ShutDown)),
 ];
 
 /// A right click on the desktop itself, off the rail, after the rows Windows and the apps add to it.
@@ -2552,6 +2553,7 @@ impl App {
             Op::Launch(t) => return Ok(apps::open(t)),
             Op::LaunchAdmin(t) => return Ok(apps::run_as_admin(t)),
             Op::Run(exe, args) => return Ok(apps::run(exe, args)),
+            Op::Power(a) => return Ok(apps::power(a)),
             Op::Look => return Ok(apps::arasaka_settings()),
             Op::NextWall => return Ok(self.next_wallpaper()),
             Op::Keys(k) => return Ok(apps::keys(k)),
@@ -4664,8 +4666,10 @@ unsafe extern "system" fn dialog_event(_: HWINEVENTHOOK, _: u32, h: HWND, object
 
 /// RustyFiles takes the apps' look, our fonts with it.
 fn files_look() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static AGAIN: AtomicBool = AtomicBool::new(false);
     if !bench::on() {
-        std::thread::spawn(|| winrust_common::rustyfiles::sync(fonts_dir().as_deref()));
+        one_at_a_time(&BUSY, &AGAIN, || _ = winrust_common::rustyfiles::sync(fonts_dir().as_deref()));
     }
 }
 
@@ -5426,6 +5430,13 @@ mod tests {
         });
         let waited: Vec<_> = std::iter::from_fn(next_waiting).collect();
         assert_eq!(waited, [(keys::WM_ALTTAB, 0, 0), (keys::WM_ALTUP, keys::SWITCH, 0), (play_msg(), 2, 0), (WM_POWERBROADCAST, 0, 0)], "every key in order, the last of each state");
+    }
+
+    #[test]
+    fn the_power_rows_leave_shutdown_to_the_shared_actions() {
+        let asked: Vec<Action> = START_MENU.iter().filter_map(|r| if let Op::Power(a) = r.2 { Some(a) } else { None }).collect();
+        assert_eq!(asked, [Action::SignOut, Action::Restart, Action::ShutDown]);
+        assert!(!START_MENU.iter().any(|r| matches!(r.2, Op::Run("shutdown.exe", _))));
     }
 
     #[test]

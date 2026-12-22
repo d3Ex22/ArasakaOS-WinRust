@@ -48,7 +48,18 @@ struct Watch {
     ov: Box<OVERLAPPED>,
     /// Only the signal matters: a change that overflows it still completes the read.
     buf: Box<[u32; 256]>,
-    note: HDEVNOTIFY,
+    note: Note,
+}
+
+/// What Windows tells about a drive's removal, until dropped. It outlives the watch's folder: the outcome comes by it.
+struct Note(HDEVNOTIFY);
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { UnregisterDeviceNotification(self.0) };
+        }
+    }
 }
 
 impl Watch {
@@ -65,7 +76,7 @@ impl Watch {
                 let filter = DEV_BROADCAST_HANDLE { dbch_size: size_of::<DEV_BROADCAST_HANDLE>() as u32, dbch_devicetype: DBT_DEVTYP_HANDLE, dbch_handle: dir, ..Default::default() };
                 note = RegisterDeviceNotificationW(window, (&filter as *const DEV_BROADCAST_HANDLE).cast(), DEVICE_NOTIFY_WINDOW_HANDLE);
             }
-            let mut watch = Watch { drive: drive.into(), bin, dir, ov, buf: Box::new([0; 256]), note };
+            let mut watch = Watch { drive: drive.into(), bin, dir, ov, buf: Box::new([0; 256]), note: Note(note) };
             watch.arm().then_some(watch)
         }
     }
@@ -90,9 +101,6 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
-            if !self.note.is_null() {
-                UnregisterDeviceNotification(self.note);
-            }
             // the read owns `ov` and `buf` until its cancellation completes
             let mut n = 0;
             if CancelIoEx(self.dir, &*self.ov) != 0 {
@@ -107,8 +115,8 @@ impl Drop for Watch {
 #[derive(Default)]
 struct State {
     watches: Vec<Watch>,
-    /// Drives Windows is removing: left unwatched until the removal fails or a drive comes or goes.
-    leaving: Vec<String>,
+    /// Drives Windows is removing: left unwatched until the removal is done or refused, or a drive comes or goes.
+    leaving: Vec<(String, Note)>,
     /// The drives must be listed again.
     stale: bool,
 }
@@ -138,7 +146,7 @@ pub fn watch(changed: impl Fn() + Send + 'static) {
                 }
                 s.stale = false;
                 s.watches.clear();
-                for d in drives().into_iter().filter(|d| !s.leaving.contains(d)) {
+                for d in drives().into_iter().filter(|d| !s.leaving.iter().any(|l| l.0 == *d)) {
                     let bin = format!("{d}$Recycle.Bin");
                     let is_bin = std::path::Path::new(&bin).is_dir();
                     s.watches.extend(Watch::open(&d, if is_bin { &bin } else { &d }, is_bin, window));
@@ -188,14 +196,15 @@ unsafe extern "system" fn device_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let b = unsafe { &*(lp as *const DEV_BROADCAST_HANDLE) };
     if b.dbch_devicetype == DBT_DEVTYP_HANDLE {
         STATE.with_borrow_mut(|s| match wp as u32 {
-            DBT_DEVICEQUERYREMOVE | DBT_DEVICEREMOVEPENDING | DBT_DEVICEREMOVECOMPLETE => {
-                if let Some(at) = s.watches.iter().position(|w| w.dir == b.dbch_handle) {
-                    let w = s.watches.remove(at);
-                    s.leaving.push(w.drive.clone());
+            DBT_DEVICEQUERYREMOVE | DBT_DEVICEREMOVEPENDING => {
+                if let Some(at) = s.watches.iter().position(|w| w.note.0 == b.dbch_hdevnotify) {
+                    let mut w = s.watches.remove(at);
+                    s.leaving.push((std::mem::take(&mut w.drive), std::mem::replace(&mut w.note, Note(ptr::null_mut()))));
                 }
             }
-            DBT_DEVICEQUERYREMOVEFAILED => {
-                s.leaving.clear();
+            DBT_DEVICEQUERYREMOVEFAILED | DBT_DEVICEREMOVECOMPLETE => {
+                s.watches.retain(|w| w.note.0 != b.dbch_hdevnotify);
+                s.leaving.retain(|l| l.1.0 != b.dbch_hdevnotify);
                 s.stale = true;
             }
             _ => {}
@@ -230,7 +239,7 @@ pub fn parse_info(b: &[u8]) -> Option<(u64, u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::{System::Threading::WaitForSingleObject, UI::WindowsAndMessaging::DestroyWindow};
 
     fn open_alone(path: &str) -> HANDLE {
         unsafe { CreateFileW(w(path).as_ptr(), FILE_LIST_DIRECTORY, 0, ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, ptr::null_mut()) }
@@ -251,6 +260,35 @@ mod tests {
         let h = open_alone(&path);
         assert_ne!(h, INVALID_HANDLE_VALUE);
         unsafe { CloseHandle(h) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drive_asked_to_leave_is_let_go_then_listed_again_whatever_the_outcome() {
+        let dir = std::env::temp_dir().join(format!("winrust-bin-leave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let window = unsafe { CreateWindowExW(0, w("STATIC").as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), ptr::null_mut(), ptr::null()) };
+        let state = || STATE.with_borrow(|s| (s.watches.len(), s.leaving.iter().map(|l| l.0.clone()).collect::<Vec<_>>(), s.stale));
+        for outcome in [DBT_DEVICEQUERYREMOVEFAILED, DBT_DEVICEREMOVECOMPLETE] {
+            let watch = Watch::open("Q:\\", &path, true, window).expect("watch");
+            let note = watch.note.0;
+            assert!(!note.is_null());
+            STATE.with_borrow_mut(|s| *s = State { watches: vec![watch], ..Default::default() });
+            let tell = |event: u32| {
+                let b = DEV_BROADCAST_HANDLE { dbch_devicetype: DBT_DEVTYP_HANDLE, dbch_hdevnotify: note, ..Default::default() };
+                unsafe { device_proc(window, WM_DEVICECHANGE, event as WPARAM, &b as *const DEV_BROADCAST_HANDLE as LPARAM) }
+            };
+            assert_eq!(tell(DBT_DEVICEQUERYREMOVE), 1);
+            assert_eq!(state(), (0, vec!["Q:\\".to_string()], false));
+            STATE.with_borrow(|s| assert_eq!(s.leaving[0].1.0, note, "still registered: the outcome comes by it"));
+            let h = open_alone(&path);
+            assert_ne!(h, INVALID_HANDLE_VALUE, "the folder is let go");
+            unsafe { CloseHandle(h) };
+            tell(outcome);
+            assert_eq!(state(), (0, vec![], true));
+        }
+        unsafe { DestroyWindow(window) };
         let _ = std::fs::remove_dir_all(&dir);
     }
 

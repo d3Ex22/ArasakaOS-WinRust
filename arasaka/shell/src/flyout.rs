@@ -16,7 +16,7 @@ use crate::{
     status, wifi,
 };
 use arasaka_ui::*;
-use winrust_common::{calendar, theme::{self, Cut, Element, FlyoutDims, Slot}};
+use winrust_common::{calendar, power::Action, theme::{self, Cut, Element, FlyoutDims, Slot}};
 use std::sync::{
     Arc,
     atomic::{AtomicIsize, Ordering::Relaxed},
@@ -96,9 +96,9 @@ impl Power {
         match self {
             Power::Lock => apps::run("rundll32.exe", "user32.dll,LockWorkStation"),
             Power::Sleep => drop(std::thread::spawn(winrust_common::power::sleep_now)),
-            Power::SignOut => apps::run("shutdown.exe", "/l"),
-            Power::Restart => apps::run("shutdown.exe", "/r /t 0"),
-            Power::Off => apps::run("shutdown.exe", "/s /hybrid /t 0"),
+            Power::SignOut => apps::power(Action::SignOut),
+            Power::Restart => apps::power(Action::Restart),
+            Power::Off => apps::power(Action::ShutDown),
         }
     }
 }

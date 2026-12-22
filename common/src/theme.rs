@@ -2501,6 +2501,7 @@ mod tests {
 
     #[test]
     fn look_txt_is_made_from_the_old_files_once() {
+        let _alone = style::alone();
         let f = file().unwrap();
         let colors = style::data_file("colors.txt").unwrap();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();

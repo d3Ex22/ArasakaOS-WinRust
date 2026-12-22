@@ -124,32 +124,48 @@ pub fn cmdline(pid: u32) -> Option<String> {
     }
 }
 
-/// Asks the top-level windows of `pids` to close, as their close button would, and waits up to `wait` for the processes
-/// to end. true when they all ended.
-pub fn close_windows(pids: &[u32], wait: std::time::Duration) -> bool {
+/// The visible top-level windows of `pids`.
+pub fn windows_of(pids: &[u32]) -> Vec<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, WAIT_OBJECT_0},
-        System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject},
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE},
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
     };
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
-        let pids = unsafe { &*(l as *const Vec<u32>) };
+        let (pids, found) = unsafe { &mut *(l as *mut (&[u32], Vec<HWND>)) };
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(h, &mut pid) };
         if pids.contains(&pid) && unsafe { IsWindowVisible(h) } != 0 {
-            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+            found.push(h);
         }
         1
     }
+    let mut all = (pids, Vec::new());
+    unsafe { EnumWindows(Some(each), &mut all as *mut (&[u32], Vec<HWND>) as LPARAM) };
+    all.1
+}
+
+/// Asks the windows of `pids` to close, as their close button would, and waits up to `wait` for the processes to end.
+/// true when there was a window to close, whether its process ended or not.
+pub fn close_windows(pids: &[u32], wait: std::time::Duration) -> bool {
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+    };
+    let windows = windows_of(pids);
+    if windows.is_empty() {
+        return false;
+    }
     let handles: Vec<_> = pids.iter().map(|&p| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) }).filter(|h| !h.is_null()).collect();
-    let list = pids.to_vec();
-    unsafe { EnumWindows(Some(each), &list as *const Vec<u32> as LPARAM) };
+    for h in windows {
+        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+    }
     let until = std::time::Instant::now() + wait;
-    let ended = handles.iter().all(|&h| unsafe { WaitForSingleObject(h, until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32) } == WAIT_OBJECT_0);
+    let _ = handles.iter().all(|&h| unsafe { WaitForSingleObject(h, until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32) } == WAIT_OBJECT_0);
     for h in handles {
         unsafe { CloseHandle(h) };
     }
-    ended
+    true
 }
 
 pub fn kill(pid: u32) {
@@ -232,6 +248,20 @@ mod tests {
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe C:\Users"));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe /factory,{5BD95610-9434-43C2-886C-57852CC8A120} -Embedding"));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe ms-settings:"));
+    }
+
+    #[test]
+    fn a_process_that_outlives_its_windows_had_some_to_close() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let me = [std::process::id()];
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP | WS_VISIBLE, -32000, -32000, 0, 0, null, null, null, std::ptr::null()) };
+        assert!(super::windows_of(&me).contains(&h));
+        assert!(super::close_windows(&me, std::time::Duration::from_millis(20)));
+        unsafe { DestroyWindow(h) };
+        assert!(!super::windows_of(&me).contains(&h));
+        assert!(!super::close_windows(&[], std::time::Duration::ZERO));
     }
 
     #[test]
