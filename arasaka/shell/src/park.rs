@@ -2,6 +2,7 @@
 //! thread, nothing that can wait on a busy card. Its host window, tray, keys and threads stay; what it draws is let go
 //! of and built again for the first message that needs it.
 use crate::*;
+use std::sync::atomic::AtomicU32;
 
 /// How long every screen has to stay covered, with nothing of ours in view, before the device goes: a game starting
 /// leaves its screen again and again, and an Alt+Tab is soon over.
@@ -23,8 +24,12 @@ const DRESS_MS: u32 = 600;
 const LAST_TIMER: usize = 64;
 /// How long the start waits for a card whose driver is being updated or reset, before the processor draws.
 pub const CARD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-/// The seconds between two looks for that card, while the processor draws.
-const CARD_LOOK_S: u32 = 60;
+/// The seconds between two looks for that card, while the processor draws: at first, and at most once it kept failing.
+const CARD_LOOK_S: (u32, u32) = (60, 3600);
+/// The argument that hands those seconds to the next shell.
+const WAIT_ARG: &str = "--card-wait=";
+/// Those seconds, 0 while no card failed.
+static CARD_LOOK: AtomicU32 = AtomicU32::new(0);
 
 /// What is left of the app while it holds no graphics device.
 struct Parked {
@@ -144,11 +149,38 @@ pub fn park() {
     scan_soon(host());
 }
 
+/// Reads the wait the last shell handed over.
+pub fn take_wait(args: impl Iterator<Item = String>) {
+    CARD_LOOK.store(wait_in(args), Relaxed);
+}
+
+fn wait_in(mut args: impl Iterator<Item = String>) -> u32 {
+    args.find_map(|a| a.strip_prefix(WAIT_ARG)?.parse().ok()).unwrap_or(0)
+}
+
+/// Hands the wait to the next shell, twice as long when the card just `failed`: one that gives a device but does not
+/// hold would have the desktop built again every minute.
+pub fn wait_arg(failed: bool) -> Option<String> {
+    let wait = CARD_LOOK.load(Relaxed);
+    let wait = if failed { longer(wait) } else { wait };
+    (wait > 0).then(|| format!("{WAIT_ARG}{wait}"))
+}
+
+fn longer(wait: u32) -> u32 {
+    wait.saturating_mul(2).clamp(CARD_LOOK_S.0, CARD_LOOK_S.1)
+}
+
 /// The processor draws, and the card gives a device again. Asked each second.
 pub fn card_back() -> bool {
     static BACK: AtomicBool = AtomicBool::new(false);
-    static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    if arasaka_ui::draws_soft() && ASKED.fetch_add(1, Relaxed).is_multiple_of(CARD_LOOK_S) {
+    static ASKED: AtomicU32 = AtomicU32::new(1);
+    let asked = ASKED.fetch_add(1, Relaxed);
+    if !arasaka_ui::draws_soft() {
+        // it held: its next failure is a first one
+        if asked == CARD_LOOK_S.1 {
+            CARD_LOOK.store(0, Relaxed);
+        }
+    } else if asked.is_multiple_of(CARD_LOOK.load(Relaxed).max(CARD_LOOK_S.0)) {
         std::thread::spawn(|| BACK.store(arasaka_ui::card_answers(), Relaxed));
     }
     BACK.load(Relaxed)
@@ -398,6 +430,25 @@ fn uncovered() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_that_keeps_failing_is_tried_less_and_less() {
+        // each failed return hands its wait to the next shell
+        let mut wait = wait_in(["shell.exe", "--again"].map(String::from).into_iter());
+        let waits: Vec<u32> = (0..8)
+            .map(|_| {
+                CARD_LOOK.store(wait, Relaxed);
+                wait = wait_in(["--again".to_string(), "--soft".to_string()].into_iter().chain(wait_arg(true)));
+                // the card answers: tried again with the same wait
+                CARD_LOOK.store(wait, Relaxed);
+                assert_eq!(wait_in(wait_arg(false).into_iter()), wait);
+                wait
+            })
+            .collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+        CARD_LOOK.store(0, Relaxed);
+        assert_eq!(wait_arg(false), None, "no failure, nothing to hand over");
+    }
 
     #[test]
     fn the_pointer_is_looked_for_sooner_near_an_edge() {

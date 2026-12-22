@@ -668,21 +668,27 @@ static SINGLE: AtomicIsize = AtomicIsize::new(0);
 /// Starts the shell again, for new screens or an Explorer kept as the shell that went: every window is built for the screens and the desktop
 /// window Explorer had when we started.
 fn restart() {
-    restart_with(&[config::RESTART_ARG]);
+    restart_with(false);
 }
 
-fn restart_with(args: &[&str]) {
+/// `soft`: the card did not hold, the processor draws.
+fn restart_with(soft: bool) {
     // once: a failed start is not tried again on every message that finds the device still lost
     static TRIED: AtomicBool = AtomicBool::new(false);
     if TRIED.swap(true, Relaxed) {
         return;
     }
+    // before the new shell starts: the two would share the screens and the keys meanwhile
+    finish();
     let single = SINGLE.swap(0, Relaxed);
     if single != 0 {
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(single as *mut _));
         }
     }
+    let mut args = vec![config::RESTART_ARG.to_string()];
+    args.extend(soft.then(|| config::SOFT_ARG.to_string()));
+    args.extend(park::wait_arg(soft));
     // with no new shell started, this one stays: a broken surface beats no desktop at all
     if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()).is_err() {
         return;
@@ -690,10 +696,14 @@ fn restart_with(args: &[&str]) {
     end();
 }
 
-/// Ends the process now. Not exit(): unloading the drivers' DLLs can hang it for good, its windows left on screen.
-fn end() -> ! {
+/// Waits for the programs being started: the end of the process would take them with it.
+fn finish() {
     apps::finish_starts(STARTS_END);
     arasaka_winfx::inject::settle();
+}
+
+/// Ends the process now. Not exit(): unloading the drivers' DLLs can hang it for good, its windows left on screen.
+fn end() -> ! {
     unsafe {
         let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
@@ -5087,6 +5097,7 @@ fn main() -> Result<()> {
     if std::env::args().any(|a| a == config::SOFT_ARG) {
         arasaka_ui::draw_soft();
     }
+    park::take_wait(std::env::args());
     let shown = snapshot_dir.is_none();
     if live {
         // held until exit: a second start would double every window and hook
@@ -5121,10 +5132,10 @@ fn main() -> Result<()> {
     let st = if bench::on() { bench::STATUS } else { read };
     let kept = Kept { st, bin: sizes::first_bin(host_hwnd, WM_BIN), covers: Vec::new(), scanner: apps::Scanner::default(), order: Vec::new(), frames: frames::Frames::default(), stats: stats::Stats::new(), locked: session_locked(), dark: false };
     let mut app = build(kept, shown).inspect_err(|e| {
-        // the card went again as the shell started, as during a driver's update: not up, the shell would be given up for
-        // Explorer after a few starts
+        // the card went again as the shell started, as during a driver's update: rs-shell would start it
+        // over and over with no desktop up
         if live && device_lost(e) {
-            restart_with(&[config::RESTART_ARG, config::SOFT_ARG]);
+            restart_with(true);
         }
     })?;
     if let Some(dir) = snapshot_dir {
@@ -5186,6 +5197,7 @@ fn main() -> Result<()> {
             let _ = UnregisterPowerSettingNotification(d);
         }
     }
+    finish();
     end()
 }
 
