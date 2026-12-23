@@ -129,16 +129,23 @@ A shell should leave the machine to you. Every surface shares one process and on
 
 ### Against Explorer
 
-Private memory, with the desktop on two 2560x1440 screens.
+Private memory, with two 2560x1440 screens.
 
-| | Explorer with my previous theme | ArasakaOS |
+| | Explorer with my previous theme | Explorer alone | ArasakaOS |
+|---|--:|--:|--:|
+| Desktop, taskbar, Start | 193 MB | 142 MB | **117 MB** |
+| Theme and widgets | 480 MB | none | included |
+| Windows' own search, Start and shell processes | 353 MB | 386 MB | 335 MB |
+| **Total** | **1,026 MB** | **528 MB** | **452 MB** |
+
+| CPU at rest, ms per second | Explorer alone | ArasakaOS |
 |---|--:|--:|
-| Desktop, taskbar, Start | 193 MB | **117 MB** |
-| Theme on top | 480 MB | included |
-| Windows' own search, Start and notification processes | 353 MB | 284 MB |
-| **Total** | **1,026 MB** | **401 MB** |
+| Dock or taskbar, wallpaper, no widgets | 0.4 to 0.8 | 0.5 |
+| With live gauges and wallpaper effects | not available | 13 |
 
-<sub>Two different PCs: Explorer was measured on Windows 11 23H2 with a Ryzen 5 4500 on 6 December 2026, while a game was running, ArasakaOS on the PC described below. The previous theme was drawn by a web engine. Windows keeps starting its own processes even when Explorer is not there. CPU use was not compared.</sub>
+A themed desktop for less memory than a bare Explorer. At equal content the CPU cost is the same; the gauges and the effects are what you pay for, and each can be turned off.
+
+<sub>The last two columns come from the PC described below. Explorer ran there as the shell of a second, hidden desktop, 28 s after its start: its GPU work could not be measured. The first column comes from my previous PC, Windows 11 23H2 with a Ryzen 5 4500, on 6 December 2026 while a game was running; that theme was drawn by a web engine. Windows keeps its own processes running with either shell.</sub>
 
 ### In a game
 
