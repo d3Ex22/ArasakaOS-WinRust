@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="#why">Why</a> ·
   <a href="#tour">Tour</a> ·
   <a href="#styles">Styles</a> ·
   <a href="#performance">Performance</a> ·
@@ -22,19 +23,25 @@
   <a href="#under-the-hood">Under the hood</a>
 </p>
 
-<p align="center"><img src="docs/readme/hero.webp" width="100%" alt="ArasakaOS starting up: a red line opens onto a night city, the widgets and the dock come in, then the Start menu and a file window open"></p>
+<p align="center"><img src="docs/readme/hero.webp" width="100%" alt="ArasakaOS starting up: the emblem is drawn in the dark, lights up as a red sign, and the desktop comes in behind it in torn bands. Then Start opens and the wallpaper changes with a glitch"></p>
 
 <table>
 <tr>
 <td width="25%" align="center"><h3>4 styles</h3>each with its own shapes, widgets and motion</td>
 <td width="25%" align="center"><h3>23 palettes</h3>applied everywhere, live</td>
 <td width="25%" align="center"><h3>26 animations</h3>135 variants to choose from</td>
-<td width="25%" align="center"><h3>0.3 %</h3>of one CPU core, desktop at rest on two 1440p screens</td>
+<td width="25%" align="center"><h3>117 MB</h3>for the whole shell, and next to nothing under a fullscreen app</td>
 </tr>
 </table>
 
 > [!WARNING]
 > ArasakaOS replaces the Windows shell: once installed, Explorer no longer starts with your session. Create a restore point first and keep [the way back](#remove) at hand. There is no prebuilt download yet, you build it from source.
+
+## Why
+
+I wanted a fully custom Arasaka theme, with real style. The usual way, Windhawk and the like, was heavy and impractical: it cannot replace `explorer.exe`, only pile up on top of it, and the whole setup ended up taking close to 1 GB of memory.
+
+So I looked for a way to replace `explorer.exe` itself with something lightweight, and came across [WinRust](https://github.com/HuhDept/WinRust): a native Windows shell written in Rust. ArasakaOS is built on it.
 
 ## Tour
 
@@ -44,12 +51,16 @@
 
 - **Widgets**: clock, CPU, GPU, memory, network and disk gauges, media player, quick actions. Each one can be moved, restyled or turned off.
 - **App rail**: your programs and games in groups at the edge of the screen. Drag to reorder them, or from the rail to the dock.
-- **Wallpapers**: rotation, one picture per screen, panoramas spread over three. A picture can have rain, floating dust or lightning.
+- **Wallpapers**: rotation, one picture per screen, panoramas spread over three. A picture can have rain, floating dust or lightning. My own wallpapers are not included for now: they are not finished.
 - **Smart idle**: after a while without input the desktop fades in over your windows and dims. It stays away from fullscreen apps and, by choice, from open games, playing videos and calls.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/readme/wallpaper.webp" width="100%" alt="The wallpaper changing with a tearing glitch"><p align="center"><sub>Wallpaper change, <i>Tear</i></sub></p></td>
+<td width="50%"><img src="docs/readme/wallpaper-glitch.webp" width="100%" alt="The wallpaper changing with a glitch: strips of the new picture flicker over the old one, red and cyan apart"><p align="center"><sub>Wallpaper change, <i>Glitch</i></sub></p></td>
+<td width="50%"><img src="docs/readme/wallpaper-breach.webp" width="100%" alt="The wallpaper changing under a wave of red blocks"><p align="center"><sub>Wallpaper change, <i>Breach</i></sub></p></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/readme/idle-lockdown.webp" width="100%" alt="The desktop going idle: two red lines close on the screen and seal it, then it wakes"><p align="center"><sub>Idle and wake, <i>Lockdown</i></sub></p></td>
 <td width="50%"><img src="docs/readme/idle.webp" width="100%" alt="The desktop going idle under a rain of code"><p align="center"><sub>Idle, <i>Rain</i></sub></p></td>
 </tr>
 </table>
@@ -116,15 +127,51 @@ Everything is set from **ArasakaOS settings**, at the bottom of the Start menu, 
 
 A shell should leave the machine to you. Every surface shares one process and one GPU device, animations run in the Windows compositor, and what cannot be seen is not drawn.
 
-| Measured | Result |
-|---|---|
-| CPU, desktop at rest | 2.7 ms per second, 0.3 % of one core |
-| Memory, all shell processes | 113 MB private |
-| Compositor GPU work with a fullscreen window on one screen | 88 % less than with both desktops visible |
+### Against Explorer
 
-<sub>Ryzen 7 7800X3D, RTX 3060, two 2560x1440 screens, Windows 11, December 2026. CPU averaged over 40 s, gauges and wallpaper effects on. GPU work corrected for the card's clock speed. The fullscreen window was a plain test window, not a game.</sub>
+Private memory, with the desktop on two 2560x1440 screens.
 
-While a game or a fullscreen app runs, the other screens rest too: effects stop, gauges refresh once a second, the clock keeps time.
+| | Explorer with my previous theme | ArasakaOS |
+|---|--:|--:|
+| Desktop, taskbar, Start | 193 MB | **117 MB** |
+| Theme on top | 480 MB | included |
+| Windows' own search, Start and notification processes | 353 MB | 284 MB |
+| **Total** | **1,026 MB** | **401 MB** |
+
+<sub>Two different PCs: Explorer was measured on Windows 11 23H2 with a Ryzen 5 4500 on 6 December 2026, while a game was running, ArasakaOS on the PC described below. The previous theme was drawn by a web engine. Windows keeps starting its own processes even when Explorer is not there. CPU use was not compared.</sub>
+
+### In a game
+
+| | CPU, ms per second | GPU work | Memory | Video memory |
+|---|--:|--:|--:|--:|
+| Desktop in view, everything on | 13 | 28 | 97 MB | 77 MB |
+| Smart idle | 7 | 4 | 100 MB | |
+| Fullscreen app on the main screen | 0.5 | 1.2 | 91 MB | |
+| Fullscreen app on every screen, after 30 s | **0.1** | **0** | **52 MB** | **0 MB** |
+
+10 ms per second is 1 % of one CPU core. When every screen is covered, ArasakaOS gives its graphics device back until you return to the desktop.
+
+### By component
+
+| | CPU, ms per second | GPU work |
+|---|--:|--:|
+| Dock, status bar and wallpaper alone | 0.5 | 1.6 |
+| Gauges, twice a second | + 7 | + 5 |
+| Wallpaper effects, here floating dust | + 5 | + 18 |
+| Scrolling names in the app rail | not measurable | + 3 |
+| Clock, quick actions, player with nothing playing | not measurable | not measurable |
+
+Each process on its own:
+
+| Process | Role | CPU, ms per second | Memory |
+|---|---|--:|--:|
+| `arasaka-shell` | Everything you see | 13 | 110 MB |
+| `arasaka-shell`, helper | Optional: CPU temperature, or keys in elevated apps | 0.02 | 2.1 MB |
+| `rs-shell` | Session, restarts | 0.15 | 1.6 MB |
+| `reshell` | Win shortcuts | 0 | 1.3 MB |
+| `arasaka-inject` | Loads the window module | 0 to 2 | 1.9 MB |
+
+<sub>Ryzen 7 7800X3D, RTX 3060, two 2560x1440 screens, Windows 11, 23 December 2026. CPU is counted in processor cycles over 6 to 30 s. GPU work is the time spent by the shell and the Windows compositor, in ms per second, brought to a 1 GHz card. Fullscreen apps were plain test windows, not a real game. The 110 MB were read after nine hours of use, the other figures shortly after a reload.</sub>
 
 ## Install
 
@@ -252,7 +299,7 @@ cargo test --release --locked --no-fail-fast --workspace --exclude plugin-launch
 
 The build notes are in [docs/agents/build-and-test.md](docs/agents/build-and-test.md), the parts in [docs/agents/architecture.md](docs/agents/architecture.md).
 
-<sub>The pictures on this page come from the shell's own offscreen renderer, with sample data. The windows shown over the desktop were laid on afterwards. The wallpapers are not part of the repository.</sub>
+<sub>The pictures on this page come from the shell's own offscreen renderer, with sample data. The windows shown over the desktop were laid on afterwards. The wallpapers shown are not in the repository.</sub>
 
 ## Credits
 
