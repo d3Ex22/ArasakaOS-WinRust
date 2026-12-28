@@ -2,6 +2,7 @@
 //! cut in thirds over the screens: the main screen gets the middle third and its neighbours the side thirds. Otherwise
 //! each screen gets a picture of its own. The pictures on screen are kept in `state.json` across restarts.
 use crate::config;
+use winrust_common::wall_glass;
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -313,10 +314,24 @@ fn draw(f: &IWICImagingFactory, Job { screens, fresh, remember, glass_only, to, 
             }
         }
     }
+    publish(&screens, &cuts);
     keep(&mut READY.lock().unwrap(), cuts, glass_only);
     unsafe {
         let _ = PostMessageW(Some(HWND(to as *mut _)), msg, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Leaves the blurred copies for the other programs whose windows show glass: the settings.
+fn publish(screens: &[(RECT, bool)], cuts: &[Option<Cut>]) {
+    let panes: Vec<_> = screens
+        .iter()
+        .zip(cuts)
+        .filter_map(|((s, _), c)| {
+            let c = c.as_ref()?;
+            Some(wall_glass::Pane::new((s.left, s.top, s.right, s.bottom), &c.pixels, c.w as usize, c.h as usize))
+        })
+        .collect();
+    let _ = wall_glass::write(&wall_glass::file(), &panes);
 }
 
 /// Puts a draw in `ready`; one for glass alone never replaces one for the screens still waiting, which brings the

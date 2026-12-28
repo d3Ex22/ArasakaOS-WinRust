@@ -44,6 +44,13 @@ fn sidebar_only(update: RECT, rc: RECT, dpi: i32, still: Option<(i32, i32, i32)>
         && update.right == SIDE * dpi / 96 && update.right < rc.right && update.bottom == rc.bottom
 }
 
+/// The content's top left on the screens.
+unsafe fn on_screen(hwnd: HWND, content: RECT) -> (i32, i32) {
+    let mut p = POINT { x: content.left, y: content.top };
+    unsafe { ClientToScreen(hwnd, &mut p) };
+    (p.x, p.y)
+}
+
 unsafe fn paint_sidebar(hwnd: HWND, dc: HDC, c: RECT, rc: RECT, update: RECT) -> bool {
     let dpi = APP.with_borrow(|a| a.dpi);
     if !sidebar_only(update, rc, dpi, STILL.get()) { return false; }
@@ -57,7 +64,7 @@ unsafe fn paint_sidebar(hwnd: HWND, dc: HDC, c: RECT, rc: RECT, update: RECT) ->
         let clipped = IntersectClipRect(mem, 0, 0, update.right, update.bottom) > 1;
         if clipped {
             let t = theme();
-            glass::backdrop(mem, rc.right, rc.bottom, &t, dpi);
+            glass::backdrop(mem, rc.right, rc.bottom, &t, dpi, on_screen(hwnd, c));
             let searching = !GetDlgItem(hwnd, sidebar::NAV_SEARCH).is_null();
             APP.with_borrow(|a| {
                 let mut ink = Ink::new(update, 1.0);
@@ -121,7 +128,7 @@ pub(crate) unsafe fn paint(hwnd: HWND, printed: HDC) {
         let (searching, app_search) = (has(sidebar::NAV_SEARCH), has(APP_SEARCH));
         APP.with_borrow(|a| {
             let p = |v: i32| v * a.dpi / 96;
-            glass::backdrop(mem, cw, ch, &t, a.dpi);
+            glass::backdrop(mem, cw, ch, &t, a.dpi, on_screen(hwnd, c));
             let view = RECT { left: p(SIDE) + 1, top: p(HEAD), right: cw, bottom: ch };
             let target = a.scroll.min(view_max(a, cw, ch));
             let (scroll, come) = fx::FX.with_borrow_mut(|f| (f.scroll(p(target)), fx::ease_out(f.appear())));

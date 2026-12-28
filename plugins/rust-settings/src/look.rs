@@ -39,7 +39,7 @@ pub(super) fn personal_rows() -> Vec<Row> {
     vec![
         Row::Hint(
             Box::new(Row::Switch(
-                t!("Фон «Аврора»", "Aurora background", ja: "オーロラ背景", pt: "Fundo Aurora", zh: "极光背景", cs: "Pozadí Aurora", es: "Fondo Aurora", de: "Aurora-Hintergrund", fr: "Arrière-plan Aurora", tr: "Aurora arka planı", tw: "極光背景", ko: "오로라 배경", uk: "Тло «Аврора»").into(),
+                t!("Фон «Аврора»", "Glass or Aurora background", ja: "オーロラ背景", pt: "Fundo Aurora", zh: "极光背景", cs: "Pozadí Aurora", es: "Fondo Aurora", de: "Aurora-Hintergrund", fr: "Fond en verre ou Aurora", tr: "Aurora arka planı", tw: "極光背景", ko: "오로라 배경", uk: "Тло «Аврора»").into(),
                 aurora_switch,
                 Op::Aurora,
             )),

@@ -1,5 +1,6 @@
-//! The picture behind everything: the aurora or the style's own background, the sidebar and the header line. Drawn once per
-//! size and style, then only copied; what is drawn on it can fade back into it.
+//! The picture behind everything: the desktop's wallpaper through glass, the aurora or the style's own background, the
+//! sidebar and the header line. Drawn once per size, style and place, then only copied; what is drawn on it can fade back
+//! into it.
 
 use super::*;
 use std::{
@@ -7,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
     result::Result::Ok,
     sync::atomic::{AtomicU8, Ordering::Relaxed},
+    time::SystemTime,
 };
+use winrust_common::wall_glass::{self, Pane};
 
 const NO_AURORA_FILE: &str = "settings-no-aurora.txt";
 static AURORA_CACHE: AtomicU8 = AtomicU8::new(u8::MAX); // 0 = off, 1 = on, MAX = unread
@@ -106,6 +109,48 @@ const GLOWS: [Glow; 6] = [
 
 const CELL: usize = 16;
 
+type Inks = [u32; 4];
+
+fn inks(t: &Theme) -> Inks {
+    [t.bg, t.fg, t.dim, t.accent]
+}
+
+/// The wallpaper's copies tinted for the colours `inks`, and when their file was written.
+struct Panes {
+    written: SystemTime,
+    inks: Inks,
+    all: Vec<Pane>,
+}
+
+thread_local! { static PANES: RefCell<Option<Panes>> = const { RefCell::new(None) } }
+
+/// What the window stands on: the time of the copies and its top left on the screens. `None` without glass or copies.
+type Under = Option<(SystemTime, (i32, i32))>;
+
+/// Reads the copies again when the desktop's pictures or the colours changed.
+fn under(t: &Theme, at: (i32, i32)) -> Under {
+    if !t.glass || !theme::window_glass() {
+        return None;
+    }
+    let file = wall_glass::file();
+    let written = std::fs::metadata(&file).ok()?.modified().ok()?;
+    let inks = inks(t);
+    PANES.with_borrow_mut(|p| {
+        if p.as_ref().is_none_or(|p| p.written != written || p.inks != inks) {
+            *p = wall_glass::read(&file).map(|mut all| {
+                all.iter_mut().for_each(|p| p.veil(t.bg, t.fg, t.dim));
+                Panes { written, inks, all }
+            });
+        }
+        p.as_ref().map(|_| (written, at))
+    })
+}
+
+/// Whether the background depends on where the window stands.
+pub(crate) fn follows() -> bool {
+    BACK.with_borrow(|b| b.as_ref().is_some_and(|b| b.follows))
+}
+
 /// The aurora as 0x00RRGGBB pixels. The glows are computed on a coarse grid and blended between its points, with a dither
 /// of under one step so that the long dark gradients show no bands.
 fn aurora(w: usize, h: usize, base: u32, strength: f32, lights: [u32; 3]) -> Vec<u32> {
@@ -147,8 +192,15 @@ fn aurora(w: usize, h: usize, base: u32, strength: f32, lights: [u32; 3]) -> Vec
     out
 }
 
-/// Fills `dst` (0x00RRGGBB pixels) with the aurora when it is on, or a clean uniform fill of the background.
-fn write_backdrop_pixels(dst: &mut [u32], w: usize, h: usize, t: &Theme) {
+/// Fills `dst` (0x00RRGGBB pixels) with the wallpaper through glass, the aurora without a copy of it, or a clean uniform
+/// fill of the background.
+fn write_backdrop_pixels(dst: &mut [u32], w: usize, h: usize, t: &Theme, under: Under) {
+    if let Some((_, at)) = under {
+        let done = PANES.with_borrow(|p| Some(wall_glass::on(&p.as_ref()?.all, at, (w, h))?.fill(dst, w, at)));
+        if done.is_some() {
+            return;
+        }
+    }
     if t.glass {
         dst.copy_from_slice(&aurora(w, h, t.bg, if t.light { 0.45 } else { 0.7 }, lights(t)));
     } else {
@@ -156,16 +208,18 @@ fn write_backdrop_pixels(dst: &mut [u32], w: usize, h: usize, t: &Theme) {
     }
 }
 
-type Key = (i32, i32, i32, [u32; 4], Style, bool);
+type Key = (i32, i32, i32, Inks, Style, bool, Under);
 
-fn back_key(cw: i32, ch: i32, dpi: i32, t: &Theme, style: Style) -> Key {
-    (cw, ch, dpi, [t.bg, t.fg, t.dim, t.accent], style, t.glass)
+fn back_key(cw: i32, ch: i32, dpi: i32, t: &Theme, style: Style, under: Under) -> Key {
+    (cw, ch, dpi, inks(t), style, t.glass, under)
 }
 
 struct Back {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
+    /// Shows the wallpaper: another picture wherever the window stands.
+    follows: bool,
     key: Key,
 }
 
@@ -182,9 +236,9 @@ impl Drop for Back {
 thread_local! { static BACK: RefCell<Option<Back>> = const { RefCell::new(None) } }
 
 /// Copies the picture behind everything (background, sidebar, header line) to `mem`, drawing it first when the window's
-/// size, colours, style or Aurora setting changed.
-pub(crate) unsafe fn backdrop(mem: HDC, cw: i32, ch: i32, t: &Theme, dpi: i32) {
-    let key = back_key(cw, ch, dpi, t, style::style());
+/// size, colours, style, Aurora setting or, over glass, place (`at`, its top left on the screens) changed.
+pub(crate) unsafe fn backdrop(mem: HDC, cw: i32, ch: i32, t: &Theme, dpi: i32, at: (i32, i32)) {
+    let key = back_key(cw, ch, dpi, t, style::style(), under(t, at));
     BACK.with_borrow_mut(|b| unsafe {
         if b.as_ref().is_none_or(|b| b.key != key) {
             *b = None;
@@ -198,7 +252,7 @@ pub(crate) unsafe fn backdrop(mem: HDC, cw: i32, ch: i32, t: &Theme, dpi: i32) {
 }
 
 unsafe fn draw_back(like: HDC, key: Key, t: &Theme) -> Option<Back> {
-    let (cw, ch, dpi, _, style, _) = key;
+    let (cw, ch, dpi, _, style, _, under) = key;
     if cw <= 0 || ch <= 0 {
         return None;
     }
@@ -206,10 +260,10 @@ unsafe fn draw_back(like: HDC, key: Key, t: &Theme) -> Option<Back> {
     unsafe {
         let (bmp, bits) = dib(like, cw, ch)?;
         let dc = CreateCompatibleDC(like);
-        let back = Back { dc, bmp, old: SelectObject(dc, bmp as _), key };
+        let back = Back { dc, bmp, old: SelectObject(dc, bmp as _), follows: under.is_some(), key };
         let all = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let dst = std::slice::from_raw_parts_mut(bits, cw as usize * ch as usize);
-        write_backdrop_pixels(dst, cw as usize, ch as usize, t);
+        write_backdrop_pixels(dst, cw as usize, ch as usize, t, under);
         if !aurora_style_for(style) {
             let saved = SaveDC(dc);
             IntersectClipRect(dc, p(SIDE), 0, cw, ch);
@@ -318,7 +372,7 @@ mod tests {
 
     #[test]
     fn the_picture_is_drawn_again_when_the_aurora_or_the_accent_changes() {
-        let key = |t: &Theme| back_key(1010, 740, 96, t, Style::Normal);
+        let key = |t: &Theme| back_key(1010, 740, 96, t, Style::Normal, None);
         assert_ne!(key(&dark(true)), key(&dark(false)));
         assert_ne!(key(&dark(true)), key(&Theme { accent: rgb(255, 0, 60), ..dark(true) }));
     }
@@ -328,9 +382,9 @@ mod tests {
         let (w, h) = (64, 48);
         let want = colorref_to_rgb(dark(false).bg);
         let mut px = vec![0xFFFF_FFFF; w * h];
-        write_backdrop_pixels(&mut px, w, h, &dark(false));
+        write_backdrop_pixels(&mut px, w, h, &dark(false), None);
         assert!(px.iter().all(|&px| px == want));
-        write_backdrop_pixels(&mut px, w, h, &dark(true));
+        write_backdrop_pixels(&mut px, w, h, &dark(true), None);
         assert!(px.iter().any(|&px| px != want));
     }
 }

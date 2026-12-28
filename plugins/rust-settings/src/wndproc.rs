@@ -40,8 +40,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         }
         let lp = caption::content_lp(hwnd, msg, lp);
         let r = handle(hwnd, msg, wp, lp);
-        // everything but a hover, a scroll or a paint may have changed what the rows show
-        let quiet = matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_SETCURSOR | WM_CTLCOLOREDIT | frame::WM_ANIM_TICK) || (msg == WM_TIMER && (wp == 4 || wp == FILL_TIMER));
+        // everything but a hover, a scroll, a move or a paint may have changed what the rows show
+        let quiet = matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_SETCURSOR | WM_CTLCOLOREDIT | WM_MOVE | WM_MOVING | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED | frame::WM_ANIM_TICK) || (msg == WM_TIMER && (wp == 4 || wp == FILL_TIMER));
         if !quiet {
             stale();
         }
@@ -84,6 +84,11 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_DISPLAYCHANGE => {
                 overview::read_display();
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            // the wallpaper stays in place behind the glass
+            WM_MOVE if glass::follows() => {
                 InvalidateRect(hwnd, null(), 0);
                 0
             }

@@ -84,6 +84,7 @@ pub mod usage;
 pub mod usb;
 pub mod utf16;
 pub mod vulkan;
+pub mod wall_glass;
 pub mod wallpaper;
 pub mod window_list;
 pub mod wintools;

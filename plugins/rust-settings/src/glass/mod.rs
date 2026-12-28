@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::GdiPlus::*;
 use winrust_common::{look, style::{self, Style}, theme::{self, Cut, Shape}};
 
 mod back;
-pub(super) use back::{aurora_enabled, backdrop, dib, fade, reload_aurora, set_aurora_enabled, use_aurora};
+pub(super) use back::{aurora_enabled, backdrop, dib, fade, follows, reload_aurora, set_aurora_enabled, use_aurora};
 
 pub(super) fn argb(color: u32, a: f32) -> u32 {
     ((a.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (color & 255) << 16 | (color & 0xFF00) | (color >> 16 & 255)
