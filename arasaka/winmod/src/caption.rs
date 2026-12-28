@@ -214,8 +214,8 @@ pub(crate) fn square(h: HWND) {
 }
 
 /// The classic frame's theme rounds the top corners with a window region once DWM stops drawing the frame, and sets it
-/// again when it is taken away: a region of our own, the whole window, keeps the corners square. `ours`: the region
-/// is already one of ours. True when it sets one.
+/// again when it is taken away: a region of our own, all of the window that shows (`shows`), keeps the corners square.
+/// `ours`: the region is already one of ours. True when it sets one.
 pub(crate) fn squared(h: HWND, ours: bool) -> bool {
     unsafe {
         let rgn = CreateRectRgn(0, 0, 0, 0);
@@ -226,12 +226,36 @@ pub(crate) fn squared(h: HWND, ours: bool) -> bool {
         let kind = GetWindowRgn(h, rgn);
         GetRgnBox(rgn, &mut b);
         let whole = b.right - b.left == w && b.bottom - b.top == wh;
-        let set = (kind == COMPLEXREGION && whole) || (ours && kind == SIMPLEREGION && !whole);
+        let r = if IsZoomed(h) != 0 { zoomed_shows(h, wr) } else { RECT { left: 0, top: 0, right: w, bottom: wh } };
+        let set = (kind == COMPLEXREGION && whole) || (ours && kind == SIMPLEREGION && EqualRect(&b, &r) == 0);
         if set {
-            SetWindowRgn(h, CreateRectRgn(0, 0, w, wh), 1);
+            SetWindowRgn(h, CreateRectRgn(r.left, r.top, r.right, r.bottom), 1);
         }
         DeleteObject(rgn);
         set
+    }
+}
+
+/// `shows` of `h`, maximized at `win`.
+fn zoomed_shows(h: HWND, win: RECT) -> RECT {
+    unsafe {
+        let (mut c, mut o) = (RECT::default(), POINT { x: 0, y: 0 });
+        GetClientRect(h, &mut c);
+        ClientToScreen(h, &mut o);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+        shows(win, RECT { left: o.x, top: o.y, right: o.x + c.right, bottom: o.y + c.bottom }, mi.rcWork)
+    }
+}
+
+/// What shows of a window maximized at `win`, in its own coordinates: its client area and what is within the work
+/// area. Its borders reach past it, onto the next screen.
+fn shows(win: RECT, client: RECT, work: RECT) -> RECT {
+    RECT {
+        left: win.left.max(work.left).min(client.left) - win.left,
+        top: win.top.max(work.top).min(client.top) - win.top,
+        right: win.right.min(work.right).max(client.right) - win.left,
+        bottom: win.bottom.min(work.bottom).max(client.bottom) - win.top,
     }
 }
 
@@ -533,6 +557,19 @@ mod tests {
     use super::*;
     use crate::{stand_in, win};
     use arasaka_winfx::contour::{BRACKETS, OUTER_BRACKETS};
+
+    #[test]
+    fn a_maximized_window_shows_nothing_on_the_next_screen() {
+        let at = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let same = |a: RECT, b: RECT| unsafe { EqualRect(&a, &b) } != 0;
+        let (win, screen) = (at(-2568, -21, 8, 1435), at(-2560, -13, 0, 1427));
+        assert!(same(shows(win, screen, screen), at(8, 8, 2568, 1448)));
+        let caption = at(-2560, 18, 0, 1427);
+        assert!(same(shows(win, caption, screen), at(8, 8, 2568, 1448)), "its caption shows");
+        let above_a_bar = at(-2560, -13, 0, 1387);
+        assert!(same(shows(at(-2568, -21, 8, 1395), above_a_bar, above_a_bar), at(8, 8, 2568, 1408)));
+        assert!(same(shows(screen, screen, above_a_bar), at(0, 0, 2560, 1440)), "a client area over all of the screen is kept whole");
+    }
 
     #[test]
     fn an_outer_contour_takes_the_caption_glass_would_leave() {
