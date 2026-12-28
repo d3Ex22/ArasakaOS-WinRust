@@ -119,7 +119,8 @@ impl App {
         if let Some(e) = self.search.handle.hwnd() {
             unsafe { SendMessageW(e, WM_SETFONT, self.fonts.borrow().get(Font::Ui) as usize, 1) };
         }
-        if let Some(h) = self.win.handle.hwnd() {
+        // events.rs attaches first, once our window proc answers WM_NCCALCSIZE: before that Windows keeps its own caption
+        if let Some(h) = self.win.handle.hwnd().filter(|&h| winrust_common::caption::draws_own(h as _)) {
             unsafe { winrust_common::caption::attach(h as _) };
         }
         unsafe {
