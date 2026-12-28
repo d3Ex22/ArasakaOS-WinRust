@@ -79,7 +79,11 @@ fn start(exe: &Path) -> bool {
     if let Some(exe) = desktop_exe() {
         return std::process::Command::new(exe).spawn().is_ok();
     }
-    store_installed() && std::process::Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{STORE_AUMID}")).spawn().is_ok()
+    let app = format!(r"shell:AppsFolder\{STORE_AUMID}");
+    if rf_win::arasaka::replaces_explorer() {
+        return store_installed() && rf_win::shell::open(Path::new(&app)).is_ok();
+    }
+    store_installed() && std::process::Command::new("explorer.exe").arg(app).spawn().is_ok()
 }
 
 /// The Store package is installed for this user (its key in the package repository). Asking Explorer for a package that is not
