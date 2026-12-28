@@ -1,5 +1,5 @@
 // WinRust installer (plugin-launcher.exe): a small dark Win32 window and a command line that install / remove the plugins.
-// The plugin exes are embedded (payload.txt, build.rs); payload\ next to this exe wins over them. Needs admin (see app.manifest).
+// The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
 //   main.rs     the plugin table (PLUGINS) and shared state
 //   install/    what each plugin changes in the system and how it is undone
 //   cli.rs      the command line;  ui.rs  the window
@@ -10,10 +10,12 @@ extern crate winrust_common;
 use winrust_common as i18n;
 mod cli;
 mod install;
+mod notify_ui;
 mod selection;
 mod task;
 mod ui;
 mod update;
+mod updater_ui;
 use {cli::*, install::*, selection::*, ui::*, update::*};
 use std::{
     cell::Cell,
@@ -36,8 +38,8 @@ use windows_sys::Win32::{
         Dwm::DwmSetWindowAttribute,
         Gdi::*,
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
-            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, SmoothingModeAntiAlias,
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawLines, GdipFillPath, GdipFillPolygon, GdipFillRectangle,
+            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill, LinearGradientModeForwardDiagonal, PointF, RectF, SmoothingModeAntiAlias, UnitPixel, WrapModeTileFlipXY,
         },
     },
     System::{Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE}, LibraryLoader::GetModuleHandleW},
@@ -50,7 +52,7 @@ const BORDER: u32 = rgb(88, 14, 26);
 const TEXT: u32 = rgb(233, 229, 220);
 const DIM: u32 = rgb(141, 139, 134);
 const ACCENT: u32 = rgb(224, 20, 47);
-const GOOD: u32 = winrust_common::style::GOOD;
+const GOOD: u32 = rgb(48, 209, 88);
 const BAD: u32 = winrust_common::style::BAD;
 const WM_DONE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported by windows-sys under the enabled features
@@ -94,7 +96,7 @@ const PLUGINS: &[Plugin] = &[
         warn: Tr("Служба поиска Windows (WSearch) будет ОТКЛЮЧЕНА, SearchHost.exe заблокирован, строка поиска на панели задач скрыта: поиск в Пуске, Проводнике и Outlook перестанет работать.", "The Windows Search service (WSearch) will be DISABLED, SearchHost.exe blocked and the taskbar search box hidden: search in Start, Explorer and Outlook will stop working.", "Windows Search サービス (WSearch) が無効になり、SearchHost.exe がブロックされ、タスクバーの検索ボックスが非表示になります。スタート、エクスプローラー、Outlook での検索は動作しなくなります。", "O serviço Pesquisa do Windows (WSearch) será DESATIVADO, o SearchHost.exe bloqueado e a caixa de pesquisa da barra de tarefas ocultada: a pesquisa no Iniciar, no Explorer e no Outlook vai parar de funcionar.", "Windows 搜索服务（WSearch）将被停用，SearchHost.exe 被拦截，任务栏搜索框被隐藏：开始菜单、资源管理器和 Outlook 里的搜索将不再可用。"),
         installed: || prog_dir().join("rs.exe").is_file(),
         actions: Some((install, uninstall)),
-        settings: false,
+        settings: true,
         bulk: true,
         glyph: "\u{E721}", // search
     },
@@ -127,7 +129,7 @@ const PLUGINS: &[Plugin] = &[
         title: Tr("Замена Проводника", "Explorer replacement", "エクスプローラーの置き換え", "Substituir o Explorer", "替换资源管理器"),
         group: SHELL,
         desc: Tr("Файловый менеджер на Rust вместо Проводника: папки и диски открываются в нём (Win+E тоже), рабочий стол рисует он сам. Обычный explorer.exe как оболочка ОТКЛЮЧАЕТСЯ. Нужен topbar.", "A Rust file manager instead of Explorer: folders and drives open in it (Win+E too), and it draws the desktop itself. The regular explorer.exe as the shell is DISABLED. Requires topbar.", "エクスプローラーの代わりの Rust 製ファイル マネージャー: フォルダーとドライブはこちらで開き (Win+E も)、デスクトップも自分で描画します。シェルとしての通常の explorer.exe は無効になります。topbar が必要です。", "Um gerenciador de arquivos em Rust no lugar do Explorer: pastas e unidades abrem nele (Win+E também) e ele desenha a área de trabalho. O explorer.exe comum como shell é DESATIVADO. Requer a topbar.", "取代资源管理器的 Rust 文件管理器：文件夹和驱动器（包括 Win+E）都在它里面打开，桌面也由它绘制。作为外壳的常规 explorer.exe 会被停用。需要 topbar。"),
-        warn: Tr("ОБЫЧНЫЙ Explorer будет ОТКЛЮЧЁН: после установки панель задач, рабочий стол и окна папок дают topbar и rust-explorer. Сначала установите topbar, без него не будет панели. Ещё для экономии RAM отключается служба InventorySvc, DoSvc ставится вручную, службы svchost объединяются (полностью после перезагрузки); удаление плагина вернёт их. Если что-то пойдёт не так: Ctrl+Alt+Del, Диспетчер задач, Запустить новую задачу, explorer.exe; затем удалите плагин.", "The REGULAR Explorer will be DISABLED: after install, topbar and rust-explorer provide the taskbar, the desktop and folder windows. Install topbar first, without it there will be no bar. To save RAM the InventorySvc service is also disabled, DoSvc is set to manual, and svchost services are merged (fully after a reboot); uninstalling the plugin restores them. If something goes wrong: Ctrl+Alt+Del, Task Manager, Run new task, explorer.exe; then uninstall the plugin.", "通常のエクスプローラーが無効になります: インストール後は topbar と rust-explorer がタスクバー、デスクトップ、フォルダー ウィンドウを提供します。先に topbar をインストールしてください。ないとバーが表示されません。メモリ節約のため、サービス InventorySvc も無効になり、DoSvc は手動に設定され、svchost のサービスは統合されます (完全に反映されるのは再起動後)。プラグインをアンインストールすると元に戻ります。問題が起きたら: Ctrl+Alt+Del、タスク マネージャー、新しいタスクの実行、explorer.exe の順に操作し、その後プラグインをアンインストールしてください。", "O Explorer COMUM será DESATIVADO: depois da instalação, a topbar e o rust-explorer fornecem a barra de tarefas, a área de trabalho e as janelas de pastas. Instale a topbar primeiro; sem ela não haverá barra. Para economizar RAM, o serviço InventorySvc também é desativado, o DoSvc passa para manual e os serviços do svchost são unidos (totalmente após reiniciar); desinstalar o plugin os restaura. Se algo der errado: Ctrl+Alt+Del, Gerenciador de Tarefas, Executar nova tarefa, explorer.exe; depois desinstale o plugin.", "常规资源管理器将被停用：安装后，任务栏、桌面和文件夹窗口都由 topbar 和 rust-explorer 提供。请先安装 topbar，没有它就没有任务栏。为了省内存，还会停用 InventorySvc 服务，把 DoSvc 设为手动，并合并 svchost 服务（重启后完全生效）；卸载插件会把它们恢复。如果出了问题：按 Ctrl+Alt+Del，打开任务管理器，运行新任务，输入 explorer.exe；然后卸载这个插件。"),
+        warn: Tr("ОБЫЧНЫЙ Explorer будет ОТКЛЮЧЁН: после установки панель задач, рабочий стол и окна папок дают topbar и rust-explorer. Сначала установите topbar, без него не будет панели. Ещё для экономии RAM отключается служба InventorySvc, службы svchost объединяются (полностью после перезагрузки); удаление плагина вернёт их. Если что-то пойдёт не так: Ctrl+Alt+Del, Диспетчер задач, Запустить новую задачу, explorer.exe; затем удалите плагин.", "The REGULAR Explorer will be DISABLED: after install, topbar and rust-explorer provide the taskbar, the desktop and folder windows. Install topbar first, without it there will be no bar. To save RAM the InventorySvc service is also disabled, and svchost services are merged (fully after a reboot); uninstalling the plugin restores them. If something goes wrong: Ctrl+Alt+Del, Task Manager, Run new task, explorer.exe; then uninstall the plugin.", "通常のエクスプローラーが無効になります: インストール後は topbar と rust-explorer がタスクバー、デスクトップ、フォルダー ウィンドウを提供します。先に topbar をインストールしてください。ないとバーが表示されません。メモリ節約のため、サービス InventorySvc も無効になり、svchost のサービスは統合されます (完全に反映されるのは再起動後)。プラグインをアンインストールすると元に戻ります。問題が起きたら: Ctrl+Alt+Del、タスク マネージャー、新しいタスクの実行、explorer.exe の順に操作し、その後プラグインをアンインストールしてください。", "O Explorer COMUM será DESATIVADO: depois da instalação, a topbar e o rust-explorer fornecem a barra de tarefas, a área de trabalho e as janelas de pastas. Instale a topbar primeiro; sem ela não haverá barra. Para economizar RAM, o serviço InventorySvc também é desativado e os serviços do svchost são unidos (totalmente após reiniciar); desinstalar o plugin os restaura. Se algo der errado: Ctrl+Alt+Del, Gerenciador de Tarefas, Executar nova tarefa, explorer.exe; depois desinstale o plugin.", "常规资源管理器将被停用：安装后，任务栏、桌面和文件夹窗口都由 topbar 和 rust-explorer 提供。请先安装 topbar，没有它就没有任务栏。为了省内存，还会停用 InventorySvc 服务，并合并 svchost 服务（重启后完全生效）；卸载插件会把它们恢复。如果出了问题：按 Ctrl+Alt+Del，打开任务管理器，运行新任务，输入 explorer.exe；然后卸载这个插件。"),
         installed: rx_installed,
         actions: Some((rx_install, rx_uninstall)),
         settings: false,
@@ -202,7 +204,7 @@ const PLUGINS: &[Plugin] = &[
         warn: Tr("Блокнот, Калькулятор, regedit, Просмотр событий, Диспетчер устройств, Управление дисками и Windows Media Player будут ЗАМЕНЕНЫ на программы WinRust (через реестр, системные файлы не меняются). Удаление wintools всё возвращает.", "Notepad, Calculator, regedit, Event Viewer, Device Manager, Disk Management and Windows Media Player will be REPLACED by the WinRust ones (through the registry, system files stay). Uninstalling wintools brings them back.", "メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player は WinRust のものに置き換えられます (レジストリ経由、システム ファイルは変更しません)。wintools を削除すると元に戻ります。", "Bloco de Notas, Calculadora, regedit, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco e Windows Media Player serão SUBSTITUÍDOS pelos do WinRust (pelo registro, os arquivos do sistema não mudam). Desinstalar o wintools restaura tudo.", "记事本、计算器、regedit、事件查看器、设备管理器、磁盘管理和 Windows Media Player 将被 WinRust 版本替换（通过注册表，系统文件不变）。卸载 wintools 即可恢复。"),
         installed: || wt_dir().join("wintools.exe").is_file(),
         actions: Some((wt_install, wt_uninstall)),
-        settings: false,
+        settings: true,
         bulk: false, // new and barely tried: only on request
         glyph: "\u{E71D}", // apps
     },
@@ -222,8 +224,8 @@ const PLUGINS: &[Plugin] = &[
         name: "purge",
         title: Tr("Удалить приложения", "Remove apps", "アプリを削除", "Remover apps", "移除应用"),
         group: CLEANUP,
-        desc: Tr("БЕЗВОЗВРАТНО удаляет предустановленный мусор, как Tiny11: Clipchamp, Новости, Погода, Xbox-оверлеи, Teams, Cortana, виджеты, Skype, Solitaire и др., а также задачи телеметрии. Отката нет.", "PERMANENTLY removes the bundled junk like Tiny11 does: Clipchamp, News, Weather, Xbox overlays, Teams, Cortana, Widgets, Skype, Solitaire and more, plus telemetry tasks. There is no undo.", "Tiny11 のように、プリインストールの不要なアプリを完全に削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Teams、Cortana、ウィジェット、Skype、ソリティアなどと、テレメトリ タスク。元に戻すことはできません。", "Remove DE VEZ o lixo pré-instalado, como o Tiny11 faz: Clipchamp, Notícias, Clima, sobreposições do Xbox, Teams, Cortana, Widgets, Skype, Paciência e mais, além de tarefas de telemetria. Não há como desfazer.", "像 Tiny11 那样永久移除捆绑的垃圾：Clipchamp、新闻、天气、Xbox 覆盖层、Teams、Cortana、小组件、Skype、纸牌等等，还有遥测任务。无法撤销。"),
-        warn: Tr("НЕОБРАТИМО: приложения будут удалены для всех пользователей и из образа (новые пользователи их тоже не получат), задачи телеметрии удалены. Вернуть можно только из Store или winget. Магазин, Параметры, Пуск, Калькулятор, Фото и среды выполнения не затрагиваются. OneDrive и Edge не входят: purge.exe --apply --onedrive --edge. Сначала посмотрите список: purge.exe без параметров ничего не меняет.", "IRREVERSIBLE: apps are removed for all users and from the image (new users will not get them), telemetry tasks are deleted. They come back only from the Store or winget. The Store, Settings, Start, Calculator, Photos and runtimes are not touched. OneDrive and Edge are not included: purge.exe --apply --onedrive --edge. Look at the list first: purge.exe with no arguments changes nothing.", "元に戻せません: アプリはすべてのユーザーから、およびイメージから削除され (新しいユーザーにも入りません)、テレメトリ タスクも削除されます。復活するのは Store または winget からのみです。Store、設定、スタート、電卓、フォト、ランタイムは対象外です。OneDrive と Edge は含まれません: purge.exe --apply --onedrive --edge。まず一覧を確認してください: 引数なしの purge.exe は何も変更しません。", "IRREVERSÍVEL: os apps são removidos para todos os usuários e da imagem (novos usuários não os receberão) e as tarefas de telemetria são excluídas. Eles só voltam pela Store ou pelo winget. A Store, as Configurações, o Iniciar, a Calculadora, o Fotos e os runtimes não são afetados. OneDrive e Edge não estão incluídos: purge.exe --apply --onedrive --edge. Veja a lista primeiro: o purge.exe sem argumentos não altera nada.", "不可逆：应用会对所有用户并从镜像中移除（新用户也不会再得到它们），遥测任务会被删除。只能从应用商店或 winget 装回来。应用商店、设置、开始菜单、计算器、照片和运行库不受影响。不包括 OneDrive 和 Edge：`purge.exe --apply --onedrive --edge`。先看清单：不带参数的 purge.exe 不会改动任何东西。"),
+        desc: Tr("БЕЗВОЗВРАТНО удаляет предустановленный мусор, как Tiny11: Clipchamp, Новости, Погода, Xbox-оверлеи, Cortana, виджеты, Skype, Solitaire и др., а также задачи телеметрии. Отката нет.", "PERMANENTLY removes the bundled junk like Tiny11 does: Clipchamp, News, Weather, Xbox overlays, Cortana, Widgets, Skype, Solitaire and more, plus telemetry tasks. There is no undo.", "Tiny11 のように、プリインストールの不要なアプリを完全に削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Cortana、ウィジェット、Skype、ソリティアなどと、テレメトリ タスク。元に戻すことはできません。", "Remove DE VEZ o lixo pré-instalado, como o Tiny11 faz: Clipchamp, Notícias, Clima, sobreposições do Xbox, Cortana, Widgets, Skype, Paciência e mais, além de tarefas de telemetria. Não há como desfazer.", "像 Tiny11 那样永久移除捆绑的垃圾：Clipchamp、新闻、天气、Xbox 覆盖层、Cortana、小组件、Skype、纸牌等等，还有遥测任务。无法撤销。"),
+        warn: Tr("НЕОБРАТИМО: приложения будут удалены для всех пользователей и из образа (новые пользователи их тоже не получат), задачи телеметрии удалены. Вернуть можно только из Store или winget. Магазин, Параметры, Пуск, Калькулятор, Фото и среды выполнения не затрагиваются. OneDrive, Edge и приложения, которыми часто пользуются (Outlook, Teams, «Связь с телефоном» и др.), не входят: purge.exe --apply --onedrive --edge --all. Сначала посмотрите список: purge.exe без параметров ничего не меняет.", "IRREVERSIBLE: apps are removed for all users and from the image (new users will not get them), telemetry tasks are deleted. They come back only from the Store or winget. The Store, Settings, Start, Calculator, Photos and runtimes are not touched. OneDrive, Edge and apps in everyday use (Outlook, Teams, Phone Link and others) are not included: purge.exe --apply --onedrive --edge --all. Look at the list first: purge.exe with no arguments changes nothing.", "元に戻せません: アプリはすべてのユーザーから、およびイメージから削除され (新しいユーザーにも入りません)、テレメトリ タスクも削除されます。復活するのは Store または winget からのみです。Store、設定、スタート、電卓、フォト、ランタイムは対象外です。OneDrive、Edge、よく使われるアプリ (Outlook、Teams、スマートフォン連携など) は含まれません: purge.exe --apply --onedrive --edge --all。まず一覧を確認してください: 引数なしの purge.exe は何も変更しません。", "IRREVERSÍVEL: os apps são removidos para todos os usuários e da imagem (novos usuários não os receberão) e as tarefas de telemetria são excluídas. Eles só voltam pela Store ou pelo winget. A Store, as Configurações, o Iniciar, a Calculadora, o Fotos e os runtimes não são afetados. OneDrive, Edge e os apps de uso diário (Outlook, Teams, Vincular ao Celular e outros) não estão incluídos: purge.exe --apply --onedrive --edge --all. Veja a lista primeiro: o purge.exe sem argumentos não altera nada.", "不可逆：应用会对所有用户并从镜像中移除（新用户也不会再得到它们），遥测任务会被删除。只能从应用商店或 winget 装回来。应用商店、设置、开始菜单、计算器、照片和运行库不受影响。不包括 OneDrive、Edge 和常用应用（Outlook、Teams、手机连接等）：`purge.exe --apply --onedrive --edge --all`。先看清单：不带参数的 purge.exe 不会改动任何东西。"),
         installed: || pu_dir().join("purge.exe").is_file(),
         actions: Some((pu_install, pu_uninstall)),
         settings: false,
@@ -235,9 +237,14 @@ const PLUGINS: &[Plugin] = &[
 static BUSY: AtomicBool = AtomicBool::new(false);
 static JOB: AtomicUsize = AtomicUsize::new(usize::MAX); // what BUSY is working on: plugin index, or PLUGINS.len() = rollback
 static INSTALLED: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
+/// Installed components whose files differ from the copies this installer carries: the Update page offers only these (#1411).
+static STALE: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
 fn refresh() {
-    for (p, f) in PLUGINS.iter().zip(&INSTALLED) {
-        f.store((p.installed)(), Relaxed);
+    let mut check = update::StaleCheck::new();
+    for ((p, f), stale) in PLUGINS.iter().zip(&INSTALLED).zip(&STALE) {
+        let on = (p.installed)();
+        f.store(on, Relaxed);
+        stale.store(on && p.actions.is_some() && p.bulk && check.is_stale(p.name), Relaxed);
     }
 }
 // Initialized when the window opens. Refreshing installed state preserves the user's checkbox choices.
@@ -247,7 +254,25 @@ thread_local! { static SETTINGS: Cell<Option<usize>> = const { Cell::new(None) }
 thread_local! { static HOVER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    winrust_common::launch::trust_env();
+    let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--apply-uri") {
+        let raw = args.get(1).map(String::as_str).unwrap_or("");
+        if let Some(ver) = notify_ui::parse_apply_uri(raw) { notify_ui::launch_update(&ver); }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--notify") {
+        let ver = args.get(1).map(String::as_str).unwrap_or("latest");
+        let force = cfg!(debug_assertions) && args.iter().any(|a| a == "--force");
+        if !notify_ui::show(ver, force) { std::process::exit(NOTIFY_SUPPRESSED as i32); }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--updater") {
+        let demo = cfg!(debug_assertions) && args.iter().any(|a| a == "--demo-update");
+        let apply = args.iter().position(|a| a == "--apply").and_then(|i| args.get(i + 1)).cloned();
+        updater_ui::run(demo, apply);
+        return;
+    }
     if !args.is_empty() {
         std::process::exit(cli(&args));
     }
@@ -277,7 +302,7 @@ fn main() {
         DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
         DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
         let mut m: MSG = zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        while winrust_common::msg::next(&mut m) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

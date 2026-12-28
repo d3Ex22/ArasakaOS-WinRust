@@ -11,7 +11,7 @@ pub struct Img {
     pub bgra: Vec<u8>,
 }
 
-const MAX_PIXELS: u64 = 250_000_000; // 1 GB of pixels, past any camera; also keeps w * 4 and i32 sizes from overflowing
+pub(crate) const MAX_PIXELS: u64 = 250_000_000; // 1 GB of pixels, past any camera; also keeps w * 4 and i32 sizes from overflowing
 
 /// Call once on every thread that decodes.
 pub fn com_init() {
@@ -20,15 +20,32 @@ pub fn com_init() {
     }
 }
 
+/// Balances a successful `CoInitializeEx` with `CoUninitialize` when a worker thread exits.
+pub struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Initializes COM (MTA) for the current thread and uninitializes it when the guard drops.
+pub fn com_guard() -> ComGuard {
+    ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+}
+
 /// EXIF orientation (1..8) -> the WIC transform that makes the picture upright.
+/// WIC applies flips before rotation, so transpose (5) needs Rotate270|FlipH and transverse (7) Rotate90|FlipH.
 fn transform(orientation: u16) -> i32 {
     match orientation {
         2 => 8,      // mirrored
         3 => 2,      // 180
         4 => 16,     // mirrored vertically
-        5 => 1 | 8,  // transpose
+        5 => 3 | 8,  // transpose
         6 => 1,      // 90 clockwise
-        7 => 3 | 8,  // transverse
+        7 => 1 | 8,  // transverse
         8 => 3,      // 90 counter-clockwise
         _ => 0,
     }
@@ -43,7 +60,9 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
             .GetMetadataQueryReader()
             .and_then(|q| {
                 let mut v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
-                q.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut v)?;
+                // a JPEG keeps it in its Exif block, a TIFF (a scan, a fax) in the picture's own directory
+                let tiff = dec.GetContainerFormat()? == GUID_ContainerFormatTiff;
+                q.GetMetadataByName(if tiff { w!("/ifd/{ushort=274}") } else { w!("/app1/ifd/{ushort=274}") }, &mut v)?;
                 u16::try_from(&v)
             })
             .unwrap_or(1);
@@ -64,15 +83,27 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
         }
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
         src.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
-        for p in bgra.as_chunks_mut::<4>().0 {
-            let inv = 255 - p[3] as u32; // premultiplied: result = colour + bg * (1 - alpha)
-            for c in 0..3 {
-                p[c] = (p[c] as u32 + bg[c] as u32 * inv / 255).min(255) as u8;
-            }
-            p[3] = 255;
-        }
+        composite_over(&mut bgra, bg);
         Ok(Img { w: w as i32, h: h as i32, bgra })
     }
+}
+
+/// Premultiplied BGRA made opaque over `bg`: colour + bg * (1 - alpha). Returns how many pixels needed blending.
+/// An opaque pixel (every JPEG, most photos) is already its own result and is skipped.
+pub(crate) fn composite_over(bgra: &mut [u8], bg: [u8; 3]) -> usize {
+    let mut blended = 0;
+    for p in bgra.as_chunks_mut::<4>().0 {
+        if p[3] == 255 {
+            continue;
+        }
+        blended += 1;
+        let inv = 255 - p[3] as u32;
+        for c in 0..3 {
+            p[c] = (p[c] as u32 + bg[c] as u32 * inv / 255).min(255) as u8;
+        }
+        p[3] = 255;
+    }
+    blended
 }
 
 /// Copies a top-down `rw` x `rh` BGRA rectangle starting at `(rx, ry)` from a `sw`-wide image into `out`.
@@ -126,12 +157,25 @@ pub fn scaled(img: &Img, w: i32, h: i32) -> Option<Vec<u8>> {
 pub fn turned(img: &Img, cw: bool) -> Img {
     let (w, h) = (img.w as usize, img.h as usize);
     let mut out = vec![0u8; img.bgra.len()];
-    for y in 0..h {
+    // Read four scanlines together to write four adjacent pixels per destination row.
+    let src = img.bgra.as_chunks::<4>().0;
+    let dst = out.as_chunks_mut::<4>().0;
+    let end = h / 4 * 4;
+    for y in (0..end).step_by(4) {
+        let nx = if cw { h - y - 4 } else { y };
+        let row = |i: usize| &src[i * w..(i + 1) * w];
+        let (a, b, c, d) = (row(y), row(y + 1), row(y + 2), row(y + 3));
         for x in 0..w {
-            // the new picture is h wide and w tall
+            let ny = if cw { x } else { w - 1 - x };
+            let pos = ny * h + nx;
+            let pixels = if cw { [d[x], c[x], b[x], a[x]] } else { [a[x], b[x], c[x], d[x]] };
+            dst[pos..pos + 4].copy_from_slice(&pixels);
+        }
+    }
+    for y in end..h {
+        for x in 0..w {
             let (nx, ny) = if cw { (h - 1 - y, x) } else { (y, w - 1 - x) };
-            let (s, d) = ((y * w + x) * 4, (ny * h + nx) * 4);
-            out[d..d + 4].copy_from_slice(&img.bgra[s..s + 4]);
+            dst[ny * h + nx] = src[y * w + x];
         }
     }
     Img { w: img.h, h: img.w, bgra: out }
@@ -186,6 +230,25 @@ mod tests {
     }
 
     #[test]
+    fn compositing_blends_only_translucent_pixels_and_matches_the_full_formula() {
+        let bg = [24, 22, 22];
+        let mut px: Vec<u8> = (0..=255u8).flat_map(|a| (0..=255u8).flat_map(move |v| [v, v.wrapping_mul(7), v.wrapping_add(91), a])).collect();
+        let mut expected = px.clone();
+        for p in expected.as_chunks_mut::<4>().0 {
+            let inv = 255 - p[3] as u32;
+            for c in 0..3 {
+                p[c] = (p[c] as u32 + bg[c] as u32 * inv / 255).min(255) as u8;
+            }
+            p[3] = 255;
+        }
+        assert_eq!(composite_over(&mut px, bg), 255 * 256); // every alpha but 255
+        assert_eq!(px, expected);
+        let mut opaque = [9u8, 8, 7, 255].repeat(1000);
+        assert_eq!(composite_over(&mut opaque, bg), 0, "an opaque photo needs no blending");
+        assert_eq!(opaque, [9u8, 8, 7, 255].repeat(1000));
+    }
+
+    #[test]
     fn shrinking_keeps_the_colour_and_the_size() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let img = Img { w: 64, h: 48, bgra: [40u8, 120, 200, 255].repeat(64 * 48) };
@@ -214,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn quarter_turns_preserve_every_pixel_across_partial_bands() {
+        let (w, h) = (67, 35);
+        let bgra = (0..w * h).flat_map(|i| [i as u8, (i >> 8) as u8, 42, 255]).collect();
+        let img = Img { w, h, bgra };
+        for cw in [true, false] {
+            let rotated = turned(&img, cw);
+            assert_eq!((rotated.w, rotated.h), (h, w));
+            for (i, pixel) in rotated.bgra.chunks_exact(4).enumerate() {
+                let (x, y) = (i as i32 % h, i as i32 / h);
+                let original = if cw { (h - 1 - x) * w + y } else { x * w + (w - 1 - y) };
+                assert_eq!(pixel, [original as u8, (original >> 8) as u8, 42, 255]);
+            }
+        }
+    }
+
+    #[test]
     fn a_quarter_turn_moves_the_corners() {
         let px = |v: u8| [v, v, v, 255];
         let img = Img { w: 2, h: 1, bgra: [px(1), px(2)].concat() }; // one row: 1 2
@@ -225,5 +304,43 @@ mod tests {
         let back = turned(&cw, false);
         assert_eq!((back.w, back.h), (2, 1));
         assert_eq!(back.bgra, img.bgra);
+    }
+
+    #[test]
+    fn exif_orientations_all_transform_to_upright() {
+        const TL: [u8; 4] = [0, 0, 255, 255];
+        const TR: [u8; 4] = [0, 255, 0, 255];
+        const BL: [u8; 4] = [255, 0, 0, 255];
+        const BR: [u8; 4] = [255, 255, 255, 255];
+        let upright = [[TL, TR], [BL, BR]];
+        // Stored 2x2 pixel buffers for TIFF/EXIF orientations 1..=8 (0th row, 0th col -> visual edge).
+        let cases: [(u16, [[[u8; 4]; 2]; 2]); 8] = [
+            (1, [[TL, TR], [BL, BR]]), // top-left
+            (2, [[TR, TL], [BR, BL]]), // top-right
+            (3, [[BR, BL], [TR, TL]]), // bottom-right
+            (4, [[BL, BR], [TL, TR]]), // bottom-left
+            (5, [[TL, BL], [TR, BR]]), // left-top (transpose)
+            (6, [[TR, BR], [TL, BL]]), // right-top
+            (7, [[BR, TR], [BL, TL]]), // right-bottom (transverse)
+            (8, [[BL, TL], [BR, TR]]), // left-bottom
+        ];
+        com_init();
+        unsafe {
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            for (orientation, stored) in cases {
+                let src: Vec<u8> = stored.iter().flatten().flatten().copied().collect();
+                let bmp = f.CreateBitmapFromMemory(2, 2, &GUID_WICPixelFormat32bppBGRA, 8, &src).unwrap();
+                let rot = f.CreateBitmapFlipRotator().unwrap();
+                rot.Initialize(&bmp, WICBitmapTransformOptions(transform(orientation))).unwrap();
+                let (mut w, mut h) = (0u32, 0u32);
+                rot.GetSize(&mut w, &mut h).unwrap();
+                assert_eq!((w, h), (2, 2), "EXIF orientation {orientation}");
+                let mut out = [0u8; 16];
+                rot.CopyPixels(std::ptr::null(), 8, &mut out).unwrap();
+                let px = out.as_chunks::<4>().0;
+                let got = [[px[0], px[1]], [px[2], px[3]]];
+                assert_eq!(got, upright, "EXIF orientation {orientation}");
+            }
+        }
     }
 }

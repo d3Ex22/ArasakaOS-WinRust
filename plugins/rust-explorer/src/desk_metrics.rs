@@ -28,6 +28,16 @@ pub(crate) fn label_font_px(base_h: i32, scale: u32) -> f32 {
     (base_h as f32).clamp(10.5, 22.0)
 }
 
+/// A label font height at the label size `label` (percent), the user's own choice next to the icon size (#1112).
+pub(crate) fn scaled_label_px(px: i32, label: u32) -> i32 {
+    (px * label as i32 + 50) / 100
+}
+
+/// What a bigger label adds to the cell height, in DIP: the cell is made for two 16 DIP lines at 100%.
+pub(crate) fn label_cell_extra(label: u32) -> i32 {
+    (32 * (label as i32 - 100) / 100).max(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +75,14 @@ mod tests {
         // the label keeps the system icon font size: only the icons get bigger
         assert_eq!(label_font_px(12, 100), label_font_px(12, 125));
         assert_eq!(label_font_px(12, 75), label_font_px(12, 100));
+    }
+
+    #[test]
+    fn label_size_is_the_users_choice() {
+        // Small, Normal, Large at 100% and 150% scaling
+        assert_eq!([85, 100, 125].map(|l| scaled_label_px(12, l)), [10, 12, 15]);
+        assert_eq!([85, 100, 125].map(|l| scaled_label_px(18, l)), [15, 18, 23]);
+        // two larger lines still fit in the cell, and a smaller label leaves the grid as it is
+        assert_eq!([85, 100, 125].map(label_cell_extra), [0, 0, 8]);
     }
 }

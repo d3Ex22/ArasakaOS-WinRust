@@ -4,45 +4,54 @@
 use super::*;
 
 thread_local! {
-    pub(super) static WALL_STAMP: std::cell::RefCell<Option<(Option<PathBuf>, Option<std::time::SystemTime>)>> = const { std::cell::RefCell::new(None) };
+    pub(super) static WALL_STAMP: std::cell::RefCell<Option<winrust_common::wallpaper::Stamps>> = const { std::cell::RefCell::new(None) };
+    static WALL_FIT: std::cell::Cell<Option<wall::Fit>> = const { std::cell::Cell::new(None) }; // how WALL was laid out
 }
 
 /// The desktop's icon list covers every monitor (#125); the icons then keep to the monitors' areas (desk::Grid).
 pub(super) fn place_desk_list(list: HWND) {
-    let (.., vw, vh) = virt();
-    unsafe { MoveWindow(list, 0, 0, vw, vh, 1) };
+    set_desktop_spacing(list);
+    desk::place_list(list);
     desk::relayout(list); // the bar's strips or a monitor changed
 }
 
 /// Renders the wallpaper for the current monitor layout (at start and when monitors change), freeing the old one.
 pub(super) fn reload_wall() {
-    let (vx, vy, cw, ch) = virt();
-    let old = WALL.replace((wall::load(vx, vy, cw, ch), cw, ch)).0;
+    let ((vx, vy, cw, ch), fit) = (virt(), wall::fit());
+    WALL_FIT.set(Some(fit));
+    let old = WALL.replace((wall::load(vx, vy, cw, ch, fit), cw, ch)).0;
     if old != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old as _) }; }
 }
 
 /// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so a
-/// write to the wallpaper's registry key asks too (watch_wallpaper). The first call only remembers what is there.
+/// write to the wallpaper's registry key asks too (watch_wallpaper). The first call only remembers what is there. The picture is converted in the
+/// background: a slideshow changes it all day long, and a big one takes a second.
 pub(super) fn follow_wallpaper(h: HWND) {
-    let now = winrust_common::wallpaper::stamp();
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // each conversion reads the choice anew, so the last one is right
+    static READY: AtomicBool = AtomicBool::new(false);
+    static CONVERTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let now = winrust_common::wallpaper::stamps();
     if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
-        // decoding a big picture takes a while: on a worker, one at a time, then WM_WALLCHANGED (wp 1) shows it
         let hw = h as isize;
+        CONVERTING.fetch_add(1, Relaxed);
         std::thread::spawn(move || {
-            static CONVERTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _one = CONVERTING.lock();
+            let _one = ONE.lock();
             winrust_common::wallpaper::bmp(true);
-            unsafe { PostMessageW(hw as HWND, WM_WALLCHANGED, 1, 0) };
+            CONVERTING.fetch_sub(1, Relaxed);
+            READY.store(true, Relaxed);
+            unsafe { PostMessageW(hw as HWND, wm::WM_WALLCHANGED, 0, 0) }; // back here at once
         });
     }
-}
-
-/// The new wallpaper's BMP is made (follow_wallpaper): paint it.
-pub(super) fn show_new_wall(h: HWND) {
-    reload_wall();
-    unsafe { InvalidateRect(h, ptr::null(), 1) };
-    let list = ST.with_borrow(|st| st.list);
-    unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
+    // The same picture laid out another way (fill, span, tile) changes no file: asked here too (#2707). Not while a picture
+    // is being converted: reading the BMP then keeps the conversion from replacing it, and the old picture stays. The
+    // conversion's own reload below takes the new layout.
+    let refit = CONVERTING.load(Relaxed) == 0 && WALL_FIT.get().is_some_and(|old| old != wall::fit());
+    if READY.swap(false, Relaxed) || refit {
+        reload_wall();
+        unsafe { InvalidateRect(h, ptr::null(), 1) };
+        let list = ST.with_borrow(|st| st.list);
+        unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
+    }
 }
 
 /// Where the file manager window was when it last closed: %APPDATA%\rust-explorer\window.txt, `max|normal left top right bottom`
@@ -67,11 +76,7 @@ pub(super) fn save_place(h: HWND) {
     let f = place_file();
     let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
     let _ = fs::write(f, format!("{} {} {} {} {}", if wp.showCmd == SW_SHOWMAXIMIZED as u32 { "max" } else { "normal" }, r.left, r.top, r.right, r.bottom));
-    let _ = fs::write(sort_file(), format!("{} {}", SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed) as u8));
 }
-
-/// The file manager's sort order: %APPDATA%\rust-explorer\sort.txt, `column ascending` (columns of sort_rows, 1 = ascending).
-pub(super) fn sort_file() -> PathBuf { place_file().with_file_name("sort.txt") }
 
 /// Saved width (in DIP) of the left navigation pane: %APPDATA%\rust-explorer\nav.txt.
 pub(super) fn nav_file() -> PathBuf { place_file().with_file_name("nav.txt") }
@@ -86,6 +91,7 @@ pub(super) fn save_nav_w(w: i32) {
     let _ = fs::write(f, w.to_string());
 }
 
+/// A folder's sort order in folders.txt: `column ascending` (columns of sort_rows, 1 = ascending).
 pub(super) fn parse_sort(s: &str) -> Option<(usize, bool)> {
     let (c, a) = s.trim().split_once(' ')?;
     let c: usize = c.parse().ok()?;
@@ -100,15 +106,31 @@ pub(super) fn saved_place() -> Option<(bool, RECT)> {
 }
 
 /// The bar's actual edge wins over a stale work area left by its previous position.
+/// A bar temporarily slid offscreen for a fullscreen window still reserves its thickness.
 pub(super) fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
     use winrust_common::style::{Side, Style};
     if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
-    if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
-        (b.bottom.max(0), 0)
+    let thick = b.bottom - b.top;
+    let valid_thick = thick > 0 && thick <= (sh / 4).max(1);
+    if side == Side::Top {
+        if valid_thick && b.top <= sh / 4 && b.bottom >= 0 { (b.bottom.max(thick), 0) } else { (0, 0) }
     } else if side == Side::Bottom {
-        (0, (sh - b.top).max(0))
+        if valid_thick && b.bottom >= sh * 3 / 4 && b.top <= sh { (0, (sh - b.top).max(thick)) } else { (0, 0) }
     } else {
         (0, 0)
+    }
+}
+
+/// What a non-autohide left/right bar reserves on the primary monitor, including when slid offscreen for fullscreen.
+pub(super) fn bar_side_strips(side: winrust_common::style::Side, autohide: bool, b: RECT, sw: i32) -> (i32, i32) {
+    use winrust_common::style::Side;
+    if autohide { return (0, 0); }
+    let thick = b.right - b.left;
+    if thick <= 0 || thick > (sw / 4).max(1) { return (0, 0); }
+    match side {
+        Side::Left if b.left <= sw / 4 && b.right >= 0 => (b.right.max(thick), 0),
+        Side::Right if b.right >= sw * 3 / 4 && b.left <= sw => (0, (sw - b.left).max(thick)),
+        _ => (0, 0),
     }
 }
 
@@ -117,27 +139,53 @@ pub(super) fn work_strips() -> (i32, i32) {
     let mut r: RECT = unsafe { std::mem::zeroed() };
     if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } == 0 { return (0, 0); }
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let fallback = (r.top.max(0), (sh - r.bottom).max(0));
+    let fallback = (r.top.clamp(0, (sh / 4).max(0)), (sh - r.bottom).clamp(0, (sh / 4).max(0)));
     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
     if bar.is_null() { return fallback; }
-    use winrust_common::style;
+    use winrust_common::style::{self, Side, Style};
     let mut b: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
-    let floats = style::style() == style::Style::Mac && (style::glass_cfg().fill || !style::dock_apps().is_empty());
-    bar_strips(style::side(), style::style(), style::autohide() || floats, b, sh)
+    let (side, theme) = (if style::tiling_top() { Side::Top } else { style::side() }, style::bar_style());
+    let floats = theme == Style::Mac && (style::glass_cfg().fill || !style::dock_apps().is_empty());
+    let autohide = style::autohide() || floats;
+    let bar_s = bar_strips(side, theme, autohide, b, sh);
+    if bar_s == (0, 0) && !autohide && !(theme == Style::Dock && side == Side::Bottom) {
+        if side == Side::Top {
+            return (fallback.0, 0);
+        } else if side == Side::Bottom {
+            return (0, fallback.1);
+        }
+    }
+    bar_s
 }
 
-/// What a side bar covers on the left and right (#295).
+/// What a side bar covers on the left and right (#295), including a small breathing gap.
 pub(super) fn desk_sides() -> (i32, i32) {
     use winrust_common::style::{self, Side};
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    let fallback = if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } != 0 {
+        (r.left.clamp(0, (sw / 4).max(0)), (sw - r.right).clamp(0, (sw / 4).max(0)))
+    } else {
+        (0, 0)
+    };
+    let pad = |(l, r): (i32, i32)| {
+        let g = ui::sp(&[ui::S2]);
+        (if l > 0 { l + g } else { 0 }, if r > 0 { r + g } else { 0 })
+    };
     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
+    if bar.is_null() { return pad(fallback); }
+    if style::autohide() { return (0, 0); }
     let mut b: RECT = unsafe { std::mem::zeroed() };
-    if bar.is_null() || style::autohide() || unsafe { GetWindowRect(bar, &mut b) } == 0 { return (0, 0); }
-    match style::side() {
-        Side::Left => (b.right.max(0), 0),
-        Side::Right => (0, (unsafe { GetSystemMetrics(SM_CXSCREEN) } - b.left).max(0)),
+    if unsafe { GetWindowRect(bar, &mut b) } == 0 { return pad(fallback); }
+    let side = style::side();
+    let bar_s = bar_side_strips(side, false, b, sw);
+    let raw = match side {
+        Side::Left => (bar_s.0.max(fallback.0), 0),
+        Side::Right => (0, bar_s.1.max(fallback.1)),
         _ => (0, 0),
-    }
+    };
+    pad(raw)
 }
 
 /// Margins of the desktop's icon list, from the bar's real size: its reserved strip (any height, top or bottom).
@@ -149,5 +197,5 @@ pub(super) fn desk_bottom() -> i32 {
     if reserved > 0 { return reserved + ui::sp(&[ui::S2]); }
     if top > 0 { return 0; } // a top bar leaves the bottom edge available for desktop icons
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
-    if bar_up && matches!(winrust_common::style::style(), winrust_common::style::Style::Dock | winrust_common::style::Style::Mac) { ui::sp(&[ui::S7, ui::S7, ui::S2]) } else { ui::sp(&[ui::S4]) }
+    if bar_up && matches!(winrust_common::style::bar_style(), winrust_common::style::Style::Dock | winrust_common::style::Style::Mac) { ui::sp(&[ui::S7, ui::S7, ui::S2]) } else { ui::sp(&[ui::S4]) }
 }

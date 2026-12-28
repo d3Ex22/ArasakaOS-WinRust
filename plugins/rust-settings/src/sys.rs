@@ -110,12 +110,17 @@ fn native_file(owner: HWND, filter: &str) -> Option<String> {
     (unsafe { GetOpenFileNameW(&mut ofn) } != 0).then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
 }
 
-/// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
-pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
-    let mut file = wide(&pick_file(owner, "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp").ok_or(())?);
-    // SPI_SETDESKWALLPAPER writes the registry value and tells the desktop (rust-explorer follows it like explorer)
-    let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
-    if ok != 0 { Ok(()) } else { Err(()) }
+/// Windows' color dialog, starting at `start`. None when cancelled.
+pub fn pick_color(owner: HWND, start: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+    let mut own = [0x00FF_FFFFu32; 16];
+    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+    cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = owner;
+    cc.rgbResult = start;
+    cc.lpCustColors = own.as_mut_ptr();
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    (unsafe { ChooseColorW(&mut cc) } != 0).then_some(cc.rgbResult)
 }
 
 /// Windows' folder dialog. None when cancelled or what was picked is not a folder on disk.

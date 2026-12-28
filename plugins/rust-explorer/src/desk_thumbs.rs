@@ -1,13 +1,12 @@
-//! Desktop file thumbnails (#1109): the desktop draws the system picture of files that have one (pictures, videos,
-//! documents) instead of the generic file-type icon, like Explorer. Loaded in the background through
+//! Desktop thumbnails for files and folders (#1109). Loaded in the background through
 //! IShellItemImageFactory (the Windows thumbnail cache), cached per path for the desktop icon size; until it arrives,
 //! or when there is no thumbnail at all, the item keeps its system icon.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, mem::size_of, path::{Path, PathBuf}, ptr, sync::{Arc, Mutex, OnceLock, mpsc::{Sender, channel}}};
-use windows::{core::PCWSTR, Win32::{Foundation::{HWND, LPARAM, SIZE, WPARAM}, System::Com::{COINIT_MULTITHREADED, CoInitializeEx}, UI::{Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY}, WindowsAndMessaging::PostMessageW}}};
+use windows::{core::PCWSTR, Win32::{Foundation::SIZE, System::Com::{COINIT_MULTITHREADED, CoInitializeEx}, UI::{Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY}}}};
 use windows_sys::Win32::{Graphics::{Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, GetObjectW, SRCCOPY, SelectObject}, GdiPlus::{GdipCreateBitmapFromScan0, GdipDisposeImage, GpBitmap, GpImage}}, UI::WindowsAndMessaging::{GA_ROOT, GetAncestor}};
-use crate::{GEN, WM_DESTHUMB, desk_alpha, desk_icons::PX_PARGB, w};
+use crate::{desk_alpha, desk_icons::PX_PARGB, w, wm};
 
 const THREADS: usize = 2; // a desktop has a handful of files: two loaders finish them quickly without starving the UI
 
@@ -27,17 +26,17 @@ pub(crate) struct ThumbResult { pub era: u32, pub px: i32, pub path: PathBuf, pu
 
 struct Job { era: u32, px: i32, path: PathBuf, main: isize }
 
-/// The picture to ask for a desktop row: files only. Folders, date headings, the Recycle Bin and shortcuts keep their
-/// real icons (a shortcut shows its target's icon with the arrow overlay, not a picture).
+/// Files and folders share the background Shell cache. Keep shortcut overlays.
 pub(crate) fn thumb_path(dir: &Path, raw_name: &str, is_dir: bool, hdr: bool) -> Option<PathBuf> {
-    if is_dir || hdr || raw_name == crate::BIN { return None; }
+    if crate::icons_only::on() || hdr || raw_name == crate::BIN { return None; }
     let ext = Path::new(raw_name).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-    if matches!(ext.as_str(), "lnk" | "url") { return None; }
+    if !is_dir && matches!(ext.as_str(), "lnk" | "url") { return None; }
     Some(dir.join(raw_name)) // a public-desktop row is already an absolute path: join replaces the desktop dir
 }
 
 /// The cached picture of `path` at `px`, or null while it loads or when there is none (draw the system icon).
 pub(crate) fn get(path: &Path, px: i32) -> *mut GpBitmap {
+    if crate::icons_only::on() { return ptr::null_mut(); }
     CACHE.with_borrow(|m| match m.get(path) {
         Some(Entry::Ready(t)) if t.px == px => t.gp,
         _ => ptr::null_mut(),
@@ -49,7 +48,7 @@ pub(crate) fn reset() { CACHE.with_borrow_mut(|m| m.clear()); }
 
 /// Makes sure `path`'s picture at `px` has been asked for. A cache hit is cheap; Shell COM runs on the loader threads.
 pub(crate) unsafe fn ensure(list: *mut c_void, path: &Path, px: i32) {
-    if px <= 0 { return; }
+    if crate::icons_only::on() || px <= 0 { return; }
     let need = CACHE.with_borrow_mut(|m| {
         let known = match m.get(path) {
             Some(Entry::Loading { px: p }) | Some(Entry::Missing { px: p }) => *p == px,
@@ -61,12 +60,12 @@ pub(crate) unsafe fn ensure(list: *mut c_void, path: &Path, px: i32) {
     });
     if !need { return; }
     let main = GetAncestor(list, GA_ROOT) as isize;
-    let _ = loader().send(Job { era: GEN.load(std::sync::atomic::Ordering::Relaxed), px, path: path.to_path_buf(), main });
+    let _ = loader().send(Job { era: wm::LISTING.current(), px, path: path.to_path_buf(), main });
 }
 
 /// Applies a worker result on the UI thread and repaints the desktop when a picture has arrived.
 pub(crate) unsafe fn on_result(list: *mut c_void, res: ThumbResult) {
-    if res.era != GEN.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    if crate::icons_only::on() || !wm::LISTING.is_live(res.era) { return; }
     let ThumbResult { px, path, buf, .. } = res;
     let applied = CACHE.with_borrow_mut(|m| {
         if !matches!(m.get(&path), Some(Entry::Loading { px: p }) if *p == px) { return false; }
@@ -97,12 +96,9 @@ fn loader() -> &'static Sender<Job> {
                 loop {
                     let next = rx.lock().map(|r| r.recv());
                     let Ok(Ok(Job { era, px, path, main })) = next else { break };
-                    if era != GEN.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+                    if !wm::LISTING.is_live(era) { continue; }
                     let buf = thumbnail(&path, px);
-                    let res = Box::into_raw(Box::new(ThumbResult { era, px, path, buf })) as usize;
-                    if PostMessageW(Some(HWND(main as *mut c_void)), WM_DESTHUMB, WPARAM(res), LPARAM(0)).is_err() {
-                        drop(Box::from_raw(res as *mut ThumbResult));
-                    }
+                    let _ = wm::DESTHUMB.post(main, ThumbResult { era, px, path, buf });
                 }
             });
         }
@@ -114,8 +110,9 @@ fn loader() -> &'static Sender<Job> {
 unsafe fn thumbnail(path: &Path, px: i32) -> Option<Box<[u32]>> {
     let norm = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
     let item = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(w(&norm.to_string_lossy()).as_ptr()), None).ok()?;
-    // THUMBNAILONLY: a real thumbnail only; items without one fail here and keep their file-type icon
-    let bmp = item.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY).ok()?;
+    // A folder preview may be classified as a composite icon by the shell.
+    let flags = if path.is_dir() { SIIGBF_RESIZETOFIT } else { SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY };
+    let bmp = item.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
     let out = pad_pixels(bmp.0, px);
     DeleteObject(bmp.0 as HGDIOBJ);
     out
@@ -152,25 +149,58 @@ unsafe fn pad_pixels(src: *mut c_void, px: i32) -> Option<Box<[u32]>> {
         for y in oy.max(0)..(oy + h).min(px) {
             for x in ox.max(0)..(ox + w).min(px) { buf[(y * px + x) as usize] |= 0xFF00_0000; }
         }
+    } else {
+        for pixel in &mut buf { *pixel = pargb(*pixel); }
     }
     Some(buf)
 }
 
+// A Shell composite can mix straight-alpha edges with already premultiplied pixels.
+fn pargb(pixel: u32) -> u32 {
+    let [a, r, g, b] = pixel.to_be_bytes();
+    if a == 0 { return 0; }
+    if r <= a && g <= a && b <= a { return pixel; }
+    let scale = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+    u32::from_be_bytes([a, scale(r), scale(g), scale(b)])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::thumb_path;
+    use super::{pargb, thumb_path};
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn desktop_thumbnails_skip_folders_headings_bin_and_shortcuts() {
+    fn shell_edges_are_premultiplied_only_once() {
+        assert_eq!(pargb(0x00ff_00ff), 0);
+        assert_eq!(pargb(0x80ff_8040), 0x8080_4020);
+        assert_eq!(pargb(0x8080_4020), 0x8080_4020);
+        assert_eq!(pargb(0xfffe_aa11), 0xfffe_aa11);
+    }
+
+    #[test]
+    fn desktop_thumbnails_include_folders_but_skip_headings_bin_and_shortcuts() {
+        let _off = crate::icons_only::force_for_test(false);
         let dir = Path::new(r"C:\Users\A\Desktop");
         assert_eq!(thumb_path(dir, "photo.JPG", false, false), Some(dir.join("photo.JPG")));
         let public = r"C:\Users\Public\Desktop\pic.png";
         assert_eq!(thumb_path(dir, public, false, false), Some(PathBuf::from(public)));
-        assert_eq!(thumb_path(dir, "folder", true, false), None);
+        assert_eq!(thumb_path(dir, "folder", true, false), Some(dir.join("folder")));
+        assert_eq!(thumb_path(dir, "notes.url", true, false), Some(dir.join("notes.url")));
         assert_eq!(thumb_path(dir, "heading", false, true), None);
         assert_eq!(thumb_path(dir, crate::BIN, false, false), None);
         assert_eq!(thumb_path(dir, "shortcut.lnk", false, false), None);
         assert_eq!(thumb_path(dir, "site.URL", false, false), None);
+    }
+
+    #[test]
+    fn desktop_thumbnails_are_suppressed_when_icons_only_is_on() {
+        let dir = Path::new(r"C:\Users\A\Desktop");
+        {
+            let _on = crate::icons_only::force_for_test(true);
+            assert_eq!(thumb_path(dir, "photo.JPG", false, false), None);
+            assert_eq!(thumb_path(dir, "folder", true, false), None);
+        }
+        let _off = crate::icons_only::force_for_test(false);
+        assert_eq!(thumb_path(dir, "photo.JPG", false, false), Some(dir.join("photo.JPG")));
     }
 }

@@ -12,12 +12,12 @@ pub fn known_folders() -> Vec<KnownFolder> {
     // in Windows' own language, its own names; otherwise ours
     let windows_names = !winrust_common::bench::on() && winrust_common::windows_speaks_ours();
     [
-        (&FOLDERID_Desktop, t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de Trabalho", zh: "桌面", es: "Escritorio", fr: "Bureau", tr: "Masaüstü", tw: "桌面", ko: "바탕 화면"), "\u{E7F4}"),
-        (&FOLDERID_Downloads, t!("Загрузки", "Downloads", ja: "ダウンロード", pt: "Downloads", zh: "下载", es: "Descargas", fr: "Téléchargements", tr: "İndirilenler", tw: "下載", ko: "다운로드"), "\u{E896}"),
-        (&FOLDERID_Documents, t!("Документы", "Documents", fr: "Documents", ja: "ドキュメント", pt: "Documentos", zh: "文档", es: "Documentos", de: "Dokumente", tr: "Belgeler", tw: "文件", ko: "문서"), "\u{E8A5}"),
-        (&FOLDERID_Pictures, t!("Изображения", "Pictures", ja: "ピクチャ", pt: "Imagens", zh: "图片", es: "Imágenes", de: "Bilder", fr: "Images", tr: "Resimler", tw: "圖片", ko: "사진"), "\u{E91B}"),
-        (&FOLDERID_Music, t!("Музыка", "Music", ja: "ミュージック", pt: "Música", zh: "音乐", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"), "\u{E8D6}"),
-        (&FOLDERID_Videos, t!("Видео", "Videos", ja: "ビデオ", pt: "Vídeos", zh: "视频", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상"), "\u{E714}"),
+        (&FOLDERID_Desktop, t!("Рабочий стол", "Desktop", ar: "سطح المكتب", ja: "デスクトップ", pt: "Área de Trabalho", zh: "桌面", es: "Escritorio", fr: "Bureau", tr: "Masaüstü", tw: "桌面", ko: "바탕 화면", uk: "Робочий стіл"), "\u{E7F4}"),
+        (&FOLDERID_Downloads, t!("Загрузки", "Downloads", ar: "التنزيلات", ja: "ダウンロード", pt: "Downloads", zh: "下载", es: "Descargas", fr: "Téléchargements", tr: "İndirilenler", tw: "下載", ko: "다운로드", uk: "Завантаження"), "\u{E896}"),
+        (&FOLDERID_Documents, t!("Документы", "Documents", fr: "Documents", ar: "المستندات", ja: "ドキュメント", pt: "Documentos", zh: "文档", es: "Documentos", de: "Dokumente", tr: "Belgeler", tw: "文件", ko: "문서", uk: "Документи"), "\u{E8A5}"),
+        (&FOLDERID_Pictures, t!("Изображения", "Pictures", ar: "الصور", ja: "ピクチャ", pt: "Imagens", zh: "图片", es: "Imágenes", de: "Bilder", fr: "Images", tr: "Resimler", tw: "圖片", ko: "사진", uk: "Зображення"), "\u{E91B}"),
+        (&FOLDERID_Music, t!("Музыка", "Music", ar: "الموسيقى", ja: "ミュージック", pt: "Música", zh: "音乐", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악", uk: "Музика"), "\u{E8D6}"),
+        (&FOLDERID_Videos, t!("Видео", "Videos", ar: "مقاطع الفيديو", ja: "ビデオ", pt: "Vídeos", zh: "视频", es: "Vídeos", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상", uk: "Відео"), "\u{E714}"),
     ].into_iter().filter_map(|(id, label, glyph)| {
         let path = crate::sh::known_dir(id).and_then(|p| normalize(&p))?;
         let label = windows_names.then(|| crate::sh::known_name(id)).flatten().unwrap_or_else(|| label.into());
@@ -25,12 +25,24 @@ pub fn known_folders() -> Vec<KnownFolder> {
     }).collect()
 }
 
+pub fn heading() -> &'static str {
+    t!("Быстрый доступ", "Quick access", ar: "الوصول السريع", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问", cs: "Rychlý přístup", es: "Acceso rápido", de: "Schnellzugriff", fr: "Accès rapide", tr: "Hızlı erişim", tw: "快速存取", ko: "빠른 액세스", uk: "Швидкий доступ")
+}
+
+/// The name a pin is shown by: a known folder's own, else the last part of the path (all of a drive or a share).
+pub fn title(path: &Path, folders: &[KnownFolder]) -> String {
+    match folders.iter().find(|f| same_path(&f.path, path)) {
+        Some(f) => f.label.clone(),
+        None => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+    }
+}
+
 fn file() -> io::Result<PathBuf> {
     winrust_common::env_dir("APPDATA").map(|a| a.join(r"WinRust\rust-explorer-pins.txt"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not available"))
 }
 
-fn normalize(path: &Path) -> Option<PathBuf> {
+pub(crate) fn normalize(path: &Path) -> Option<PathBuf> {
     let text = path.to_str()?;
     if text.contains(['\r', '\n', '\0']) { return None; }
     if let Some(server) = unc_server_root(text) {
@@ -133,17 +145,19 @@ impl Action {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Pin => t!("Закрепить в быстром доступе", "Pin to Quick access", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问", es: "Anclar a Acceso rápido", de: "An Schnellzugriff anheften", fr: "Épingler à l’accès rapide", tr: "Hızlı erişime sabitle", tw: "釘選到快速存取"),
-            Self::Unpin => t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定", es: "Desanclar de Acceso rápido", de: "Von Schnellzugriff lösen", fr: "Désépingler de l’accès rapide", tr: "Hızlı erişimden kaldır", tw: "從快速存取取消釘選"),
+            Self::Pin => t!("Закрепить в быстром доступе", "Pin to Quick access", ar: "التثبيت في الوصول السريع", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问", es: "Anclar a Acceso rápido", de: "An Schnellzugriff anheften", fr: "Épingler à l’accès rapide", tr: "Hızlı erişime sabitle", tw: "釘選到快速存取", uk: "Закріпити у швидкому доступі"),
+            Self::Unpin => t!("Открепить от быстрого доступа", "Unpin from Quick access", ar: "إلغاء التثبيت من الوصول السريع", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定", es: "Desanclar de Acceso rápido", de: "Von Schnellzugriff lösen", fr: "Désépingler de l’accès rapide", tr: "Hızlı erişimden kaldır", tw: "從快速存取取消釘選", uk: "Відкріпити від швидкого доступу"),
         }
     }
 }
 
-struct EditLock(HANDLE);
+pub(crate) struct EditLock(HANDLE);
 
 impl EditLock {
-    fn acquire() -> io::Result<Self> {
-        let name = crate::w(r"Local\WinRust.RustExplorer.QuickAccessEdit");
+    pub(crate) fn acquire() -> io::Result<Self> { Self::named(r"Local\WinRust.RustExplorer.QuickAccessEdit") }
+
+    pub(crate) fn named(name: &str) -> io::Result<Self> {
+        let name = crate::w(name);
         let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() { return Err(io::Error::last_os_error()); }
         match unsafe { WaitForSingleObject(handle, 2_000) } {

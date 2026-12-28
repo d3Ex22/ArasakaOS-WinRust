@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod bar_style;
+pub(crate) use bar_style::*;
+
 pub(super) static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 pub(super) fn appdata_file(name: &str) -> PathBuf {
@@ -42,6 +45,7 @@ pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] 
             raw[Opt::IslandSlim as usize],
             raw[Opt::IslandKeepOpen as usize],
         );
+        vals[Opt::Attention as usize] = attention::Mode::from_opt(vals[Opt::Attention as usize]) as u32;
         vals.map(Into::into)
     })
 }
@@ -112,11 +116,12 @@ pub(crate) fn prtsc_region_of(set: u32) -> bool {
 }
 
 pub(crate) fn uncombine() -> bool {
-    opt(Opt::NeverCombine) != 0
+    opt(Opt::NeverCombine) != 0 || side_titles()
 }
 
-pub(super) fn show_labels() -> bool {
-    uncombine() && !vert()
+/// The wide side bar: a row with the title for every window.
+pub(crate) fn side_titles() -> bool {
+    opt(Opt::SideTitles) != 0 && vert()
 }
 
 pub(super) fn fit_mode() -> bool {
@@ -136,8 +141,18 @@ pub(crate) unsafe fn win_title(w: HWND) -> String {
 
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
+    if matches!(o, Opt::Attention) {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() { unsafe { PostMessageW(bar, ATTENTION_CHANGED, 0, 0); } }
+    }
+    if matches!(o, Opt::DimIdle | Opt::DimStrength | Opt::DimDelay) {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() { unsafe { PostMessageW(bar, DIM_CHANGED, 0, 0); } }
+    }
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { winrust_common::arasaka::write_whole(&f, &v.to_string()) };
+    if matches!(o, Opt::NoDeviceBattery) { devbat::on_opt_change(v != 0); }
+    if matches!(o, Opt::StartProgram) { start_program::forget(); }
     // The global reset uses the same setting path as the explicit Off choice.
     if matches!(o, Opt::StartRecent) && StartRecentLayout::from_opt(v) == StartRecentLayout::Off {
         crate::fly::clear_windows_recent();

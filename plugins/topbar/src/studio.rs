@@ -359,47 +359,20 @@ fn import_code(code: &str) -> Result<(), String> {
     st::save_themes(&list).map_err(|e| e.to_string())
 }
 
-/// A file to save the styles to (`save`) or to read them from, the usual dialog; None when cancelled.
-unsafe fn ask_file(save: bool) -> Option<String> {
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
-    let mut buf = [0u16; windows_sys::Win32::Foundation::MAX_PATH as usize];
-    let name = wide(if save { "WinRust looks.txt" } else { "" });
-    buf[..name.len()].copy_from_slice(&name);
-    // the filter needs its second 0: `wide` appends one, the text itself carries the first
-    let filter = wide("Text (*.txt)\0*.txt\0All files (*.*)\0*.*\0");
-    let defext = wide("txt");
-    let mut ofn: OPENFILENAMEW = zeroed();
-    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = WIN.get();
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.lpstrFile = buf.as_mut_ptr();
-    ofn.nMaxFile = buf.len() as u32;
-    if save {
-        ofn.lpstrDefExt = defext.as_ptr();
-        ofn.Flags = OFN_OVERWRITEPROMPT;
-    } else {
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    }
-    (if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } != 0).then(|| {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        String::from_utf16_lossy(&buf[..end])
-    })
-}
-
 /// Writes every saved style to one text file, the lines themes.txt carries, so the set travels between machines.
 unsafe fn export_styles() -> Result<(), String> {
     let list = i18n::style::themes().map_err(|e| e.to_string())?;
     if list.is_empty() {
         return Err(t!("Пока нечего экспортировать — сохраните вид", "Nothing to export yet — save a look first", ja: "まだ書き出すものがありません — 外観を保存してください", pt: "Nada para exportar ainda — salve uma aparência primeiro", zh: "暂无可导出的内容——请先保存外观", fr: "Rien à exporter pour l'instant : enregistrez d'abord un style", tw: "尚無可匯出的內容——請先儲存外觀").to_string());
     }
-    let Some(path) = ask_file(true) else { return Ok(()) };
+    let Some(path) = super::pick_file(WIN.get(), true, "Text (*.txt)\0*.txt\0All files (*.*)\0*.*\0", "txt", "WinRust looks.txt") else { return Ok(()) };
     std::fs::write(&path, i18n::style::themes_text(&list)).map_err(|e| format!("{}{e}", fr(t!("Не удалось записать файл: ", "Could not write the file: "), "Écriture du fichier impossible : ")))
 }
 
 /// Adds the styles a text file carries: a name already taken comes in as "Name (2)", a style the set holds word for
 /// word stays out.
 unsafe fn import_styles() -> Result<(), String> {
-    let Some(path) = ask_file(false) else { return Ok(()) };
+    let Some(path) = super::pick_file(WIN.get(), false, "Text (*.txt)\0*.txt\0All files (*.*)\0*.*\0", "txt", "") else { return Ok(()) };
     let bytes = std::fs::read(&path).map_err(|e| format!("{}{e}", fr(t!("Не удалось прочитать файл: ", "Could not read the file: "), "Lecture du fichier impossible : ")))?;
     // UTF-8, or the UTF-16 a Notepad "Unicode" save leaves
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {

@@ -44,6 +44,25 @@ pub(crate) fn parse(text: &str) -> Cfg {
     c
 }
 
+/// The settings file's text when its bytes say for certain what it is: UTF-16 with a byte order mark, or UTF-8.
+/// Only this may be written back: a guessed text can differ from what the user typed.
+pub(crate) fn exact(bytes: &[u8]) -> Option<String> {
+    let units = |b: &[u8], unit: fn([u8; 2]) -> u16| {
+        let text = String::from_utf16(&b.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect::<Vec<_>>()).ok();
+        text.filter(|_| b.chunks_exact(2).remainder().is_empty())
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => units(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => units(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
+/// The settings file's text for reading: `exact`, or else the system's ANSI code page, which `ansi` decodes.
+pub(crate) fn decode(bytes: &[u8], ansi: impl FnOnce(&[u8]) -> String) -> String {
+    exact(bytes).unwrap_or_else(|| ansi(bytes))
+}
+
 /// The text with `key = value` in place of the key's line (or added at the end).
 pub(crate) fn with_line(text: &str, key: &str, value: &str) -> String {
     let new = format!("{key} = {value}");
@@ -92,6 +111,11 @@ pub(crate) fn file_name(template: &str, t: [u16; 6], window: &str) -> String {
     let out: String = out.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).take(150).collect();
     let out = out.trim().trim_end_matches('.').to_string(); // Windows drops these, and ".." must not remain
     if out.is_empty() { "Screenshot".to_string() } else { out }
+}
+
+/// The picture Edit opens: the saved file (`saved` is "" when none was kept), else the copy in the temp folder.
+pub(crate) fn edit_file(saved: Option<String>, temp: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    saved.filter(|p| !p.is_empty()).map(Into::into).or(temp)
 }
 
 // ---------- the hotkey ----------
@@ -155,6 +179,17 @@ pub(crate) fn key_label(set: u32) -> String {
 pub(crate) fn hotkey_allowed(set: u32) -> bool {
     let vk = set & 0xFF;
     set & (CTRL | ALT | WIN) != 0 || matches!(vk, PRTSC | 0x13 | 0x91 | 0x70..=0x87)
+}
+
+// ---------- after the capture ----------
+
+/// What `save_bitmap` hands back: the file's path ("": none wanted) when anything worked. Err: a file was wanted and not
+/// written; it holds whether the picture is on the clipboard all the same.
+pub(crate) fn outcome(file_wanted: bool, saved: String, clip: bool, sent: bool) -> Result<Option<String>, bool> {
+    if file_wanted && saved.is_empty() {
+        return Err(clip);
+    }
+    Ok((!saved.is_empty() || clip || sent).then_some(saved))
 }
 
 // ---------- upload ----------
@@ -252,6 +287,15 @@ mod tests {
     }
 
     #[test]
+    fn edit_opens_a_temp_copy_when_no_file_is_saved() {
+        let temp = || Some(std::path::PathBuf::from(r"C:\t\snip.png"));
+        assert_eq!(edit_file(Some(r"C:\s\a.png".into()), None), Some(r"C:\s\a.png".into()));
+        assert_eq!(edit_file(Some(String::new()), temp()), temp()); // "To a file" is off: clipboard only
+        assert_eq!(edit_file(None, temp()), temp()); // the clipboard was busy as well
+        assert_eq!(edit_file(Some(String::new()), None), None); // the temp copy could not be written
+    }
+
+    #[test]
     fn config_round_trip() {
         let text = "\u{feff}# c\nname = %window\nmethod=put\nfield.reqtype = fileupload\nheader.X = a=b\n";
         let c = parse(text);
@@ -260,6 +304,30 @@ mod tests {
         assert_eq!(c.headers, [("X".into(), "a=b".into())]);
         assert_eq!(parse(&with_line(text, "name", "n")).name, "n");
         assert_eq!(parse(&with_line(text, "folder", r"D:\s")).folder, r"D:\s");
+    }
+
+    #[test]
+    fn settings_saved_as_utf16_or_ansi_are_read() {
+        let text = "folder = D:\\Снимки\nurl = https://x.test\n";
+        let utf16 = |unit: fn(u16) -> [u8; 2]| "\u{feff}".encode_utf16().chain(text.encode_utf16()).flat_map(unit).collect::<Vec<u8>>();
+        let latin1 = |b: &[u8]| b.iter().map(|&b| b as char).collect::<String>(); // stands for the ANSI code page
+        for bytes in [text.into(), format!("\u{feff}{text}").into_bytes(), utf16(u16::to_le_bytes), utf16(u16::to_be_bytes)] {
+            assert_eq!(parse(&decode(&bytes, latin1)), parse(text), "{:?}", &bytes[..4]);
+        }
+        let c = parse(&decode(b"folder = D:\\Espa\xf1a\nurl = https://x.test\n", latin1));
+        assert_eq!((c.folder.as_str(), c.url.as_str()), ("D:\\España", "https://x.test"));
+    }
+
+    #[test]
+    fn settings_not_read_exactly_are_not_written_back() {
+        let ansi = b"name = Caf\xe9\nurl = https://x.test\n";
+        assert_eq!(parse(&decode(ansi, |b| String::from_utf8_lossy(b).into())).url, "https://x.test"); // read all the same
+        assert_eq!(exact(ansi), None);
+        assert_eq!(exact("name = Снимок\n# é\n".as_bytes()).as_deref(), Some("name = Снимок\n# é\n"));
+        assert_eq!(exact(&["name = Снимок\n# ".as_bytes(), b"\xe9\n"].concat()), None); // UTF-8 but for one byte
+        assert_eq!(exact(b"\xff\xfea\0=\0b\0").as_deref(), Some("a=b"));
+        assert_eq!(exact(b"\xff\xfea\0=\0\x00\xd8"), None); // half a surrogate pair
+        assert_eq!(exact(b"\xff\xfea\0=\0b"), None); // half a character
     }
 
     #[test]
@@ -273,6 +341,18 @@ mod tests {
         assert_eq!(key_label(CTRL | SHIFT | 0x34), "Ctrl+Shift+4");
         assert!(hotkey_allowed(0x7B) && hotkey_allowed(CTRL | 0x41));
         assert!(!hotkey_allowed(0x41) && !hotkey_allowed(SHIFT | 0x41));
+    }
+
+    #[test]
+    fn a_file_that_was_not_written_is_not_a_screenshot_taken() {
+        let s = String::from;
+        // file wanted, its path, on the clipboard, uploading
+        assert_eq!(outcome(true, s(""), true, false), Err(true));
+        assert_eq!(outcome(true, s(""), false, false), Err(false));
+        assert_eq!(outcome(true, s(r"C:\s\a.png"), true, false), Ok(Some(s(r"C:\s\a.png"))));
+        assert_eq!(outcome(false, s(""), true, false), Ok(Some(s("")))); // "To a file" is off
+        assert_eq!(outcome(false, s(""), false, true), Ok(Some(s(""))));
+        assert_eq!(outcome(false, s(""), false, false), Ok(None));
     }
 
     #[test]

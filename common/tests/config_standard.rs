@@ -14,52 +14,56 @@ fn rs_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The modules that draw nothing: binary formats (zip, `$I`, SMBIOS, DXGI, ETW), system queries and units. Their
-/// numbers are offsets, sizes and API values, not design.
+/// numbers are offsets, sizes and API values, not design. Each is a file or a folder of that name.
 const NOT_DRAWING: [&str; 31] = [
-    "arasaka/shell/src/cpu_temp.rs",
-    "arasaka/shell/src/nvidia.rs",
-    "arasaka/shell/src/park.rs",
-    "arasaka/shell/src/winmenu.rs",
-    "plugins/rust-explorer/src/zipx.rs",
-    "plugins/rust-explorer/src/mount.rs",
-    "plugins/rust-explorer/src/ns.rs",
-    "plugins/rust-explorer/src/jobs.rs",
-    "plugins/rust-explorer/src/power.rs",
-    "plugins/rust-explorer/src/watch.rs",
-    "plugins/rtaskmgr-win32/src/boost.rs",
-    "plugins/rtaskmgr-win32/src/data.rs",
-    "plugins/rtaskmgr-win32/src/gpu.rs",
-    "plugins/rtaskmgr-win32/src/hw.rs",
-    "plugins/rtaskmgr-win32/src/net.rs",
-    "plugins/rtaskmgr-win32/src/perf.rs",
-    "plugins/rtaskmgr-win32/src/res.rs",
-    "plugins/rtaskmgr-win32/src/startup.rs",
-    "plugins/rtaskmgr-win32/src/suspect.rs",
-    "plugins/rtaskmgr-win32/src/sys.rs",
-    "plugins/rust-settings/src/audio.rs",
-    "plugins/rust-settings/src/bt.rs",
-    "plugins/rust-settings/src/display.rs",
-    "plugins/rust-settings/src/ext.rs",
-    "plugins/rust-settings/src/hotspot.rs",
-    "plugins/rust-settings/src/menu.rs",
-    "plugins/rust-settings/src/net.rs",
-    "plugins/rust-settings/src/power.rs",
-    "plugins/rust-settings/src/sys.rs",
-    "plugins/rust-settings/src/wifi.rs",
-    "plugins/rust-settings/src/wu.rs",
+    "arasaka/shell/src/cpu_temp",
+    "arasaka/shell/src/nvidia",
+    "arasaka/shell/src/park",
+    "arasaka/shell/src/winmenu",
+    "plugins/rust-explorer/src/zipx",
+    "plugins/rust-explorer/src/mount",
+    "plugins/rust-explorer/src/ns",
+    "plugins/rust-explorer/src/jobs",
+    "plugins/rust-explorer/src/power",
+    "plugins/rust-explorer/src/watch",
+    "plugins/rtaskmgr-win32/src/boost",
+    "plugins/rtaskmgr-win32/src/data",
+    "plugins/rtaskmgr-win32/src/gpu",
+    "plugins/rtaskmgr-win32/src/hw",
+    "plugins/rtaskmgr-win32/src/net",
+    "plugins/rtaskmgr-win32/src/perf",
+    "plugins/rtaskmgr-win32/src/res",
+    "plugins/rtaskmgr-win32/src/startup",
+    "plugins/rtaskmgr-win32/src/suspect",
+    "plugins/rtaskmgr-win32/src/sys",
+    "plugins/rust-settings/src/audio",
+    "plugins/rust-settings/src/bt",
+    "plugins/rust-settings/src/display",
+    "plugins/rust-settings/src/ext",
+    "plugins/rust-settings/src/hotspot",
+    "plugins/rust-settings/src/menu",
+    "plugins/rust-settings/src/net",
+    "plugins/rust-settings/src/power",
+    "plugins/rust-settings/src/sys",
+    "plugins/rust-settings/src/wifi",
+    "plugins/rust-settings/src/wu",
 ];
+
+fn draws_nothing(file: &str) -> bool {
+    NOT_DRAWING.iter().any(|m| file.strip_prefix(m).is_some_and(|r| r == ".rs" || r.starts_with('/')))
+}
 
 fn rel(p: &Path) -> String {
     p.strip_prefix(root()).unwrap().to_string_lossy().replace('\\', "/")
 }
 
-/// The drawing code the ratchet watches. A `bench.rs` holds the render bench's fixed data and
-/// `film.rs` what it records, not drawing code.
+/// The drawing code the ratchet watches. A `bench.rs` holds the render bench's fixed data, `film.rs` what it records
+/// and `*tests.rs` tests, not drawing code.
 fn drawing_files() -> Vec<PathBuf> {
     let r = root();
     let mut v = Vec::new();
     for d in ["arasaka/shell/src", "arasaka/ui/src", "plugins/rust-explorer/src", "plugins/rtaskmgr-win32/src", "plugins/rust-settings/src"] {
-        v.extend(rs_files(&r.join(d)).into_iter().filter(|p| !p.ends_with("bench.rs") && !p.ends_with("film.rs") && !NOT_DRAWING.contains(&rel(p).as_str())));
+        v.extend(rs_files(&r.join(d)).into_iter().filter(|p| !p.ends_with("bench.rs") && !p.ends_with("film.rs") && !p.file_stem().is_some_and(|s| s.to_string_lossy().ends_with("tests")) && !draws_nothing(&rel(p))));
     }
     for f in ["common/src/caption.rs", "common/src/look.rs", "plugins/topbar/src/settings.rs", "plugins/topbar/src/studio.rs"] {
         v.push(r.join(f));
@@ -226,7 +230,10 @@ fn no_text_is_encoded_twice() {
 fn the_modules_left_out_draw_nothing() {
     const DRAWING: [&str; 10] = ["FillRect", "DrawText", "TextOut", "CreateFont", "BitBlt", "SetTextColor", "CreateSolidBrush", "look::", "pal()", "Gdip"];
     for f in NOT_DRAWING {
-        let src = code(&fs::read_to_string(root().join(f)).unwrap());
+        let mut files = rs_files(&root().join(f));
+        files.extend(Some(root().join(format!("{f}.rs"))).filter(|p| p.is_file()));
+        assert!(!files.is_empty(), "{f} is gone");
+        let src: String = files.iter().map(|p| code(&fs::read_to_string(p).unwrap())).collect();
         let drawn: Vec<&str> = DRAWING.into_iter().filter(|d| src.contains(d)).collect();
         assert!(drawn.is_empty(), "{f} draws ({drawn:?}): its design values belong to the ratchet");
     }

@@ -9,7 +9,7 @@ mod swap;
 mod engine;
 
 use ed25519_dalek::{Signer, SigningKey};
-use engine::{ReleaseConfig, ReleaseTransport, check_release, combine_outcomes, available_version, needs_update};
+use engine::{ReleaseConfig, ReleaseTransport, check_release, combine_outcomes, available_version, needs_update, place_own};
 use manifest::{hex, sha256_hex};
 use std::{
     collections::HashMap,
@@ -67,10 +67,11 @@ fn swaps_outdated_exe_installs_companion_and_records_version() {
     let (transport, pubkey) = build_release(base, "v0.8.7", &[
         ("topbar.exe", b"new-topbar"),
         ("oxid-settings.exe", b"new-oxid"),
+        ("rusty-lyrics.exe", b"new-lyrics"),
         ("purge.exe", b"not-installed"),
     ]);
     let resolve = |name: &str| match name {
-        "topbar.exe" | "oxid-settings.exe" => vec![bar.join(name)],
+        "topbar.exe" | "oxid-settings.exe" | "rusty-lyrics.exe" => vec![bar.join(name)],
         "purge.exe" => vec![root.join("purge").join(name)],
         _ => vec![],
     };
@@ -81,8 +82,44 @@ fn swaps_outdated_exe_installs_companion_and_records_version() {
     assert!(!msg.contains("purge.exe"));
     assert_eq!(fs::read(bar.join("topbar.exe")).unwrap(), b"new-topbar");
     assert_eq!(fs::read(bar.join("oxid-settings.exe")).unwrap(), b"new-oxid");
+    assert_eq!(fs::read(bar.join("rusty-lyrics.exe")).unwrap(), b"new-lyrics");
     assert!(!root.join("purge").join("purge.exe").exists());
     assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.8.7");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_installed_copy_is_replaced_while_it_runs() {
+    let root = temp_root("running");
+    let (new, dst) = (root.join("new.exe"), root.join("WinRust.exe"));
+    let old_bytes = fs::read(r"C:\Windows\System32\ping.exe").unwrap();
+    let new_bytes = [&old_bytes[..], b"new"].concat();
+    fs::write(&dst, &old_bytes).unwrap();
+    fs::write(&new, &new_bytes).unwrap();
+    let null = std::process::Stdio::null;
+    let mut watcher = std::process::Command::new(&dst).args(["-n", "60", "127.0.0.1"]).stdin(null()).stdout(null()).stderr(null()).spawn().unwrap();
+    let copied = copy_place(&new, &dst);
+    let placed = place_own(&new, &dst, &copy_place);
+    let again = place_own(&new, &dst, &copy_place); // the next plugin of the same run
+    let runs = watcher.try_wait().unwrap().is_none();
+    watcher.kill().unwrap();
+    watcher.wait().unwrap();
+    assert!(runs, "the program still ran while its exe was replaced");
+    assert!(copied.is_err(), "Windows does not let a plain copy overwrite a running exe");
+    assert_eq!((placed, again), (Ok(()), Ok(())));
+    assert!(fs::read(&dst).unwrap() == new_bytes);
+    assert!(fs::read(root.join("WinRust.exe.old")).unwrap() == old_bytes);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3, "the second call leaves no further copy behind");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_installed_copy_is_put_in_place() {
+    let root = temp_root("first");
+    let (new, dst) = (root.join("new.exe"), root.join("WinRust.exe"));
+    fs::write(&new, b"new").unwrap();
+    place_own(&new, &dst, &copy_place).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"new");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -169,4 +206,36 @@ fn manual_check_requires_consent_and_pins_the_version() {
     assert!(check_release(&cfg, &transport, &|_| panic!(), &copy_place).is_err());
     assert!(!work.join("version.txt").exists());
     fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn plugin_staleness_compares_installed_files_with_the_installer_payload() {
+    let root = temp_root("plugin-stale");
+    let (installed, gone) = (root.join("topbar.exe"), root.join("oxid-settings.exe"));
+    let mut expected = |n: &str| match n {
+        "topbar.exe" | "oxid-settings.exe" => Some(sha256_hex(b"new")),
+        _ => None,
+    };
+    let mut on_disk = |p: &Path| fs::read(p).ok().map(|b| sha256_hex(&b));
+    // same bytes as the payload: nothing to update, so a finished update is not offered again (#1411)
+    fs::write(&installed, b"new").unwrap();
+    assert!(!engine::plugin_stale(&[("topbar.exe", installed.clone())], &mut expected, &mut on_disk));
+    // a missing companion next to its host is stale
+    assert!(engine::plugin_stale(&[("topbar.exe", installed.clone()), ("oxid-settings.exe", gone.clone())], &mut expected, &mut on_disk));
+    // an older installed copy is stale
+    fs::write(&installed, b"old").unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", installed.clone())], &mut expected, &mut on_disk));
+    // missing primary binary for an installed plugin (e.g. legacy wiztree or IFEO-only rtaskmgr) is stale so Update repairs/migrates it
+    let other = root.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", other.join("topbar.exe"))], &mut expected, &mut on_disk));
+    // a file absent from the installer payload is ignored so it cannot loop forever
+    assert!(!engine::plugin_stale(&[("absent.exe", other.join("absent.exe"))], &mut expected, &mut on_disk));
+    // a file that cannot be read is offered for repair
+    fs::create_dir_all(root.join("locked.exe")).unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", root.join("locked.exe"))], &mut expected, &mut on_disk));
+    // an older installer must not offer its payload as an update (#836)
+    assert!(manifest::marker_outdated("v0.8.8", "v0.8.9"));
+    assert!(!manifest::marker_outdated("v0.8.9", "v0.8.9"));
+    let _ = fs::remove_dir_all(&root);
 }

@@ -15,8 +15,8 @@ if ($Package) { $runs = , @($root, @('-p', $Package)) } else {
 foreach ($r in $runs) {
     Push-Location $r[0]
     $sel = $r[1]
-    cargo clippy @sel --all-targets -- -D warnings; $c = $LASTEXITCODE
-    if (-not $c) { cargo test @sel; $c = $LASTEXITCODE }
+    cargo clippy --locked @sel --all-targets -- -D warnings; $c = $LASTEXITCODE
+    if (-not $c) { cargo test --locked @sel; $c = $LASTEXITCODE }
     Pop-Location
     if ($c) { Write-Host "check: FAILED in $($r[0])" -ForegroundColor Red; exit 1 }
 }

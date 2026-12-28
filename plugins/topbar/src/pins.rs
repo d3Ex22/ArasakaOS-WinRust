@@ -3,166 +3,21 @@
 
 use super::*;
 
-/// Taskbar pins the user removed from our bar: Windows still lists them in `FavoritesResolve`, they must not come back.
-pub(super) fn unpinned_file() -> PathBuf {
-    appdata_file(r"topbar-taskband\unpinned.txt")
-}
 
-pub(super) fn key_line(k: &(String, String)) -> String {
-    format!("{}|{}", k.0, k.1)
-}
+mod relaunch;
+pub(crate) use relaunch::{pin_relaunch, relaunch_of};
+mod args;
+pub(crate) use args::proc_args;
+mod load;
+mod store;
+pub(crate) use store::{pin_store_app, store_window_id};
+pub(crate) use load::{key_line, load_pins};
+use load::{unpinned_file, real_dir};
+#[cfg(test)]
+use load::{arrange_pins, order_rank, unique_by_key};
+#[cfg(test)]
+pub(crate) use load::load_pin_files;
 
-/// The bar runs elevated and the folders under %APPDATA% are the user's to change: it deletes there only when no part
-/// of the path below %APPDATA% is a junction or a symlink.
-fn real_dir(dir: &std::path::Path) -> bool {
-    let Some(mut p) = std::env::var_os("APPDATA").map(PathBuf::from) else { return false };
-    let Ok(rest) = dir.strip_prefix(&p) else { return false };
-    rest.components().all(|c| {
-        p.push(c);
-        std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
-    })
-}
-
-/// Windows keeps every taskbar pin, in order, as serialized shortcuts in `Taskband\FavoritesResolve` (also those with no
-/// .lnk in the TaskBar folder: Steam, Chrome app shortcuts, #93). Each one is written out as a .lnk of our own, named by
-/// target and arguments so the name stays the same between runs. Returns (key = target + args, file) in the taskbar's order.
-pub(super) unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
-    let mut n = 0u32;
-    let (key, val) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"), wide("FavoritesResolve"));
-    if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), null_mut(), &mut n) != 0 || n == 0 {
-        return vec![];
-    }
-    let mut blob = vec![0u8; n as usize];
-    if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), blob.as_mut_ptr().cast(), &mut n) != 0 {
-        return vec![];
-    }
-    // every entry starts with the ShellLink header (size 0x4C + the shell link CLSID)
-    const HEAD: [u8; 20] = [0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
-    let starts: Vec<usize> = (0..blob.len().saturating_sub(HEAD.len())).filter(|&i| blob[i..i + HEAD.len()] == HEAD).collect();
-    let dir = appdata_file("topbar-taskband");
-    let _ = std::fs::create_dir_all(&dir);
-    // copies from an earlier run: a pin removed in Windows since must not linger
-    if !real_dir(&dir) {
-        return vec![];
-    }
-    std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).for_each(|e| {
-        let _ = std::fs::remove_file(e.path());
-    });
-    let tmp = dir.join("tmp.lnk");
-    let gone: Vec<String> = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().map(str::to_string).collect();
-    let mut out = vec![];
-    for (k, &a) in starts.iter().enumerate() {
-        let b = starts.get(k + 1).copied().unwrap_or(blob.len());
-        if std::fs::write(&tmp, &blob[a..b]).is_err() {
-            continue;
-        }
-        let key = pin_key(&wide(&tmp.to_string_lossy()));
-        if key.0.is_empty() || gone.contains(&key_line(&key)) {
-            continue;
-        }
-        // most entries point at a .lnk (the pin's own in the TaskBar folder, or one in ImplicitAppShortcuts for a browser
-        // profile): that file is the pin; one whose file is gone (File Explorer replaced by rust-explorer) is no pin at all.
-        // The unpinned list holds the resolved key (unpin() reads it from that same file), so it is checked after resolving.
-        if key.0.ends_with(".lnk") {
-            let real = PathBuf::from(&key.0);
-            // Windows still lists this pin but its file is gone (deleted by hand or a cleaner): bring back our last copy
-            if !real.is_file() {
-                if let Some(bk) = real.file_name().map(|n| appdata_file(r"topbar-taskband\backup").join(n)).filter(|b| b.is_file()) {
-                    let _ = std::fs::copy(bk, &real);
-                }
-            }
-            let rk = pin_key(&wide(&real.to_string_lossy()));
-            if real.is_file() && !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
-                out.push((rk, real));
-            }
-            continue;
-        }
-        // a readable, stable file name: the exe's name (or the app id's) plus a hash of the whole key
-        let base = key.0.strip_prefix("aumid:").unwrap_or_else(|| std::path::Path::new(&key.0).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-        let stem: String = base.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(40).collect();
-        let h = key_line(&key).bytes().fold(5381u32, |h, c| h.wrapping_mul(33) ^ c as u32);
-        let file = dir.join(format!("{stem}-{h:08x}.lnk"));
-        if std::fs::copy(&tmp, &file).is_ok() {
-            out.push((key, file));
-        }
-    }
-    let _ = std::fs::remove_file(tmp);
-    out
-}
-
-/// Pinned apps (the .lnk files Windows keeps for the taskbar) with their icons and target exe.
-pub(super) unsafe fn load_pins() {
-    let Some(appdata) = std::env::var_os("APPDATA") else { return };
-    let replacement = i18n::replacement_file_manager();
-    file_manager::INSTALLED.set(replacement.clone());
-    PINS.with_borrow_mut(|pins| pins.drain(..).for_each(|p| { DestroyIcon(p.icon); }));
-    let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
-    files.sort();
-    // keep a copy of every pin shortcut, for taskband_links() to restore from (copies of pins removed in Windows are harmless: only a pin Windows still lists is restored)
-    let bk = appdata_file(r"topbar-taskband\backup");
-    let _ = std::fs::create_dir_all(&bk);
-    for f in &files {
-        if let Some(n) = f.file_name() {
-            let _ = std::fs::copy(f, bk.join(n));
-        }
-    }
-    files.sort_by_key(|f| std::cmp::Reverse(lnk_uses(f))); // most used first (stable: ties stay alphabetical)
-    // the Windows taskbar's own order (#90) and the pins that have no file in the folder (#93)
-    let fav = taskband_links();
-    let key_of = |f: &PathBuf| pin_key(&wide(&f.to_string_lossy()));
-    let mut keys: Vec<_> = files.iter().map(key_of).collect();
-    for (k, f) in &fav {
-        if !keys.contains(k) {
-            keys.push(k.clone());
-            files.push(f.clone());
-        }
-    }
-    let at: HashMap<PathBuf, usize> = files.iter().cloned().zip(&keys).map(|(f, k)| (f, fav.iter().position(|(fk, _)| fk == k).unwrap_or(usize::MAX))).collect();
-    files.sort_by_key(|f| at[f]); // stable: pins the taskbar does not list keep the most-used order, after the listed ones
-    // an order the user set (Move left / right) wins; pins not in it keep the order above, after the listed ones
-    let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
-    files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
-    let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
-    PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
-    // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
-    let log: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}{} | {} {}\n", if x.icon.is_null() { "NO-ICON " } else { "" }, if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() { "MISSING-TARGET" } else { "ok" }, x.target, x.args)).collect());
-    let _ = std::fs::write(appdata_file(r"topbar-taskband\pins.log"), log);
-    // once: a File Explorer pin for a new install, unless the user's original pin already fills that slot
-    let marker = appdata_file("topbar-explorer-pin.txt");
-    if let Some(rx) = i18n::file_manager().filter(|_| !marker.exists()) {
-        if !suppressed && !PINS.with_borrow(|pins| pins.iter().any(|p| p.file_manager)) {
-            pin_exe(&rx.to_string_lossy(), "");
-        }
-        let _ = std::fs::write(marker, "1");
-    }
-}
-
-pub(super) unsafe fn load_pin_files(files: Vec<PathBuf>, replacement: Option<&std::path::Path>, mut manager_seen: bool) -> Vec<Pin> {
-    let mut pins = Vec::new();
-    for f in files {
-        let lnk = wide(&f.to_string_lossy());
-        let target = lnk_target(&lnk);
-        let args = lnk_args(&lnk);
-        let aumid = lnk_aumid(&lnk).to_lowercase();
-        if let Some(rx) = replacement.filter(|rx| file_manager::is_alias(Some(&lnk), &target, &args, &aumid, rx)) {
-            if !manager_seen {
-                let target = rx.to_string_lossy().into_owned();
-                let icon = lnk_icon(&wide(&target), &target);
-                pins.push(Pin { lnk, target: target.to_lowercase(), args, aumid, icon, file_manager: true });
-                manager_seen = true;
-            }
-        } else {
-            let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
-            let icon = lnk_icon(&lnk, &target);
-            pins.push(Pin { lnk, target, args, aumid, icon, file_manager: false });
-        }
-    }
-    pins
-}
-
-/// The exe the File Explorer pin stands for (lower-case): its icon location, "%windir%\explorer.exe".
 pub(super) fn file_explorer_exe() -> String {
     expand_env(r"%windir%\explorer.exe").to_lowercase()
 }
@@ -173,8 +28,9 @@ pub(super) fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) ->
 }
 
 /// `...\app-1.0.9001\discord.exe` without the version folder: Squirrel apps (Discord, Slack...) move on every update.
+/// Discord's newer updater names that folder `phoenix-<version>` (#1742).
 pub(super) fn unversioned(exe: &str) -> String {
-    exe.split('\\').filter(|p| !p.strip_prefix("app-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))).collect::<Vec<_>>().join(r"\")
+    exe.split('\\').filter(|p| !p.strip_prefix("app-").or_else(|| p.strip_prefix("phoenix-")).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))).collect::<Vec<_>>().join(r"\")
 }
 
 /// A window of `exe` (with AppUserModelID `id`) belongs to a pin of another exe (#198): the same AppUserModelID, a pin of
@@ -196,18 +52,30 @@ pub(super) fn pin_dir() -> PathBuf {
 }
 
 pub(super) fn set_manager_unpinned(unpin: bool) -> bool {
-    let file = unpinned_file();
-    let Ok(text) = winrust_common::arasaka::read_for_change(&file) else { return false };
+    list_manager(&unpinned_file(), unpin)
+}
+
+/// Puts the file manager on the unpinned list or takes it off. False when nothing was written: it is so already, or the
+/// list cannot be read (writing it would forget every other unpinned app).
+fn list_manager(file: &std::path::Path, unpin: bool) -> bool {
+    let Ok(text) = winrust_common::style::read_or_missing(file) else { return false };
     if text.lines().any(|l| l == file_manager::UNPINNED) == unpin {
         return false;
     }
     let mut text: String = text.lines().filter(|l| *l != file_manager::UNPINNED).map(|l| format!("{l}\n")).collect();
     if unpin { text.push_str(file_manager::UNPINNED); text.push('\n'); }
-    std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok() && winrust_common::arasaka::write_whole(&file, &text).is_ok()
+    file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && winrust_common::arasaka::write_whole(file, &text).is_ok()
+}
+
+/// Adds an app to the unpinned list, unless the list cannot be read: writing it would forget every other unpinned app.
+fn list_unpinned(file: &std::path::Path, key: &(String, String)) {
+    let Ok(mut t) = winrust_common::style::read_or_missing(file) else { return };
+    t.push_str(&key_line(key));
+    t.push('\n');
+    let _ = winrust_common::arasaka::write_whole(file, &t);
 }
 
 pub(super) unsafe fn unpin(i: usize) {
-    let Ok(mut t) = winrust_common::arasaka::read_for_change(&unpinned_file()) else { return };
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
     if p.file_manager {
         // Leave the original shortcuts usable in Windows and if replacement is disabled.
@@ -219,10 +87,8 @@ pub(super) unsafe fn unpin(i: usize) {
     // remembered, or the next start would bring it back from the Windows taskbar's list
     let key = pin_key(&p.lnk);
     if !key.0.is_empty() {
-        t.push_str(&key_line(&key));
-        t.push('\n');
         let _ = std::fs::create_dir_all(appdata_file("topbar-taskband"));
-        let _ = winrust_common::arasaka::write_whole(&unpinned_file(), &t);
+        list_unpinned(&unpinned_file(), &key);
     }
     let lnk = PathBuf::from(String::from_utf16_lossy(&p.lnk[..n]));
     if lnk.parent().is_some_and(real_dir) {
@@ -243,19 +109,24 @@ pub(super) unsafe fn lnk_args(lnk: &[u16]) -> String {
     .unwrap_or_default()
 }
 
-/// What a running process was started with, minus the exe (e.g. `--profile-directory="Profile 2"`).
-pub(super) fn proc_args(pid: u32) -> String {
-    if pid == 0 {
-        return String::new();
+/// The pin of a shortcut just put in the pin folder, with the app id it carries, as `load_pin_files` reads it at the next start.
+unsafe fn new_pin(lnk: Vec<u16>, exe: &str, args: String, file_manager: bool) -> Pin {
+    let aumid = lnk_aumid(&lnk).to_lowercase();
+    let icon = lnk_icon(&lnk, exe);
+    Pin { lnk, target: exe.to_string(), args, aumid, icon, file_manager }
+}
+
+/// A free name: two pins of one exe with different arguments (two browser profiles) must not overwrite each other.
+fn free_pin_file(name: &str) -> Option<PathBuf> {
+    (1..).map(|n| pin_dir().join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") })).find(|p| !p.exists())
+}
+
+/// Pinned again: no longer on the unpinned list.
+fn forget_unpinned(key: &(String, String)) {
+    let line = key_line(key);
+    if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
+        let _ = winrust_common::arasaka::write_whole(&unpinned_file(), &t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
     }
-    // the PEB first (microseconds); WMI only for a process that cannot be opened for reading
-    let cl = winrust_common::proc::cmdline(pid).or_else(|| wmi::string(r"root\cimv2", &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}"), "CommandLine"));
-    let cl = cl.map(|c| c.trim().to_string()).unwrap_or_default();
-    let rest = match cl.strip_prefix('"') {
-        Some(r) => r.split_once('"').map_or("", |x| x.1),
-        None => cl.split_once(' ').map_or("", |x| x.1),
-    };
-    rest.trim().to_string()
 }
 
 /// Pins an app: a shortcut to its exe (with `args`) in the folder where Windows keeps taskbar pins.
@@ -284,8 +155,7 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
     let stem = std::path::Path::new(if is_lnk { path } else { exe }).file_stem().unwrap_or_default().to_string_lossy().to_string();
     let name: String = stem.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c }).collect();
     let _ = std::fs::create_dir_all(pin_dir());
-    // a free name: two pins of one exe with different arguments (two browser profiles) must not overwrite each other
-    let Some(file) = (1..).map(|n| pin_dir().join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") })).find(|p| !p.exists()) else { return };
+    let Some(file) = free_pin_file(&name) else { return };
     let lnk = wide(&file.to_string_lossy());
     let ok = if is_lnk && std::fs::copy(path, &file).is_ok() {
         Some(())
@@ -300,13 +170,9 @@ pub(super) unsafe fn pin_exe(path: &str, args: &str) {
         })()
     };
     if ok.is_some() {
-        // pinned again: no longer on the unpinned list
-        let line = key_line(&(exe.to_string(), args.to_lowercase()));
-        if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
-            let _ = winrust_common::arasaka::write_whole(&unpinned_file(), &t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
-        }
-        let icon = lnk_icon(&lnk, exe);
-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
+        forget_unpinned(&(exe.to_string(), args.to_lowercase()));
+        let pin = new_pin(lnk, exe, args, manager.is_some());
+        PINS.with_borrow_mut(|p| p.push(pin));
     }
 }
 
@@ -361,9 +227,9 @@ pub(super) unsafe fn drop_files(hwnd: HWND, h: i32, files: Vec<String>) {
             fly::toggle(fly::Kind::Start);
         }
         fly::note(&match added.len() {
-            0 => t!("Already in Start", "Already in Start", tw: "已釘選到「開始」").to_string(),
-            1 => tf!("Added to Start: {}", "Added to Start: {}", tw: "已將「{}」釘選到「開始」", name(added[0])),
-            n => tf!("Added {n} items to Start", "Added {n} items to Start", tw: "已將 {n} 個項目釘選到「開始」"),
+            0 => t!("Уже в «Пуске»", "Already in Start", ar: "موجود في قائمة ابدأ بالفعل", zh: "已在开始菜单中", es: "Ya está en Inicio", tw: "已釘選到「開始」", uk: "Уже в Пуску", fr: "Déjà dans Démarrer", de: "Bereits in Start", tr: "Zaten Başlat'ta").to_string(),
+            1 => tf!("Добавлено в «Пуск»: {}", "Added to Start: {}", ar: "أُضيف إلى قائمة ابدأ: {}", zh: "已添加到开始菜单：{}", es: "Agregado a Inicio: {}", tw: "已將「{}」釘選到「開始」", uk: "Додано до Пуску: {}", fr: "Ajouté à Démarrer : {}", de: "Zu Start hinzugefügt: {}", tr: "Başlat'a eklendi: {}", name(added[0])),
+            n => tf!("Добавлено в «Пуск» элементов: {n}", "Added {n} items to Start", ar: "أُضيفت {n} عناصر إلى قائمة ابدأ", zh: "已将 {n} 项添加到开始菜单", es: "Se agregaron {n} elementos a Inicio", tw: "已將 {n} 個項目釘選到「開始」", uk: "Додано елементів до Пуску: {n}", fr: "{n} éléments ajoutés à Démarrer", de: "{n} Elemente zu Start hinzugefügt", tr: "Başlat'a {n} öğe eklendi"),
         });
     } else if let Some((exe, args, manager)) = button_app(h) {
         // the app that starts from here must be allowed to come to the front, the bar never holds the foreground
@@ -380,4 +246,108 @@ pub(super) unsafe fn drop_files(hwnd: HWND, h: i32, files: Vec<String>) {
         refresh_buttons();
     }
     InvalidateRect(hwnd, null(), 0);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_shortcut_keeps_its_app_id() {
+        use windows::{core::GUID, Win32::{Foundation::PROPERTYKEY, System::Com::StructuredStorage::PROPVARIANT, UI::Shell::PropertiesSystem::IPropertyStore}};
+        let dir = std::env::temp_dir().join(format!("winrust-pin-id-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+            for (name, id) in [("profile.lnk", "Browser.Profile1"), ("plain.lnk", "")] {
+                let lnk = wide(&dir.join(name).to_string_lossy());
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                sl.SetPath(PCWSTR(wide(&exe).as_ptr())).unwrap();
+                if !id.is_empty() {
+                    let ps: IPropertyStore = sl.cast().unwrap();
+                    let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 }; // PKEY_AppUserModel_ID
+                    ps.SetValue(&key, &PROPVARIANT::from(id)).unwrap();
+                    ps.Commit().unwrap();
+                }
+                sl.cast::<IPersistFile>().unwrap().Save(PCWSTR(lnk.as_ptr()), true).unwrap();
+                let pin = new_pin(lnk, &exe, String::new(), false);
+                DestroyIcon(pin.icon);
+                assert_eq!(pin.aumid, id.to_lowercase(), "{name}");
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unpinned_list_that_cannot_be_read_is_not_replaced() {
+        let f = std::env::temp_dir().join(format!("winrust-unpinned-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let app = (r"c:\apps\a.exe".to_string(), String::new());
+        list_unpinned(&f, &app);
+        assert!(list_manager(&f, true), "a missing list is made, a readable one is added to");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{}\n{}\n", key_line(&app), file_manager::UNPINNED));
+
+        let other = b"\xff\xfec\0:\0"; // UTF-16
+        std::fs::write(&f, other).unwrap();
+        list_unpinned(&f, &app);
+        assert!(!list_manager(&f, true) && !list_manager(&f, false));
+        assert_eq!(std::fs::read(&f).unwrap(), other);
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_shortcut_keeps_its_place() {
+        let order = vec![r"c:\apps\chrome.exe|".to_string(), "opencode.lnk".to_string()];
+        // the key matches even when the .lnk is now called "Chrome (2).lnk"
+        assert_eq!(order_rank(&order, &(r"c:\apps\chrome.exe".into(), String::new()), "Chrome (2).lnk"), 0);
+        // the old file-name format still works
+        assert_eq!(order_rank(&order, &(r"c:\apps\oc.exe".into(), String::new()), "OpenCode.lnk"), 1);
+        assert_eq!(order_rank(&["яндекс.lnk".to_string()], &Default::default(), "Яндекс.lnk"), 0);
+        // unlisted pins go after the listed ones
+        assert_eq!(order_rank(&order, &(r"c:\apps\x.exe".into(), String::new()), "x.lnk"), usize::MAX);
+    }
+
+    #[test]
+    fn a_second_shortcut_for_one_app_is_dropped() {
+        // this machine's TaskBar folder had discord.lnk and discord (2).lnk for one exe; pins.log listed it twice
+        let mut files = vec![PathBuf::from(r"C:\p\discord.lnk"), PathBuf::from(r"C:\p\discord (2).lnk"), PathBuf::from(r"C:\p\chrome.lnk")];
+        unique_by_key(&mut files, |f| {
+            let n = f.file_name().unwrap().to_string_lossy();
+            (n.trim_end_matches(" (2).lnk").trim_end_matches(".lnk").to_string(), String::new())
+        });
+        assert_eq!(files, [PathBuf::from(r"C:\p\discord.lnk"), PathBuf::from(r"C:\p\chrome.lnk")], "the first (most used) one stays");
+    }
+
+    #[test]
+    fn each_shortcut_is_read_once_while_the_pins_are_ordered() {
+        let calls = std::cell::Cell::new(0);
+        let key_of = |f: &PathBuf| {
+            calls.set(calls.get() + 1);
+            let n = f.file_stem().unwrap().to_string_lossy().trim_end_matches(" (2)").to_string();
+            (if n.starts_with("nokey") { String::new() } else { format!(r"c:\apps\{n}.exe") }, String::new())
+        };
+        let mut files: Vec<PathBuf> = (0..40).map(|i| PathBuf::from(format!(r"C:\p\app{i}.lnk"))).collect();
+        files.insert(3, PathBuf::from(r"C:\p\app1 (2).lnk"));
+        files.extend([PathBuf::from(r"C:\p\nokey1.lnk"), PathBuf::from(r"C:\p\nokey2.lnk")]);
+        let fav: Vec<_> = [7, 2, 50].iter().map(|i| ((format!(r"c:\apps\app{i}.exe"), String::new()), PathBuf::from(format!(r"C:\t\app{i}.lnk")))).collect();
+        let order = vec![r"c:\apps\app9.exe|".to_string(), "nokey2.lnk".to_string(), r"c:\apps\app50.exe|".to_string()];
+        let out = arrange_pins(files, key_of, &fav, &order);
+        // 43 files in the folder and the one listed pin without a file: one read each, none during the sorts
+        assert_eq!(calls.get(), 44);
+        let names: Vec<String> = out.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names[..6], ["app9.lnk", "nokey2.lnk", "app50.lnk", "app7.lnk", "app2.lnk", "app0.lnk"]);
+        assert_eq!(out.len(), 43, "the second app1 shortcut is dropped, both pins without a key stay");
+        assert_eq!(out[42], PathBuf::from(r"C:\p\nokey1.lnk"));
+        assert_eq!(out[41], PathBuf::from(r"C:\p\app39.lnk"));
+    }
+
+    #[test]
+    fn pins_without_a_key_are_all_kept() {
+        let mut files = vec![1, 2];
+        unique_by_key(&mut files, |_| (String::new(), String::new()));
+        assert_eq!(files, [1, 2]);
+    }
 }

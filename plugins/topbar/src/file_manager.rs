@@ -7,12 +7,15 @@ pub(super) const NAME: &str = "Rust Explorer";
 pub(super) const UNPINNED: &str = "winrust:file-manager|";
 const EXPLORER_AUMID: &str = "microsoft.windows.explorer";
 
-thread_local! {
-    pub(super) static INSTALLED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
+// Process-wide: the low-level keyboard hook runs on its own thread and decides there whether default Win+E is ours (#1084).
+static INSTALLED: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 pub(super) fn replacement() -> Option<PathBuf> {
-    INSTALLED.with_borrow(Clone::clone)
+    INSTALLED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(super) fn set_replacement(exe: Option<PathBuf>) {
+    *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = exe;
 }
 
 fn default_rust_link(exe: &str, installed: &std::path::Path) -> bool {
@@ -31,6 +34,29 @@ pub(super) unsafe fn is_alias(link: Option<&[u16]>, exe: &str, args: &str, id: &
     args.trim().is_empty() && (default_rust_link(exe, installed)
         || (id.eq_ignore_ascii_case(EXPLORER_AUMID) && (exe.is_empty() || windows_explorer(exe)))
         || (windows_explorer(exe) && link.is_none_or(|lnk| link_path(lnk).is_some_and(|p| windows_explorer(&p)))))
+}
+
+/// Whether a shortcut has settings of its own a direct launch of the target would lose: a "Start in" folder, "Run as
+/// administrator", or a minimized / maximized window. Such shortcuts keep going through the shell; so does one that
+/// cannot be read.
+pub(super) unsafe fn lnk_needs_shell(lnk: &[u16]) -> bool {
+    use windows::Win32::UI::Shell::{IShellLinkDataList, SLDF_RUNAS_USER};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let link: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+        Ok(l) => l,
+        Err(_) => return true,
+    };
+    if link.cast::<IPersistFile>().and_then(|f| f.Load(PCWSTR(lnk.as_ptr()), STGM(0))).is_err() {
+        return true;
+    }
+    let mut dir = [0u16; 520];
+    if link.GetWorkingDirectory(&mut dir).is_ok() && dir[0] != 0 {
+        return true;
+    }
+    if let Ok(show) = link.GetShowCmd() && show.0 != 0 && show != SW_SHOWNORMAL {
+        return true;
+    }
+    link.cast::<IShellLinkDataList>().is_ok_and(|list| list.GetFlags().is_ok_and(|f| f & SLDF_RUNAS_USER.0 as u32 != 0))
 }
 
 pub(super) unsafe fn link_path(lnk: &[u16]) -> Option<String> {
@@ -80,6 +106,60 @@ mod tests {
         sl.SetArguments(PCWSTR(wide(args).as_ptr())).unwrap();
         sl.cast::<IPersistFile>().unwrap().Save(PCWSTR(wide(&file.to_string_lossy()).as_ptr()), true).unwrap();
         file
+    }
+
+    #[test]
+    fn shortcuts_with_their_own_settings_keep_the_shell_path() {
+        let dir = std::env::temp_dir().join(format!("winrust-lnk-settings-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = r"C:\Windows\System32\notepad.exe";
+        let save = |sl: &IShellLinkW, name: &str| {
+            let file = dir.join(name);
+            unsafe { sl.cast::<IPersistFile>().unwrap().Save(PCWSTR(wide(&file.to_string_lossy()).as_ptr()), true).unwrap() };
+            file
+        };
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let plain = shortcut(&dir, "Plain.lnk", target, "--x");
+            assert!(!lnk_needs_shell(&wide(&plain.to_string_lossy())), "a plain shortcut can start its target directly");
+            let start_in = save(&{
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                sl.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+                sl.SetWorkingDirectory(PCWSTR(wide(r"C:\Temp").as_ptr())).unwrap();
+                sl
+            }, "StartIn.lnk");
+            assert!(lnk_needs_shell(&wide(&start_in.to_string_lossy())), "Start in is the shell's to apply");
+            let max = save(&{
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                sl.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+                sl.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED).unwrap();
+                sl
+            }, "Max.lnk");
+            assert!(lnk_needs_shell(&wide(&max.to_string_lossy())), "Run maximized is the shell's to apply");
+            let admin = save(&{
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                sl.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+                let list: windows::Win32::UI::Shell::IShellLinkDataList = sl.cast().unwrap();
+                let flags = list.GetFlags().unwrap();
+                list.SetFlags(flags | windows::Win32::UI::Shell::SLDF_RUNAS_USER.0 as u32).unwrap();
+                sl
+            }, "Admin.lnk");
+            assert!(lnk_needs_shell(&wide(&admin.to_string_lossy())), "Run as administrator is the shell's to apply");
+            windows::Win32::System::Com::CoUninitialize();
+            for f in [plain, start_in, max, admin] { std::fs::remove_file(f).unwrap(); }
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_is_visible_from_the_hook_thread() {
+        // kb_hook (WH_KEYBOARD_LL) runs on its own thread: what load_pins sets on the UI thread must be process-wide
+        let prev = replacement();
+        let exe = Some(PathBuf::from(r"C:\Program Files\rust-explorer\rust-explorer.exe"));
+        set_replacement(exe.clone());
+        let seen = std::thread::spawn(replacement).join().unwrap();
+        set_replacement(prev);
+        assert_eq!(seen, exe);
     }
 
     #[test]

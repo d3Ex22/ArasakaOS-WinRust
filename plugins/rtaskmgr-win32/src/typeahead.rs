@@ -20,6 +20,19 @@ pub fn key_char(vk: u32, shift: bool) -> Option<char> {
     }
 }
 
+/// The character any other key types in the current layout (`.`, `-`, `_`, the numeric keypad): names have them too.
+pub fn layout_char(vk: u32) -> Option<char> {
+    use winapi::um::winuser::{GetKeyboardState, MapVirtualKeyW, ToUnicode, MAPVK_VK_TO_VSC};
+    let (mut keys, mut out) = ([0u8; 256], [0u16; 4]);
+    // 4: a dead key waiting for its letter keeps waiting
+    let n = unsafe {
+        GetKeyboardState(keys.as_mut_ptr());
+        ToUnicode(vk, MapVirtualKeyW(vk, MAPVK_VK_TO_VSC), keys.as_ptr(), out.as_mut_ptr(), out.len() as i32, 4)
+    };
+    if n != 1 { return None; }
+    char::from_u32(out[0] as u32).filter(|c| !c.is_control())
+}
+
 /// The search text after `ch` is typed over `cur`, or None when the key changes nothing.
 ///
 /// Printable characters are appended (so "chr" narrows to chr...), Backspace removes the last

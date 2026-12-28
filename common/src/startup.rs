@@ -1,7 +1,10 @@
 //! Windows Run keys, Startup folders, and Task Manager's StartupApproved flag codec.
 use std::{collections::HashSet, path::PathBuf};
 
+pub mod apps;
+
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 pub const RUN32_KEY: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
 pub const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
@@ -41,12 +44,12 @@ impl Scope {
     }
 
     pub fn folder_path(self) -> Option<PathBuf> {
-        let var = match self {
-            Self::HkcuStartupFolder => "APPDATA",
-            Self::HklmStartupFolder => "ProgramData",
+        let base = match self {
+            Self::HkcuStartupFolder => std::env::var_os("APPDATA").map(PathBuf::from)?,
+            Self::HklmStartupFolder => PathBuf::from(crate::launch::program_data_dir()),
             _ => return None,
         };
-        std::env::var_os(var).map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
+        Some(base.join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
     }
 }
 

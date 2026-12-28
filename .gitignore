@@ -3,7 +3,8 @@ target/
 /ripgrep
 /payload/*.exe
 *.log
-.claude/
+**/.claude/*
+!/.claude/settings.json
 CLAUDE.md
 .agent-notes/
 # downloaded from the Settings, never shipped in the repo

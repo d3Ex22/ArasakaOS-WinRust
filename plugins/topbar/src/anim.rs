@@ -7,9 +7,38 @@ use super::*;
 // The wall-clock slide keeps these per style: same curve, the durations the two styles always had.
 const DOCK_SHOW_MS: f32 = 200.0;
 const DOCK_HIDE_MS: f32 = 150.0;
+const DOCK_FAST_SHOW_MS: f32 = 80.0;
+const DOCK_FAST_HIDE_MS: f32 = 60.0;
 const BAR_SHOW_MS: f32 = 380.0;
 const BAR_HIDE_MS: f32 = 240.0;
+const BAR_FAST_SHOW_MS: f32 = 140.0;
+const BAR_FAST_HIDE_MS: f32 = 100.0;
 const BAR_TIMER_MS: u32 = 4;
+
+/// Auto-hide slide animation speed (`Opt::HideSlide`, `topbar-hide-slide.txt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum SlideSpeed { Normal = 0, Fast = 1, Off = 2 }
+
+impl SlideSpeed {
+    pub(crate) fn from_opt(v: u32) -> Self {
+        match v { 1 => Self::Fast, 2 => Self::Off, _ => Self::Normal }
+    }
+}
+
+pub(crate) fn slide_speed() -> SlideSpeed {
+    SlideSpeed::from_opt(opt(Opt::HideSlide))
+}
+
+pub(crate) fn slide_durations_for(animations_on: bool, speed: SlideSpeed, dock: bool) -> (f32, f32) {
+    if !animations_on || speed == SlideSpeed::Off { return (1.0, 1.0); }
+    match (speed, dock) {
+        (SlideSpeed::Fast, true) => (DOCK_FAST_SHOW_MS, DOCK_FAST_HIDE_MS),
+        (SlideSpeed::Fast, false) => (BAR_FAST_SHOW_MS, BAR_FAST_HIDE_MS),
+        (_, true) => (DOCK_SHOW_MS, DOCK_HIDE_MS),
+        (_, false) => (BAR_SHOW_MS, BAR_HIDE_MS),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct BarSlide {
@@ -85,7 +114,10 @@ pub(super) unsafe fn hv(key: i32, on: bool) -> f32 {
 pub(super) unsafe fn glow(dc: HDC, key: i32, on: bool, r: RECT, from: u32, to: u32, rad: i32) {
     // The notification area is a single selection. Never retain a trail across cells.
     let tray = (TAPP..TAPP + 100).contains(&key);
-    let t = if tray { on as u8 as f32 } else { hv(key, on) };
+    let to = if tray || matches!(key, LANG | CLOCK | BELL) { crate::tray::hover::color() } else { to };
+    // a menu lights the row under the pointer at once, as Windows' menus do: a fade left a trail that looked like lag
+    let menu = key >= 1_000_000 && fly::is_open(fly::Kind::Menu);
+    let t = if tray || menu { on as u8 as f32 } else { hv(key, on) };
     let p = if tray && !on { 0.0 } else { press_t(key) };
     if t > 0.01 || p > 0.0 {
         fill(dc, r, mix(mix(from, to, t), pal().accent, 0.5 * p), rad);
@@ -143,39 +175,10 @@ pub(crate) fn smooth(a: f32, b: f32, x: f32) -> f32 {
 
 thread_local! {
     static SLID_ONCE: Cell<bool> = const { Cell::new(false) }; // the dock has slid in before (it has a frame to show)
-    pub(super) static EDGE: Cell<(bool, u64)> = const { Cell::new((false, 0)) }; // (the dock hides where it is now, after this many ms): for edge_watch
-}
-
-/// The pointer at the screen's edge brings a hidden dock back, and a pointer gone from it sends it away: looked at
-/// 50 times a second while either can happen. fs_update's own look, four times a second, made the dock answer up to a
-/// quarter of a second late. It only reads the pointer; what lies under the dock is fs_update's to find out.
-pub(super) unsafe fn edge_watch(hwnd: HWND) {
-    let (hides, delay) = EDGE.get();
-    if !hides || FULLSCREEN.load(Relaxed) {
-        KillTimer(hwnd, 44);
-        EDGE.set((false, delay)); // fs_update starts it again
-        return;
-    }
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    let (ml, mt, mr, mb) = (crate::barmon::left(), crate::barmon::top(), crate::barmon::left() + crate::barmon::width(), crate::barmon::top() + crate::barmon::height());
-    let now = now_ms();
-    let on_main = pt.x >= ml && pt.x < mr && pt.y >= mt && pt.y < mb;
-    // hidden: the last rows of the screen; shown: anywhere over the dock's strip
-    let over = (on_main && (pt.y >= mb - sc(2).max(1) || (pt.y >= mb - bar_h() - dock_gap() && BAR_P.get() > 0.0))) || shelf::under(pt);
-    if over || fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE {
-        DESK_T.set(now); // (previews close by themselves once the pointer has left them)
-    }
-    let desk = now.saturating_sub(DESK_T.get()) >= delay;
-    if DESK_HIDE.swap(desk, Relaxed) != desk {
-        bar_anim(hwnd);
-        bar_step(hwnd); // the first step now, not a timer tick later
-    }
 }
 
 fn slide_durations() -> (f32, f32) {
-    if !winrust_common::motion::enabled() { return (1.0, 1.0); } // Windows' animation effects off: there at once
-    if mac_dock() { (DOCK_SHOW_MS, DOCK_HIDE_MS) } else { (BAR_SHOW_MS, BAR_HIDE_MS) }
+    slide_durations_for(winrust_common::motion::enabled(), slide_speed(), mac_dock())
 }
 
 pub(super) fn bar_target() -> f32 {
@@ -252,7 +255,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
     BAR_P.set(p);
     if mac_dock() {
         // lying down or standing up, as far as it has come (before anything is painted: the first frame leans too)
-        liquid::tilt(hwnd, if leans() && winrust_common::motion::enabled() { lie(p) } else { 0.0 });
+        liquid::tilt(hwnd, if leans() && winrust_common::motion::enabled() && slide_speed() != SlideSpeed::Off { lie(p) } else { 0.0 });
     }
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
@@ -266,10 +269,12 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
         slide.last_pos = Some((px, py));
     }
-    if shown && mac_dock() && !SLID_ONCE.replace(true) {
-        // the first time it has no frame to slide in with: drawn before it moves
+    if shown && mac_dock() {
+        // It comes back over something else than it left: the glass looks at what is behind it now, while the dock can
+        // hardly be seen. Looked at once it stood, the glass went over to its new look for a second: a shimmer.
         liquid::refresh(hwnd);
-        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+        // the first time it has no frame to slide in with: drawn before it moves
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | if SLID_ONCE.replace(true) { 0 } else { RDW_UPDATENOW });
     }
     shelf::update(); // the notch comes as the dock goes
     if mac_dock() && (shown || p == target) {
@@ -277,11 +282,6 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
     }
     if p == target {
         finish_bar_slide(hwnd);
-        if p == 1.0 && mac_dock() {
-            // It came back over something else than it left: the glass looks at what is behind it again. Only now:
-            // looking and bending take 50 ms, which the slide used to wait for before its first step.
-            liquid::refresh(hwnd);
-        }
         InvalidateRect(hwnd, null(), 0); // a bar first painted off screen got no WM_PAINT: per-pixel it would stay blank
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
@@ -289,6 +289,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         }
     } else {
         BAR_SLIDE.set(Some(slide));
+        winrust_common::frames::next(hwnd, 5);
     }
 }
 
@@ -324,5 +325,39 @@ mod tests {
         let b = unsafe { now_ms() };
         assert!(a >= CLOCK_BASE_MS);
         assert!(b >= a);
+    }
+
+    #[test]
+    fn slide_speed_parses_known_values_and_normalizes_unknown_to_normal() {
+        use SlideSpeed::*;
+        assert_eq!(SlideSpeed::from_opt(0), Normal);
+        assert_eq!(SlideSpeed::from_opt(1), Fast);
+        assert_eq!(SlideSpeed::from_opt(2), Off);
+        assert_eq!(SlideSpeed::from_opt(3), Normal);
+        assert_eq!(SlideSpeed::from_opt(u32::MAX), Normal);
+        assert_eq!([Normal as u32, Fast as u32, Off as u32], [0, 1, 2]);
+        assert_eq!(OPTS[Opt::HideSlide as usize].1, "topbar-hide-slide.txt");
+    }
+
+    #[test]
+    fn slide_durations_for_respects_motion_speed_and_dock() {
+        use SlideSpeed::*;
+        // Normal preserves the exact existing durations for both standard bar and dock.
+        assert_eq!(slide_durations_for(true, Normal, false), (BAR_SHOW_MS, BAR_HIDE_MS));
+        assert_eq!(slide_durations_for(true, Normal, true), (DOCK_SHOW_MS, DOCK_HIDE_MS));
+        // Fast is strictly faster than Normal for both standard bar and dock, and stays animated (> 1 ms).
+        let (bf_in, bf_out) = slide_durations_for(true, Fast, false);
+        assert!(bf_in > 1.0 && bf_in < BAR_SHOW_MS && bf_out > 1.0 && bf_out < BAR_HIDE_MS);
+        let (df_in, df_out) = slide_durations_for(true, Fast, true);
+        assert!(df_in > 1.0 && df_in < DOCK_SHOW_MS && df_out > 1.0 && df_out < DOCK_HIDE_MS);
+        // Off reuses the instant (1, 1) path for both standard bar and dock.
+        assert_eq!(slide_durations_for(true, Off, false), (1.0, 1.0));
+        assert_eq!(slide_durations_for(true, Off, true), (1.0, 1.0));
+        // Global Windows animations off always produces (1, 1) regardless of slide speed.
+        for speed in [Normal, Fast, Off] {
+            for dock in [false, true] {
+                assert_eq!(slide_durations_for(false, speed, dock), (1.0, 1.0));
+            }
+        }
     }
 }

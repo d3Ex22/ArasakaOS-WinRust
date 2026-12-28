@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/HuhDept/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/HuhDept/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
   <a href="https://github.com/HuhDept/WinRust/releases"><img src="https://img.shields.io/github/downloads/HuhDept/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://trendshift.io/repositories/364300?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-364300"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust" alt="WinRust | Trendshift" width="127" height="28"></picture></a>
   <a href="https://github.com/HuhDept/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/HuhDept/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
@@ -24,12 +25,13 @@
   <a href="#インストールされるもの">インストール内容</a> ·
   <a href="#ベンチマーク">ベンチマーク</a> ·
   <a href="#コミュニティ">コミュニティ</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+  <a href="https://discord.gg/5H4r7kBsxP">Discord</a> ·
+  <a href="CODE_SIGNING.md">Code signing policy</a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <b>日本語</b> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.zh.md">简体中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.uk.md">Українська</a> · <b>日本語</b> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.zh.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文（台灣）</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.tr.md">Türkçe</a></p>
 
-<p align="center"><img src="docs/screenshots/taskbar.webp" alt="ノーマル スタイルの WinRust デスクトップ: 上部の暗いバーにアプリ アイコン、CPU とメモリのウィジェット、すっきりした Windows 11 の壁紙" width="100%"></p>
+<p align="center"><img src="docs/screenshots/taskbar.webp" alt="ノーマル スタイルの WinRust デスクトップ。青とオレンジの壁紙の上に Rust Explorer と設定、下部のバーにアプリ アイコンと CPU、メモリを表示" width="100%"></p>
 
 > [!WARNING]
 > **最初にお読みください。** WinRust は Windows 検索を無効にし、タスクバーを隠し、シェルとしてのエクスプローラーを無効にすることもできます。exe にはコード署名がないため、SmartScreen が警告を表示します。インストーラーは先に復元ポイントの作成を試みます (システムの保護が有効な場合のみ、24 時間に 1 回まで)。まず予備のマシンか VM で試してください。
@@ -57,7 +59,7 @@
 
 ## 特徴
 
-<p align="center"><b>185×</b> 高速検索 · <b>46 MB</b> シェル · <b>9</b> スタイル · <b>12</b> 言語</p>
+<p align="center"><b>185×</b> 高速検索 · <b>46 MB</b> シェル · <b>13</b> スタイル · <b>14</b> 言語</p>
 
 <table>
 <tr>
@@ -67,32 +69,31 @@
 </tr>
 <tr>
 <td width="33%" valign="top"><b>元に戻せる</b><br>変更前に値を保存し、アンインストール時に復元。ボタン 1 つですべて削除できます。</td>
-<td width="33%" valign="top"><b>自分好みに</b><br>9 つのスタイルと保存した外観（Liquid Glass の Oxid ドック (BETA) を含む）、自由な色、バーの位置、12 言語。</td>
+<td width="33%" valign="top"><b>自分好みに</b><br>13 のスタイルと保存した外観（Liquid Glass の Oxid ドック (BETA) を含む）、自由な色、バーの位置、14 言語。</td>
 <td width="33%" valign="top"><b>コミュニティ</b><br><a href="https://discord.gg/5H4r7kBsxP">Discord</a> で英語とロシア語で質問やアイデア、設定を共有できます。</td>
 </tr>
 </table>
 
 ## スクリーンショット
 
-<p align="center"><img src="docs/screenshots/explorer.webp" alt="ノーマル スタイルの Rust Explorer。タブ、クイック アクセス、ドライブ、WinRustDemo フォルダーを表示" width="100%"></p>
-<p align="center"><sub><b>Rust Explorer</b> · タブ、クイック アクセス、整理されたプロジェクト フォルダー — ノーマル スタイル</sub></p>
-
-<p align="center"><img src="docs/screenshots/task-manager.webp" alt="ノーマル スタイルの WinRust タスク マネージャーのパフォーマンス ページ。CPU グラフ、メモリ、ディスク、Ethernet、GPU を表示" width="100%"></p>
-<p align="center"><sub><b>タスク マネージャー</b> · CPU、メモリ、ディスク、Ethernet、GPU を表示するパフォーマンス ページ — ノーマル スタイル</sub></p>
-
-<p align="center"><img src="docs/screenshots/settings.webp" alt="ノーマル スタイルの WinRust 設定ホーム。ディスプレイ、サウンド、電源とストレージ、ネットワークなどのカラフルなカード" width="100%"></p>
-<p align="center"><sub><b>設定</b> · ディスプレイ、サウンド、電源、ネットワークなどをまとめて — ノーマル スタイル</sub></p>
-
-<p align="center"><img src="docs/screenshots/notepad.webp" alt="ノーマル スタイルの WinRust メモ帳。デモ用のメモとタブ バーを表示" width="100%"></p>
-<p align="center"><sub><b>メモ帳</b> · WinRust のテーマに沿ったタブ付きエディター — ノーマル スタイル</sub></p>
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/screenshots/explorer.webp" alt="ノーマル スタイルの Rust Explorer。タブ、クイック アクセス、ドライブ、WinRustDemo フォルダーを表示"><br><sub><b>Rust Explorer</b> · タブ、クイック アクセス、整理されたプロジェクト フォルダー</sub></td>
+<td width="50%" valign="top"><img src="docs/screenshots/task-manager.webp" alt="ノーマル スタイルの WinRust タスク マネージャーのパフォーマンス ページ。CPU グラフ、メモリ、ディスク、Ethernet、GPU を表示"><br><sub><b>タスク マネージャー</b> · CPU、メモリ、ディスク、Ethernet、GPU を表示するパフォーマンス ページ</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/screenshots/settings.webp" alt="サイドバーとディスプレイ・システム概要カードを備えた WinRust 設定画面"><br><sub><b>設定</b> · サイドバーとディスプレイ・システム概要</sub></td>
+<td width="50%" valign="top"><img src="docs/screenshots/personalization.webp" alt="全 13 スタイルのプレビューが並ぶ WinRust 設定の個人用設定ページ"><br><sub><b>個人用設定</b> · 13 のスタイル、好きな色、言語</sub></td>
+</tr>
+</table>
 
 ## インストール
 
 1. [最新リリース](https://github.com/HuhDept/WinRust/releases/latest)から `WinRust.exe` をダウンロードします (Windows 10/11、x64)。
 2. 管理者として実行します。
-3. **推奨** を選んで **インストール** を押します: ディスク分析、フォト ビューアー、設定が入り、Windows のものは何も置き換えず削除もしません。それ以外は **自分で選ぶ** で選びます。一覧は **シェル** (タスクバーとエクスプローラーの置き換え)、**Windows プログラムの置き換え** (検索、タスク マネージャー、メモ帳、電卓など)、**Windows を何も変更しないアプリ**、**Windows のクリーンアップ** の 4 つに分かれています。最初は今のシステムの状態どおりにチェックされています。欲しいものにチェックを入れ、インストール済みのもののチェックを外すと削除されます。正しい順序でインストールされ、失敗またはスキップされたものがあっても他は止まらず、最後のページにコンポーネントごとの結果が表示されます。
+3. ウィンドウは小さなデスクトップになっていて、その上の各ウィンドウとタスクバーがそれぞれコンポーネントです。欲しいものをクリックして **インストール** を押します。WinRust が入っていないシステムでは、ディスク分析、フォト ビューアー、設定が最初から選ばれています。これらは Windows のものを何も置き換えず削除もしません。インストール済みのものをクリックすると削除の対象になります。Windows の何かを置き換えたり削除したりする前に、何が変わるかを表示して確認します。正しい順序でインストールされ、失敗またはスキップされたものがあっても他は止まらず、最後に各ウィンドウに結果が表示されます。
 
-**まず試す:** 何もインストールしていなければ、最初のページに **インストールせずに 15 分間試す** があります。バー、スタート、クイック設定が一時フォルダーから動き、その後閉じて Windows のタスクバーが戻ります。何もインストールされません。
+**まず試す:** 何もインストールしていなければ、ウィンドウに **インストールせずに 15 分間試す** があります。バー、スタート、クイック設定が一時フォルダーから動き、その後閉じて Windows のタスクバーが戻ります。何もインストールされません。
 
 <details>
 <summary><b>更新、言語、その他のインストール情報</b></summary>
@@ -101,11 +102,13 @@ Windows 検索は任意です。Windows 検索サービスのない軽量化さ�
 
 UAC が**別の管理者**のパスワードを求めた場合でも、ユーザーごとの設定 (スタートアップ項目、スケジュールされたタスク、PowerShell プロファイル、検索の権限) は、入力した管理者ではなく、サインイン中のユーザーに適用されます。インストーラーがそれを特定できない場合は、何も変更せずに停止します。
 
-**自動更新:** 初回インストール後、`WinRust-update` というスケジュールされたタスク (SYSTEM で実行、UAC の確認なし) が、起動時と 1 日 1 回、最新リリースを確認します。新しい `WinRust.exe` (リリースが個別に添付するプログラムがあればそれも) をダウンロードし、各ファイルをプロジェクトの鍵で署名されたマニフェストと照合します (改ざんされた、または署名のないリリースは拒否)。その後、新しい `WinRust.exe` が、内蔵しているものと異なるインストール済みプログラムを置き換えます。置き換えるのはすでにインストールされているファイルだけです。実行中のプログラムは、次回の起動時 (サインインまたは再起動) に新しいバージョンに切り替わります。ログ: `%ProgramData%\plugin-launcher\install.log` (`autoupdate:` の行)。無効にするには、タスク スケジューラで `WinRust-update` タスクを無効にします。**すべて削除**でもこのタスクは削除されます。
+**自動更新:** 初回インストール後、`WinRust-update` というスケジュールされたタスク (SYSTEM で実行、UAC の確認なし) が、起動時とオンライン時の 1 時間ごとに最新リリースを確認します (`rs-du` の 30 日隔離の削除もバックグラウンドで起動します)。新しい `WinRust.exe` (リリースが個別に添付するプログラムがあればそれも) をダウンロードし、各ファイルをプロジェクトの鍵で署名されたマニフェストと照合します (改ざんされた、または署名のないリリースは拒否)。その後、新しい `WinRust.exe` が、内蔵しているものと異なるインストール済みプログラムを置き換えます。置き換えるのはすでにインストールされているファイルだけです。実行中のプログラムは、次回の起動時 (サインインまたは再起動) に新しいバージョンに切り替わります。ログ: `%ProgramData%\plugin-launcher\install.log` (`autoupdate:` の行)。無効にするには、タスク スケジューラで `WinRust-update` タスクを無効にします。**すべて削除**でもこのタスクは削除されます。
+
+**`main` の最新ビルド:** 次のリリース前の修正を試したい場合は、**Actions → `build`** に push ごとにアップロードされる **`WinRust`** (x64) / **`WinRust-arm64`** を取得できます。
 
 **手動更新:** リリース ページから新しい `WinRust.exe` をダウンロードし、管理者として実行して、更新またはインストールするコンポーネントを選びます。既存の `rust-explorer` は、更新時には既定で選択されたままになります。設定と、保存された Windows の元の値は保持されます。
 
-インストーラーは英語で表示されます。右上の言語ドロップダウン (English、Русский、日本語、Português (Brasil)、简体中文、Čeština、Español、Deutsch、Français、Türkçe、繁體中文 (訳のない文は英語))、バーの歯車 (**バーの設定 → 言語**)、rust-settings の **個人用設定** ページ (**表示言語**) のどれからでも切り替えられます。選択は `%ProgramData%\WinRust\lang.txt` (`en`、`ru`、`ja`、`pt`、`zh`、`cs`、`es`、`de`、`fr`、`tr`、`zh-TW`、`ko`) に保存され、実行中のすべての WinRust プログラムが 1 秒以内に切り替わり、再起動は不要です (メニューや列見出しなど、開いたときに作られるテキストは、次に開いたときに新しい言語になります)。
+インストーラーは英語で表示されます。右上の言語ドロップダウン (English、Русский、日本語、Português (Brasil)、简体中文、Čeština、Español、Deutsch、Français、Türkçe、繁體中文（台灣）、한국어、Українська、العربية (訳のない文は英語))、バーの歯車 (**バーの設定 → 言語**)、rust-settings の **個人用設定** ページ (**表示言語**) のどれからでも切り替えられます。選択は `%ProgramData%\WinRust\lang.txt` (`en`、`ru`、`ja`、`pt`、`zh`、`cs`、`es`、`de`、`fr`、`tr`、`zh-TW`、`ko`、`uk`、`ar`) に保存され、実行中のすべての WinRust プログラムが 1 秒以内に切り替わり、再起動は不要です (メニューや列見出しなど、開いたときに作られるテキストは、次に開いたときに新しい言語になります)。
 
 </details>
 
@@ -136,44 +139,152 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 ## インストールされるもの
 
 <details>
-<summary><b>すべてのコンポーネントと Windows での変更点を表示</b></summary>
+<summary><b>rust-search</b> · すべての NTFS ドライブを対象にしたファイル検索 (Alt+Space)</summary>
+<br>
 
-| プラグイン | 得られるもの | Windows で変更されるもの |
-|---|---|---|
-| **rust-search** | すべての NTFS ドライブを対象にしたファイル検索 (Alt+Space)。topbar があれば Win+R で実行モードが開きます: 履歴、フォルダー補完 (Tab)、Ctrl+Shift+Enter で管理者として実行。Win+S と Win+Q でも検索が開きます。ファイルの上に即答の行: 電卓 (`2+2*2`、Enter でコピー)、Windows のツールと設定を名前で、`kill <名前>` でプログラムを終了、MOD のコマンド。**MOD ストア** はスタートの一番上に固定されています (または `mods` と入力): WinRust MOD 言語で書かれたコミュニティ製の MOD (ホットキー、検索コマンド、タイマー、ウィンドウ / バッテリー / クリップボードへの反応、バーのウィジェット、テキスト展開。サンドボックスで動作し、権限はインストール前に表示)。確認・署名済みのものには **✓ モデレーター確認済み** が付きます ([自分で作る](mods/README.md))。結果から除外したいフォルダーは `%APPDATA%\WinRust\search-exclude.txt` に 1 行ずつ書きます (`D:\Builds`、ドライブ全体の `W:`、任意の場所の同名項目 `node_modules`)。次の検索から反映されます。ドライブのインデックス作成を止めるには、タスク スケジューラ (管理者) で `rs-search-<文字>` タスクを無効にします (再インストールや更新でも無効のまま保たれます)。ファイル内のテキスト検索: `text:phrase *.rs C:\folder` (拡張子とフォルダーは省略可、既定はユーザープロファイル)。プレーンテキスト、PDF、Office 文書を読み、最近変更したファイルから調べます。バックグラウンドのインデックス作成はありません。最初の検索はファイルを読むため数分かかることがあり (ウイルス対策が開くたびに検査します)、以降は数秒です。覚えた内容は `%LOCALAPPDATA%\rs-search\content.bin` に保存されます (数十万ファイルで数百 MB)。 | Windows 検索サービスを無効にし、SearchHost.exe をブロックし、タスクバーの検索ボックスを隠します |
-| **rtaskmgr-win32** | タスク マネージャー (Ctrl+Shift+Esc で開きます) | `taskmgr.exe` がこちらにリダイレクトされます (システム ファイルには手を加えません)。ディスク クリーナー **rs-du** も一緒にインストールされます。**速度**ページには、オプトインで元に戻せるスイッチがあります: ゲーム / 作業プロファイル (バックグラウンド サービスを停止し、ランチャーや同期アプリを終了し、再び起動。ゲーム中は CPU コアを占有するバックグラウンドのプログラムが効率モードになります)、メモリのスタンバイ キャッシュの消去 (今すぐ、または topbar の実行中に自動で)、Windows のスタート メニュー、ウィジェット、スマートフォン連携のプロセスのブロック、サードパーティの更新ツールの代わりに週 1 回の `winget upgrade`、ビルド キャッシュとゲーム ライブラリの Defender 除外、高速 NTFS (最終アクセス日時と 8.3 名なし)、広告をブロックする hosts ファイル、バックグラウンド処理の削減 (ストア アプリをバックグラウンドで実行しない、更新のピア共有なし、スタートアップの遅延なし)、仮想化ベースのセキュリティとメモリ整合性のオフ (ゲームは速くなり、カーネル保護は弱くなります。先に確認します)。**スタートアップ**には、ログオン/起動タスクとサードパーティの自動開始サービスも一覧表示され、それぞれが直近の起動をどれだけ遅くしたか (Windows 自身の起動ログ) が分かります。**遅い原因**には、ドライバーの時間 (DPC/割り込み)、ハングしたウィンドウ、遅いディスク、起動時間が表示されます。アンインストールするとすべて元に戻ります |
-| **topbar** | Windows 11 風のバー: ウィンドウ、時計、音量、メニュー。エクスプローラーなしでも通知がポップアップします。検索・タスク ビュー・歯車は非表示にでき、幅の広い検索ボックス、文字サイズ、タッチ キーボード ボタンもあります。新しいオプション: アプリを中央に配置、各モニターのバーにそのモニターのウィンドウだけを表示、複数ウィンドウはクリックでプレビュー、PrtSc で範囲を切り取り、Alt+Tab のホバー選択とストアのバナーをオフ。通知をクリックすると全文を表示し、ネットワーク一覧に VPN ボタンがあります。 v0.8.7 から: ウィンドウのドラッグ中にスナップ先を表示、Explorer なしでも Win+矢印、タスクビューボタンから仮想デスクトップ、アプリのジャンプリスト、アプリのボタンにドロップしたファイルをそのアプリで開く、クイック設定の VPN タイルと音量ミキサー、アイランドの日付からカレンダー、ロック・スリープ・シャットダウン前の確認、ごみ箱ボタンと GPU ウィジェット（任意）、トレイアイコンのサイズとアイコンの間隔。 Win+Shift+S でツールバーを表示: 範囲・ウィンドウ・全画面をスクリーンショットまたは動画で保存。Win+Shift+R で録画の開始と終了（PC の音声付き MP4、保存先は `Videos\Screen Recordings`）。 | 標準のタスクバーを隠します。**reshell** (ホットキー: Win+Ctrl+1/2/3 と Win+\` でデスクトップを切り替え (Win+1..9 はバーのアプリ ボタンを開く)、Win+D でデスクトップを表示、Win+I で設定、Win+E でファイル マネージャーを開く。バーが落ちた場合はタスクバーを復活させます)、**rs-du**、PowerShell プロファイル内のブロック (`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat。存在しなければ何もしません) も一緒にインストールされます。歯車 (またはバーの右クリック メニューの **バーの設定**) で、左にセクションが並ぶ設定ウィンドウが開きます: テーマと色 (スタイル、バーと WinRust ウィンドウの任意の色、バーの不透明度)、保存した外観 (自分の外観を保存して切り替え)、位置とサイズ (下/上/左/右の端、自動的に隠す、バー・アイコン・文字のサイズ)、バーのボタン (中央、または Windows 10 のように左端、スタートを左端の角に配置、表示するボタン)、ウィンドウと通知 (吸着、並べて表示、すべてのモニターにバー、Alt+Tab)、言語、リセット。変更はすぐに反映され、キーボード (矢印、Enter、Tab、Esc) でも操作できます。アプリのボタンはドラッグで並べ替えられます。さらに: スタートはスタート メニューのフォルダーごとにアプリをまとめます (ピン留めは上、ほかのアプリも一覧に残ります)。幅の広い検索欄を有効にすると、そこに直接入力でき、結果はその上に開きます。CPU とメモリのウィジェットを内蔵。追加モニターのバーごとに表示するトレイ アイコンを選べます。ウィンドウのドラッグ中に中クリックすると次のモニターへ移動します。 |
-| **rust-explorer** | タブ付きのファイル マネージャーとデスクトップ。左ペインにごみ箱・WSL・OneDrive。「ターミナル / VS Code で開く」、すべてのフォルダーを 1 つのウィンドウで開く設定、スマートフォンとのファイルのコピーにも対応。 F11 で全画面、Ctrl+Y でやり直し、ごみ箱への削除をバックグラウンドで実行、`\\server` の共有一覧、ネットワークフォルダーのピン留め、デスクトップアイコン配置の保存と復元。 | フォルダーとドライブはこちらで開き、**エクスプローラーはシェルではなくなります** (topbar が失敗した場合は自動的に戻ります)。新規インストールでは、値をバックアップできる場合に、InventorySvc、DoSvc のスタートアップ設定と svchost のグループ化しきい値を調整します。独自のコピー機能 (SSD では複数ファイルを同時に、大きなファイルはバッファなし、進行状況はステータス行に表示) と、右クリックの **ZIP に圧縮** (全コア) / **ここに展開** (ZIP と 7z)、独自の ZIP エンジン。`.zip` はフォルダーのように開きます (閲覧、コピー、ファイルを開く)。他のプログラムからの「フォルダーで表示」ではファイルが選択されます (ダウンロード、ドキュメント、デスクトップ、ピクチャ、ミュージック、ビデオ、ピン留めしたフォルダーなど。ウィンドウが開いていなくても動作)。マウスの戻る/進むボタンが使えます。デスクトップを右クリックするとアイコンを隠したり、アイコンと文字のサイズを変更したり、ディスプレイ設定や個人用設定を開いたりできます。デスクトップとフォルダーのメニューからは、そのフォルダーで管理者としてコマンド プロンプトや PowerShell を開けます。スマートフォンやカメラは Portable devices に表示されます (閲覧、ファイルを開く)。topbar が必要です |
-| **rust-explorer-app** | ファイル マネージャー rust-explorer のみを、通常の Windows タスク バーと併用します (スタートの「WinRust Explorer」)。topbar は不要。**自分で選ぶ** の「Windows を何も変更しないアプリ」にあります | ファイルとショートカット以外は何も変えません |
-| **wiztree** | ディスク使用量マップ (スタートの「WinRust Disk」) | ファイルとショートカット以外は何も変更しません |
-| **photoview** | 高速なフォト ビューアー | 「プログラムから開く」に追加します (既定にはなりません) |
-| **wintools** | 独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、プレーヤー、通知ポップアップ。フォーマット、サイズ変更、削除はシステム以外のボリュームのみ。通知は自分のものだけ | 選んだ WinRust スタイルに追従。メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player を IFEO で置き換え。削除すると元に戻る |
-| **rust-settings** | Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、電源プランとドライブの空き容量、アプリごとの音量とデバイスの選択、夜間モード、ドラッグによるディスプレイの配置、ネットワーク アダプター、すべてのアダプターでの Wi-Fi (パスワードまたは 802.1X)、VPN とプロキシ、モバイル ホットスポット (名前、パスワード)、Bluetooth、アプリ、Windows Update、ディスク クリーンアップ、テーマ、ショートカット一覧、バージョン情報。**右クリック メニュー** のページでは、プログラムがそのメニューに追加した項目をオフにできます (元に戻せます。ファイル マネージャーの再起動後に反映)。 Bluetooth のファイル転送、アダプターごとの送受信量、アプリのサイズとインストール日。**セキュリティ** ページはウイルス対策とファイアウォールの状態を表示し、クイック/フル/フォルダー スキャンと定義の更新ができ、最近の検出と SmartScreen、メモリ整合性、セキュア ブート、TPM の状態も表示します。保護の無効化は Windows 本体の画面で行います。 **ライブ壁紙:** 個人用設定ページに Wallpaper Engine で購読中の動画壁紙が並び、選んだものがデスクトップアイコンの後ろで再生されます（ディスプレイごとの指定、音量、速度、画面に合わせる／全体を表示、ゲームと全画面中の一時停止）。シーンと Web 壁紙は再生できません。自分の動画も追加できます（**「動画を追加…」**）。 | ファイルとショートカット以外は何も変更しません。Win+I とバーのメニューは Windows の設定の代わりにこのウィンドウを開きます (ごく一部のあまり使われないページのみ、引き続きシステムの設定を開きます) |
-| **rust-shortcuts** | ショートカット設定 (スタート メニューの `WinRust Shortcuts`): 登録済みの 6 つの WinRust ツール (`rust-search`、`topbar`、`rust-explorer`、`rtaskmgr-win32`、`photoview`、`wiztree`) のグローバルおよびウィンドウ内ショートカットを確認・変更でき、キー録音、競合チェック、即時反映、既定へのリセットに対応。標準の Windows/ダイアログ/シェル操作キー (`Ctrl+C`/`X`/`V`/`A`、`Esc`、`Shift+Delete`、`Alt+Tab`、`Win+1..9` など)、`wintools`、`rust-settings`、`rust-search` の MOD ホットキーは意図的に `%APPDATA%\WinRust\shortcuts.txt` の対象外です。 | ファイル、ショートカット、`%APPDATA%\WinRust\shortcuts.txt` 以外は何も変更しません。 |
-| **debloat** | オフにするもの: テレメトリ、診断、Copilot、Recall、スタートの広告、バックグラウンドの Edge | サービスとレジストリ ポリシー。元の値は保存され、アンインストール時に復元されます。**コマンド ラインのみ:** `install debloat --yes` |
-| **purge** | Tiny11 のように、プリインストールの不要なアプリを削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Teams、Cortana、ウィジェット、Skype など、およびテレメトリ タスク | **元に戻せません。** アプリはすべてのユーザーから、およびイメージから削除されます。Store、設定、スタート、ランタイムは残ります。まず `purge.exe` を実行してください。一覧を表示するだけです。**コマンド ラインのみ:** `install purge --yes` (OneDrive と Edge: `purge.exe --apply --onedrive --edge`) |
+topbar があれば Win+R で実行モードが開きます: 履歴、フォルダー補完 (Tab)、Ctrl+Shift+Enter で管理者として実行。Win+S と Win+Q でも検索が開きます。ファイルの上に即答の行: 電卓 (`2+2*2`、Enter でコピー)、Windows のツールと設定を名前で、`kill <名前>` でプログラムを終了、MOD のコマンド。**MOD ストア** はスタートの一番上に固定されています (または `mods` と入力): WinRust MOD 言語で書かれたコミュニティ製の MOD (ホットキー、検索コマンド、タイマー、ウィンドウ / バッテリー / クリップボードへの反応、バーのウィジェット、テキスト展開。サンドボックスで動作し、権限はインストール前に表示)。確認・署名済みのものには **✓ モデレーター確認済み** が付きます ([自分で作る](mods/README.md))。結果から除外したいフォルダーは `%APPDATA%\WinRust\search-exclude.txt` に 1 行ずつ書きます (`D:\Builds`、ドライブ全体の `W:`、任意の場所の同名項目 `node_modules`)。次の検索から反映されます。ドライブのインデックス作成を止めるには、タスク スケジューラ (管理者) で `rs-search-<文字>` タスクを無効にします (再インストールや更新でも無効のまま保たれます)。ファイル内のテキスト検索: `text:phrase *.rs C:\folder` (拡張子とフォルダーは省略可、既定はユーザープロファイル)。プレーンテキスト、PDF、Office 文書を読み、最近変更したファイルから調べます。バックグラウンドのインデックス作成はありません。最初の検索はファイルを読むため数分かかることがあり (ウイルス対策が開くたびに検査します)、以降は数秒です。覚えた内容は `%LOCALAPPDATA%\rs-search\content.bin` に保存されます (数十万ファイルで数百 MB)。
+
+**Windows への変更:** Windows 検索サービスを無効にし、SearchHost.exe をブロックし、タスクバーの検索ボックスを隠します
+
+</details>
+
+<details>
+<summary><b>rtaskmgr-win32</b> · タスク マネージャー (Ctrl+Shift+Esc で開きます)</summary>
+<br>
+
+**Windows への変更:** `taskmgr.exe` がこちらにリダイレクトされます (システム ファイルには手を加えません)。ディスク クリーナー **rs-du** も一緒にインストールされます (30 日経過した隔離項目は毎時の更新タスクからバックグラウンドで削除され、ドライブ文字なしの `--restore` / `--purge` は全ドライブが対象です)。設定から複数プロセスやプロセス ツリー終了時の確認をオフにもできます。**速度**ページには、オプトインで元に戻せるスイッチがあります: ゲーム / 作業プロファイル (バックグラウンド サービスを停止し、ランチャーや同期アプリを終了し、再び起動。ゲーム中は CPU コアを占有するバックグラウンドのプログラムが効率モードになります)、メモリのスタンバイ キャッシュの消去 (今すぐ、または topbar の実行中に自動で)、最小化したプログラムの抑制 (topbar の実行中は効率モードと低いメモリ優先度、ウィンドウを戻すとすぐ通常の速度)、Windows のスタート メニュー、ウィジェット、スマートフォン連携のプロセスのブロック、サードパーティの更新ツールの代わりに週 1 回の `winget upgrade`、ビルド キャッシュとゲーム ライブラリの Defender 除外、高速 NTFS (最終アクセス日時と 8.3 名なし)、広告をブロックする hosts ファイル、バックグラウンド処理の削減 (ストア アプリをバックグラウンドで実行しない、更新のピア共有なし、スタートアップの遅延なし、Defender の定期スキャンは低優先度)、仮想化ベースのセキュリティとメモリ整合性のオフ (ゲームは速くなり、カーネル保護は弱くなります。先に確認します)。**スタートアップ**には、ログオン/起動タスクとサードパーティの自動開始サービスも一覧表示され、それぞれが直近の起動をどれだけ遅くしたか (Windows 自身の起動ログ) が分かります。**遅い原因**には、ドライバーの時間 (DPC/割り込み)、ハングしたウィンドウ、遅いディスク、起動時間が表示されます。アンインストールするとすべて元に戻ります
+
+</details>
+
+<details>
+<summary><b>topbar</b> · Windows 11 風のバー: ウィンドウ、時計、音量、メニュー</summary>
+<br>
+
+エクスプローラーなしでも通知がポップアップします。検索・タスク ビュー・歯車は非表示にでき、幅の広い検索ボックス、文字サイズ、タッチ キーボード ボタンもあります。新しいオプション: アプリを中央に配置、各モニターのバーにそのモニターのウィンドウだけを表示、複数ウィンドウはクリックでプレビュー、PrtSc で範囲を切り取り、Alt+Tab のホバー選択とストアのバナーをオフ。通知をクリックすると全文を表示し、ネットワーク一覧に VPN ボタンがあります。 v0.8.7 から: ウィンドウのドラッグ中にスナップ先を表示、Explorer なしでも Win+矢印、タスクビューボタンから仮想デスクトップ、アプリのジャンプリスト、アプリのボタンにドロップしたファイルをそのアプリで開く、クイック設定の VPN タイルと音量ミキサー、アイランドの日付からカレンダー、ロック・スリープ・シャットダウン前の確認、ごみ箱ボタンと GPU ウィジェット（任意）、トレイアイコンのサイズとアイコンの間隔。 Win+Shift+S でツールバーを表示: 範囲・ウィンドウ・全画面をスクリーンショットまたは動画で保存。Win+Shift+R で録画の開始と終了（PC の音声付き MP4、マイクも録音可能、保存先は `Videos\Screen Recordings`）。
+
+**Windows への変更:** 標準のタスクバーを隠します。**reshell** (ホットキー: Win+Ctrl+1/2/3 と Win+\` でデスクトップを切り替え (Win+1..9 はバーのアプリ ボタンを開く)、Win+D でデスクトップを表示、Win+I で設定、Win+E でファイル マネージャーを開く。バーが落ちた場合はタスクバーを復活させます)、**rs-du**、PowerShell プロファイル内のブロック (`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat。存在しなければ何もしません) も一緒にインストールされます。**rust-settings** も入っている場合、**バーの設定** は WinRust 設定内の **Topbar** ページ (8 カード構成、ライブ プレビュー、バー メニュー編集、時計と音量アイコンの表示切り替え) を開きます。**rust-settings** がない場合、歯車 (またはバーの右クリック メニューの **バーの設定**) で左にセクションが並ぶ単体の設定ウィンドウが開きます: テーマと色 (スタイル、バーと WinRust ウィンドウの任意の色、バーの不透明度)、保存した外観 (自分の外観を保存して切り替え)、位置とサイズ (下/上/左/右の端、自動的に隠す、バー・アイコン・文字のサイズ)、バーのボタン (中央、または Windows 10 のように左端、スタートを左端の角に配置、表示するボタン)、ウィンドウと通知 (吸着、並べて表示、すべてのモニターにバー、Alt+Tab)、言語、リセット。変更はすぐに反映され、キーボード (矢印、Enter、Tab、Esc) でも操作できます。アプリのボタンはドラッグで並べ替えられます。さらに: スタートはスタート メニューのフォルダーごとにアプリをまとめます (ピン留めは上、ほかのアプリも一覧に残ります)。幅の広い検索欄を有効にすると、そこに直接入力でき、結果はその上に開きます。CPU とメモリのウィジェットを内蔵。追加モニターのバーごとに表示するトレイ アイコンを選べます。ウィンドウのドラッグ中に中クリックすると次のモニターへ移動します。再生中の曲をバーに表示するウィジェット [View Bar Spotify](plugins/view-bar-spotify/README.md) もインストールします（`viewbar` で開き、`viewbar off` で閉じます）。
+
+</details>
+
+<details>
+<summary><b>rust-explorer</b> · タブ付きのファイル マネージャーとデスクトップ</summary>
+<br>
+
+左ペインにごみ箱・WSL・OneDrive。「ターミナル / VS Code で開く」、すべてのフォルダーを 1 つのウィンドウで開く設定、スマートフォンとのファイルのコピーにも対応。 F11 で全画面、Ctrl+Y でやり直し、ごみ箱への削除をバックグラウンドで実行、`\\server` の共有一覧、ネットワークフォルダーのピン留め、デスクトップアイコン配置の保存と復元、右ドラッグ メニュー (ごみ箱や実行ファイルは確認あり)、ロックされたドライブの BitLocker ロック解除ダイアログ。
+
+**Windows への変更:** フォルダーとドライブはこちらで開き、**エクスプローラーはシェルではなくなります** (topbar が失敗した場合は自動的に戻ります)。新規インストールでは、値をバックアップできる場合に、InventorySvc、DoSvc のスタートアップ設定と svchost のグループ化しきい値を調整します。独自のコピー機能 (SSD では複数ファイルを同時に、大きなファイルはバッファなし、進行状況はステータス行に表示) と、右クリックの **ZIP に圧縮** (全コア) / **ここに展開** (ZIP と 7z)、独自の ZIP エンジン。`.zip` はフォルダーのように開きます (閲覧、コピー、ファイルを開く)。他のプログラムからの「フォルダーで表示」ではファイルが選択されます (ダウンロード、ドキュメント、デスクトップ、ピクチャ、ミュージック、ビデオ、ピン留めしたフォルダーなど。ウィンドウが開いていなくても動作)。マウスの戻る/進むボタンが使えます。デスクトップを右クリックするとアイコンを隠したり、アイコンと文字のサイズを変更したり、ディスプレイ設定や個人用設定を開いたりできます。デスクトップとフォルダーのメニューからは、そのフォルダーで管理者としてコマンド プロンプトや PowerShell を開けます。スマートフォンやカメラは Portable devices に表示されます (閲覧、ファイルを開く)。topbar が必要です
+
+</details>
+
+<details>
+<summary><b>rust-explorer-app</b> · ファイル マネージャー rust-explorer のみを、通常の Windows タスク バーと併用します (スタートの「WinRust Explorer」)</summary>
+<br>
+
+topbar は不要。
+
+**Windows への変更:** ファイルとショートカット以外は何も変えません
+
+</details>
+
+<details>
+<summary><b>wiztree</b> · ディスク使用量マップ (スタートの「WinRust Disk」)</summary>
+<br>
+
+**Windows への変更:** ファイルとショートカット以外は何も変更しません
+
+</details>
+
+<details>
+<summary><b>photoview</b> · 高速なフォト ビューアー</summary>
+<br>
+
+**Windows への変更:** 「プログラムから開く」に追加します (既定にはなりません)
+
+</details>
+
+<details>
+<summary><b>wintools</b> · 独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、プレーヤー、通知ポップアップ</summary>
+<br>
+
+フォーマット、サイズ変更、削除はシステム以外のボリュームのみ。通知は自分のものだけ
+
+**Windows への変更:** 選んだ WinRust スタイルに追従。メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player を IFEO で置き換え。削除すると元に戻る
+
+</details>
+
+<details>
+<summary><b>rust-settings</b> · Rust 製の設定</summary>
+<br>
+
+Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、電源プランとドライブの空き容量、アプリごとの音量とデバイスの選択、夜間モード、**Topbar** 設定 (`topbar` 導入時)、ドラッグによるディスプレイの配置、ネットワーク アダプター、すべてのアダプターでの Wi-Fi (パスワードまたは 802.1X)、VPN とプロキシ、モバイル ホットスポット (名前、パスワード)、Bluetooth、アプリ、Windows Update、ディスク クリーンアップ、テーマ、ショートカット一覧、バージョン情報。**右クリック メニュー** のページでは、プログラムがそのメニューに追加した項目をオフにできます (元に戻せます。ファイル マネージャーの再起動後に反映)。 Bluetooth のファイル転送、アダプターごとの送受信量、アプリのサイズとインストール日。**セキュリティ** ページはウイルス対策とファイアウォールの状態を表示し、クイック/フル/フォルダー スキャンと定義の更新ができ、最近の検出と SmartScreen、メモリ整合性、セキュア ブート、TPM の状態も表示します。保護の無効化は Windows 本体の画面で行います。 **ライブ壁紙:** 個人用設定ページに Wallpaper Engine で購読中の動画壁紙が並び、選んだものがデスクトップアイコンの後ろで再生されます（ディスプレイごとの指定、音量、速度、画面に合わせる／全体を表示、ゲームと全画面中の一時停止）。シーンと Web 壁紙は再生できません。自分の動画も追加できます（**「動画を追加…」**）。
+
+**WinRust 風ターミナル:** 「個人用設定」のスイッチで、Windows Terminal の cmd と PowerShell にスタイルの色を適用し、cmd を開くとロゴとシステム情報を表示します (AutoRun の値を使用し、スイッチをオフにすると削除されます)。
+
+**Windows への変更:** ファイルとショートカット以外は何も変更しません。Win+I とバーのメニューは Windows の設定の代わりにこのウィンドウを開きます (ごく一部のあまり使われないページのみ、引き続きシステムの設定を開きます)
+
+</details>
+
+<details>
+<summary><b>rust-shortcuts</b> · ショートカット設定 (スタート メニューの <code>WinRust Shortcuts</code>)</summary>
+<br>
+
+ショートカット設定 (スタート メニューの `WinRust Shortcuts`): 登録済みの 6 つの WinRust ツール (`rust-search`、`topbar`、`rust-explorer`、`rtaskmgr-win32`、`photoview`、`wiztree`) のグローバルおよびウィンドウ内ショートカットを確認・変更でき、キー録音、競合チェック、即時反映、既定へのリセットに対応。標準の Windows/ダイアログ/シェル操作キー (`Ctrl+C`/`X`/`V`/`A`、`Esc`、`Shift+Delete`、`Alt+Tab`、`Win+1..9` など)、`wintools`、`rust-settings`、`rust-search` の MOD ホットキーは意図的に `%APPDATA%\WinRust\shortcuts.txt` の対象外です。
+
+**Windows への変更:** ファイル、ショートカット、`%APPDATA%\WinRust\shortcuts.txt` 以外は何も変更しません。
+
+</details>
+
+<details>
+<summary><b>debloat</b> · オフにするもの: テレメトリ (タスク スケジューラのタスクを含む)、診断、Copilot、Recall、スタートの広告、バックグラウンドの Edge</summary>
+<br>
+
+**Windows への変更:** サービス、スケジュールされたタスク、レジストリ ポリシー。元の値は保存され、アンインストール時に復元されます。**コマンド ラインのみ:** `install debloat --yes`
+
+</details>
+
+<details>
+<summary><b>purge</b> · Tiny11 のように、プリインストールの不要なアプリを削除します · <b>元に戻せません</b></summary>
+<br>
+
+Tiny11 のように、プリインストールの不要なアプリを削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Cortana、ウィジェット、Skype など、およびテレメトリ タスク
+
+**Windows への変更:** **元に戻せません。** アプリはすべてのユーザーから、およびイメージから削除されます。Store、設定、スタート、ランタイムは残ります。まず `purge.exe` を実行してください。一覧を表示するだけです。**コマンド ラインのみ:** `install purge --yes` (OneDrive、Edge、Outlook や Teams などよく使われるアプリ: `purge.exe --apply --onedrive --edge --all`)
+
+</details>
 
 WinRust のデスクトップの空白部分を右クリックして **アイコンのメニューに WinRust テーマを使う** を有効にすると、アイコンのコンテキスト メニューの最上位が現在の外観に揃います。既定ではオフで、次にメニューを開いたときから反映されます。シェル コマンドと拡張機能のサブメニューは通常の動作を保ち、独自描画の項目はそのまま描画されます。
 
-すべての変更は元に戻せます。アンインストールすると、以前の値が戻ります。
-
-</details>
+`purge` 以外の変更はすべて元に戻せます。アンインストールすると、以前の値が戻ります。
 
 ## スタイル
 
 バーの左端の歯車で**バーの設定**が開きます。**テーマ**ページで選んだスタイルは、バー、ファイル マネージャー (rust-explorer)、検索ウィンドウ (Alt+Space) にすぐ反映されます。
 
-| スタイル | 外観 |
-|---|---|
-| **ノーマル** | Windows 11 の青、バーは下部 |
-| **ターミナル** | 黒地に緑、Consolas、角は四角 |
-| **フローティング ドック** | 中央の丸いバー。最大化したウィンドウは画面全体を使い、ドックはその上から退避して、下端に触れると戻ります |
-| **タイリング** | 上部の細いバー、琥珀色のアクセント、角はノーマルと同じく丸め。「ウィンドウを並べて表示」で開いているウィンドウを並べます |
-| **白い道** | 象牙色に金: バー、そのパネル、rust-settings の背後に、淡いローポリの三角形 (一部は金色の線) |
-| **ルビー** | 深いガーネットに明るいルビーのアクセント: バーとそのパネルの背後に、上から下へのなめらかなグラデーションとやわらかな光沢 |
-| **Windows 98** (BETA) | クラシックなグレーに濃紺のアクセント、角は直角、Tahoma。色・角・フォントのみで、立体的な枠はまだありません |
-| **Windows 7** (BETA) | Aero 風のガラスのような青、白い文字 |
-| **Oxid** (BETA; [@bloodyhill](https://github.com/bloodyhill)) | GPU で描画する Liquid Glass ドックとパネル。ガラス効果はオフにできます |
+<table>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/normal.webp" alt="ノーマル"><br><b>ノーマル</b><br><sub>Windows 11 の青、バーは下部</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/terminal.webp" alt="ターミナル"><br><b>ターミナル</b><br><sub>黒地に緑、Consolas、角は四角</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/dock.webp" alt="フローティング ドック"><br><b>フローティング ドック</b><br><sub>中央の丸いバー。最大化したウィンドウは画面全体を使い、ドックはその上から退避して、下端に触れると戻ります</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/tiling.webp" alt="タイリング"><br><b>タイリング</b><br><sub>上部の細いバー、琥珀色のアクセント、角はノーマルと同じく丸め。「ウィンドウを並べて表示」で開いているウィンドウを並べます</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/road.webp" alt="白い道"><br><b>白い道</b><br><sub>象牙色に金: バー、そのパネル、rust-settings の背後に、淡いローポリの三角形 (一部は金色の線)</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/ruby.webp" alt="ルビー"><br><b>ルビー</b><br><sub>深いガーネットに明るいルビーのアクセント: バーとそのパネルの背後に、上から下へのなめらかなグラデーションとやわらかな光沢</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win98.webp" alt="Windows 98"><br><b>Windows 98</b> (BETA)<br><sub>クラシックなグレーに濃紺のアクセント、角は直角、Tahoma。バーとエクスプローラーは立体的な枠</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win7.webp" alt="Windows 7"><br><b>Windows 7</b><br><sub>Aero 風のガラスのような青、白い文字</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win11-light.webp" alt="Windows 11 ライト"><br><b>Windows 11 ライト</b><br><sub>Windows 11 の明るいグレーに青のアクセント</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win11-dark.webp" alt="Windows 11 ダーク"><br><b>Windows 11 ダーク</b><br><sub>Windows 11 の暗いグレーに水色のアクセント</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/oxid.webp" alt="Oxid"><br><b>Oxid</b> (BETA; <a href="https://github.com/bloodyhill">@bloodyhill</a>)<br><sub>GPU で描画する Liquid Glass ドックとパネル。ガラス効果はオフにできます</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/sakura.webp" alt="さくら"><br><b>さくら</b><br><sub>ピンクから薄紫へ移る淡いグラデーション</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/lagoon.webp" alt="ラグーン"><br><b>ラグーン</b><br><sub>緑から青へ移る深い青緑のグラデーション</sub></td>
+</tr>
+</table>
 
 <details>
 <summary><b>保存した外観、テーマ ファイル、プレビューの透過</b></summary>
@@ -284,13 +395,18 @@ flowchart LR
     rsshell["rs-shell"]
     search["rust-search"]
     launcher["rs-launcher"]
+    oxid["oxid-settings"]
+    spotify["view-bar-spotify"]
   end
 
   subgraph tools["アプリとツール"]
     taskmgr["rtaskmgr-win32"]
     rsdu["rs-du"]
+    wiztree["wiztree"]
+    photoview["photoview"]
     wintools["wintools"]
     settings["rust-settings"]
+    wallpaper["rs-wallpaper"]
     shortcuts["rust-shortcuts"]
   end
 
@@ -301,12 +417,17 @@ flowchart LR
   installer --> wintools
   installer --> settings
   installer --> shortcuts
+  installer --> wiztree
+  installer --> photoview
 
   topbar --> reshell
   topbar --> rsdu
+  topbar --> oxid
+  topbar --> spotify
   explorer --> rsshell
   search --> launcher
   taskmgr --> rsdu
+  settings --> wallpaper
 ```
 
 すべてのコンポーネントは 1 つのインストーラーに組み込まれ、依存関係の順にインストールされます。各プラグインは変更した Windows の値を保存するため、アンインストールで元に戻せます。
@@ -318,7 +439,7 @@ src/            インストーラー (plugin-launcher.exe)
   main.rs         プラグイン テーブル PLUGINS: 名前、テキスト、インストール/アンインストールの組、アイコン
   install/        各プラグインが何を変更し、どう元に戻すか (プラグインごとに 1 ファイル)
   cli.rs, ui.rs   コマンド ラインとウィンドウ。どちらも同じインストール関数を呼びます
-common/         winrust-common: 言語切り替え (t!/tf!: 12 言語)、UI スタイルとパレット、reg.exe 出力のパーサー、NTFS MFT リーダー
+common/         winrust-common: 言語切り替え (t!/tf!: 14 言語)、UI スタイルとパレット、reg.exe 出力のパーサー、NTFS MFT リーダー
 plugins/        各プラグインのソース (それぞれ独立したクレート)
 ReShell/        reshell (デスクトップのホットキー、topbar のセーフティ ネット)。topbar に同梱
 payload.txt     インストーラーに埋め込まれる exe と、ビルドがそれらを置く場所
@@ -329,15 +450,15 @@ scripts/        ビルド、更新、リリース
 
 ### 言語の追加
 
-`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어")` と `tf!(…)` は各テキストを現在の言語で返します。ロシア語と英語は必須で、他は任意です (`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`)。省略した言語では英語が表示されます。言語は `common/src/lib.rs` の `Lang` です。
+`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어", uk: "українська")` と `tf!(…)` は各テキストを現在の言語で返します。ロシア語と英語は必須で、他は任意です (`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`, `uk:`)。省略した言語では英語が表示されます。言語は `common/src/i18n.rs` の `Lang` です。
 
 ### ビルド
 
-Windows x64、Rust stable (1.88+) の MSVC ツールチェーンが必要です。
+Windows x64、Rust stable (1.95+) の MSVC ツールチェーンが必要です。
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
-結果: `target\release\plugin-launcher.exe` (すべてのプラグイン入り)。先に実行中のインストーラーを閉じてください。テスト: `cargo test --workspace` (および `plugins\rust-search` での `cargo test`)。CI は push のたびに同じことを実行します (`.github/workflows/build.yml`)。
+結果: `target\release\plugin-launcher.exe` (すべてのプラグイン入り)。先に実行中のインストーラーを閉じてください。テスト: `cargo test --workspace` (および `plugins\rust-search` での `cargo test`)。CI は push のたびに x64 と ARM64 の両方で同じ処理を実行します (`.github/workflows/build.yml`)。
 
 | スクリプト | 内容 |
 |---|---|
@@ -355,7 +476,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
 plugin-launcher list
 plugin-launcher install <plugin>... --yes (1 つ以上の名前、または既定のコンポーネントすべてを表す `all`。--yes なしでは警告を表示するだけ)
-plugin-launcher update <plugin>|all        (exe の隣の payload\ から再インストール)
+plugin-launcher update <plugin>|all        (cargo の target\release ビルドで payload\ から再インストール)
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (すべて削除)
 plugin-launcher try [分]                 (一時フォルダーからバーを 15 分間試用し、その後すべて元どおり)

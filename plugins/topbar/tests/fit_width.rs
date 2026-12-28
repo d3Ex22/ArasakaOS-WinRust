@@ -12,6 +12,11 @@ const _: () = {
     assert!(fit::compact_width(36, 8) == 52);
     assert!(fit::compact_width(0, 8) == 16);
     assert!(fit::compact_width(24, -3) == 24);
+    assert!(fit::compact_reserve(true, 56, 52) == 56);
+    assert!(fit::compact_reserve(false, 56, 52) == 52);
+    assert!(fit::compact_slot(5, 300, 4, 52, 16) == 52);
+    assert!(fit::compact_slot(5, 200, 4, 52, 16) == 36);
+    assert!(fit::compact_slot(5, 20, 4, 52, 16) == 16);
     assert!(fit::dock_width(1920, 1152, Some(900), 720, 240) == 900);
     assert!(fit::dock_width(1920, 1152, Some(100), 720, 240) == 240);
     assert!(fit::dock_width(1920, 1152, None, 720, 240) == 1152);
@@ -57,6 +62,30 @@ fn compact_buttons_reserve_the_pitch_the_bar_draws() {
     let left = 6 + compact + 4 + 42;
     assert_eq!(fit::content_width(3, 0, 4, compact, 160, left, 300), left + 3 * 52 + 2 * 4 + 300);
     assert!(fit::content_width(3, 0, 4, 44, 160, left, 300) < fit::content_width(3, 0, 4, compact, 160, left, 300));
+}
+
+#[test]
+fn a_labeled_row_reserves_the_slot_its_compact_buttons_are_drawn_at() {
+    // #1915: with labels on, `layout()` draws its icon-only buttons (search, Task View, idle pins) at the bar-size
+    // icon slot, not at the icon's own pitch. Reserving the pitch made the bar a few px narrower per compact button
+    // than the row it holds, so the last buttons ran into the tray.
+    assert_eq!(fit::compact_reserve(true, 56, 52), 56);
+    // without labels the row really is drawn at the pitch (#540)
+    assert_eq!(fit::compact_reserve(false, 56, 52), 52);
+    let left = 6 + 56 + 4 + 42;
+    assert_eq!(fit::content_width(3, 2, 4, fit::compact_reserve(true, 56, 52), 160, left, 300), left + 3 * 56 + 2 * 160 + 4 * 4 + 300);
+}
+
+#[test]
+fn a_row_of_icon_only_buttons_compresses_instead_of_running_under_the_tray() {
+    // #1915: a content-fit bar is capped by the screen, so once its row is wider than the room left of the tray it
+    // has to squeeze the buttons instead of painting them under the tray icons.
+    assert_eq!(fit::compact_slot(5, 300, 4, 52, 16), 52); // 5 * 56 - 4 = 276 fits in 300
+    let squeezed = fit::compact_slot(5, 200, 4, 52, 16); // 276 > 200, so the row is squeezed
+    assert_eq!(squeezed, 36);
+    assert!(squeezed * 5 + 4 * 4 <= 200, "a squeezed row of {squeezed} px is still too wide");
+    assert_eq!(fit::compact_slot(5, 20, 4, 52, 16), 16); // never below the 16 px floor
+    assert_eq!(fit::compact_slot(0, 200, 4, 52, 16), 52); // an empty row keeps the pitch
 }
 
 #[test]

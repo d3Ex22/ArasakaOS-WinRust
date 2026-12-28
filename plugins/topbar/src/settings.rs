@@ -11,6 +11,7 @@ mod pictures;
 mod studio;
 #[path = "bench.rs"]
 pub(crate) mod bench;
+pub(crate) mod clock_format;
 
 const CLASS: &str = "WinRustBarSettings"; // fg_covers() never takes it for a fullscreen app
 const T_SWEEP: usize = 1;
@@ -521,6 +522,39 @@ fn theme_json() -> String {
 }
 
 /// Turns a flag of theme.json over; a missing one counts as on.
+/// A file to save to (`save`) or to read from, the usual dialog; None when cancelled.
+pub(crate) unsafe fn pick_file(owner: HWND, save: bool, filter_text: &str, extension: &str, default: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW, GetOpenFileNameW, GetSaveFileNameW};
+    let mut buf = [0u16; windows_sys::Win32::Foundation::MAX_PATH as usize];
+    let name = wide(if save { default } else { "" });
+    buf[..name.len()].copy_from_slice(&name);
+    // the filter needs its second 0: `wide` appends one, the text itself carries the first
+    let filter = wide(filter_text);
+    let defext = wide(extension);
+    let mut ofn: OPENFILENAMEW = zeroed();
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    if save {
+        ofn.lpstrDefExt = defext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT;
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    }
+    ofn.Flags |= windows_sys::Win32::UI::Controls::Dialogs::OFN_NOCHANGEDIR;
+    (if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } != 0).then(|| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&buf[..end])
+    })
+}
+
+pub(crate) unsafe fn is_open() -> bool {
+    let w = WIN.get();
+    !w.is_null() && IsWindow(w) != 0 && IsWindowVisible(w) != 0 && IsIconic(w) == 0
+}
+
 fn flip_theme(section: &str, key: &str) {
     let on = winrust_common::arasaka::theme_value(&read_theme_json(), Some(section), key).is_none_or(|v| v != "false");
     report(winrust_common::arasaka::set_theme_value(Some(section), key, if on { "false" } else { "true" }));
@@ -537,7 +571,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Ruby => "Crimson",
         Win98 => "Ghost",
         Win7 => "Neon",
-        Win11Light | Win11Dark | Mac => s.title(),
+        Win7Dark | Win11Light | Win11Dark | Mac | Sakura | Lagoon => s.title(),
     }
 }
 

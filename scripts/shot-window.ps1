@@ -14,6 +14,8 @@ Add-Type 'using System; using System.Runtime.InteropServices; public static clas
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
 [void][Shot]::SetProcessDPIAware()
+# With Settings already open, a plain start only brings that window forward and exits; a page opens a window of its own.
+if ($Name -eq 'rust-settings' -and -not $Rest -and (Get-Process rust-settings -ErrorAction SilentlyContinue)) { $Rest = 'ms-settings:display' }
 $start = @{ FilePath = "target\debug\$Name.exe"; PassThru = $true }
 if ($Rest) { $start.ArgumentList = $Rest }
 $p = Start-Process @start

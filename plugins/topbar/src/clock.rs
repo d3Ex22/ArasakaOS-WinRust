@@ -13,16 +13,34 @@ thread_local! {
 }
 
 pub(super) unsafe fn clock_texts() -> (String, String) {
+    clock_texts_on(false)
+}
+
+/// `side`: without the week number, which the side bar shows on a line of its own.
+pub(super) unsafe fn clock_texts_on(side: bool) -> (String, String) {
     let (off, h24) = clock_prefs();
     let t = display_now();
     let seconds = if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() };
-    clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds)
+    let original = clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds);
+    settings::clock_format::render(&t, original, side)
+}
+
+/// How the user's region counts weeks (Windows' regional format). Monday and four days, as in ISO 8601, when Windows does not say.
+pub(super) fn week_rule() -> week::Rule {
+    let read = |what: u32, max: i32| {
+        let mut b = [0u16; 4];
+        let n = unsafe { GetLocaleInfoW(0x0400, what, b.as_mut_ptr(), 4) };
+        (n > 0).then(|| b[0] as i32 - '0' as i32).filter(|v| (0..=max).contains(v))
+    };
+    week::Rule { first_day: read(0x100C, 6).unwrap_or(0), first_week: read(0x100D, 2).unwrap_or(2) } // LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR
 }
 
 pub(super) fn toggle_seconds() {
+    if settings::clock_format::custom_time() { return settings::clock_format::toggle_seconds(); }
     let show = !SHOW_SECONDS.get();
     if winrust_common::reg::set_dword(ADVANCED, SECONDS, u32::from(show)) {
         SHOW_SECONDS.set(show);
+        clear_clock_prefs();
         unsafe { repaint_if_changed(BAR.load(Relaxed) as HWND, true) };
     }
 }
@@ -107,14 +125,20 @@ pub(super) fn clock_offset_of(s: &str) -> Option<i32> {
     (-12..=14).contains(&n).then_some(n)
 }
 
-/// (fixed UTC offset in hours, forced 24-hour setting), re-read at most once a second so the files can be edited live.
+/// Invalidates the cached clock preferences so `clock_prefs()` re-reads immediately on settings/style changes.
+pub(super) fn clear_clock_prefs() {
+    CLOCK_CFG.with(|c| c.set((u64::MAX, c.get().1)));
+}
+
+/// (fixed UTC offset in hours, forced 24-hour setting), re-read at most every 10 s (or on WM_SETTINGCHANGE/style reload).
 pub(super) fn clock_prefs() -> (Option<i32>, Option<bool>) {
-    let sec = unsafe { GetTickCount64() / 1000 };
+    let slot = unsafe { GetTickCount64() / 10_000 };
     CLOCK_CFG.with(|c| {
         let (at, v) = c.get();
-        if at == sec {
+        if at == slot {
             return v;
         }
+        SHOW_SECONDS.set(winrust_common::reg::get_dword(ADVANCED, SECONDS) == Some(1)); // Windows' settings switch it as well
         let read = |name: &str| clock_cfg_file(name).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let off = clock_offset_of(&read("clock-offset.txt"));
         let h24 = match read("clock-24h.txt").trim().to_ascii_lowercase().as_str() {
@@ -123,7 +147,7 @@ pub(super) fn clock_prefs() -> (Option<i32>, Option<bool>) {
             _ => Some(true),
         };
         let v = (off, h24);
-        c.set((sec, v));
+        c.set((slot, v));
         v
     })
 }
@@ -174,9 +198,11 @@ pub(super) unsafe fn refresh_discord() {
     let mut now = Vec::new();
     if opt(Opt::NoDiscordCount) == 0 {
         BTNS.with_borrow(|b| for &w in b.iter().flat_map(|b| &b.wins) {
-            let title = win_title(w);
-            if title.starts_with('(') && discord::is_discord(&exe_of(w)) {
-                if let Some(n) = discord::title_count(&title).filter(|&n| n > 0) { now.push((w, n)); }
+            if discord::is_discord(&exe_of(w)) {
+                let title = win_title(w);
+                if title.starts_with('(') {
+                    if let Some(n) = discord::title_count(&title).filter(|&n| n > 0) { now.push((w, n)); }
+                }
             }
         });
     }

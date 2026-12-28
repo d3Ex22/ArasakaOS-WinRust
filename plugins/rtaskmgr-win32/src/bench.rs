@@ -9,9 +9,6 @@ const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 /// Up for 3 days 4 h 12 min.
 pub const UPTIME: u64 = 274_320;
-/// Total and used memory, the processor's name: long, and padded with spaces as Windows gives some.
-pub const MEMORY: (u64, u64) = (32 * GB, 13 * GB + 410 * MB);
-pub const CPU: &str = "Arasaka Kiroshi K9 Neural 12-Core Processor @ 3.60GHz      ";
 
 /// A curve of `CAP` points between `lo` and `hi`, the same on every run.
 fn curve(lo: f32, hi: f32, phase: f32) -> std::collections::VecDeque<f32> {
@@ -19,7 +16,7 @@ fn curve(lo: f32, hi: f32, phase: f32) -> std::collections::VecDeque<f32> {
 }
 
 fn proc(pid: u32, ppid: u32, name: &str, exe: &str, cpu: f32, mem_mb: u64, title: Option<&str>) -> Proc {
-    Proc { pid, ppid, name: name.into(), exe: (!exe.is_empty()).then(|| exe.into()), cpu, avg: cpu, mem: mem_mb * MB, commit: mem_mb * MB, disk: 0.0, net: 0.0, gpu: 0.0, reasons: vec![], title: title.map(Into::into), user: "Arasaka".into() }
+    Proc { pid, ppid, name: name.into(), exe: (!exe.is_empty()).then(|| exe.into()), cmd: String::new(), start_time: 0, cpu, avg: cpu, mem: mem_mb * MB, commit: mem_mb * MB, disk: 0.0, net: 0.0, gpu: 0.0, reasons: vec![], title: title.map(Into::into), user: "Arasaka".into() }
 }
 
 /// The bench's machine in `d`.
@@ -44,19 +41,22 @@ pub fn freeze(d: &mut Data) {
         .into_iter()
         .map(|(name, display, pid, running)| sys::Svc { name: name.into(), display: display.into(), pid, running })
         .collect();
-    d.startup = [("Arasaka Sync", r#""C:\Program Files\Arasaka\sync.exe" --tray"#, 0, true), ("Kiroshi Optics", r"C:\Program Files\Kiroshi\optics.exe", 1, false), (r"\Arasaka\Mise à jour", r"C:\Program Files\Arasaka\update.exe", startup::TASK, true)]
+    d.startup = Some([("Arasaka Sync", r#""C:\Program Files\Arasaka\sync.exe" --tray"#, 0, true), ("Kiroshi Optics", r"C:\Program Files\Kiroshi\optics.exe", 1, false), (r"\Arasaka\Mise à jour", r"C:\Program Files\Arasaka\update.exe", startup::TASK, true)]
         .into_iter()
         .map(|(name, command, source, enabled)| startup::Item { name: name.into(), command: command.into(), source, enabled })
-        .collect();
+        .collect());
     let s = &mut d.series;
     (s.cpu, s.mem, s.disk, s.rd, s.wr, s.rx, s.tx) = (curve(8.0, 46.0, 0.0), curve(40.0, 44.0, 1.0), curve(0.0, 22.0, 2.0), curve(0.0, 6.0, 3.0), curve(0.0, 3.0, 4.0), curve(20.0, 900.0, 5.0), curve(5.0, 120.0, 6.0));
     s.cores = (0..8).map(|i| curve(2.0, 60.0, i as f32)).collect();
     (d.cpu_total, d.mem_pct) = (*s.cpu.back().unwrap(), *s.mem.back().unwrap());
     d.sample = perf::Sample { disk_active: 6.0, disk_read: 1.2e6, disk_write: 3.4e5, disk_ms: 0.4, cpu_perf: 112.0, mem_modified: 180 * MB, mem_standby: 6 * GB, mem_free: 11 * GB, ..Default::default() };
-    d.sysinfo = perf::SysInfo { base_mhz: 3600, sockets: 1, l1: 640 * 1024, l2: 10 * MB, l3: 24 * MB, virt: true, gpu_name: String::new() };
+    d.sysinfo = perf::SysInfo { base_mhz: 3600, sockets: 1, l1: 640 * 1024, l2: 10 * MB, l3: 24 * MB, virt: true, gpu_name: String::new(), core_kinds: None };
     d.meminfo = perf::MemInfo { commit_total: 18 * GB, commit_limit: 36 * GB, cache: 6 * GB, paged: 820 * MB, nonpaged: 410 * MB, processes: 214, threads: 3120, handles: 118_400 };
-    d.disk_total = 2 * 1000 * GB;
+    (d.mem_total, d.mem_used) = (32 * GB, 13 * GB + 410 * MB);
+    d.cpu_brand = "Arasaka Kiroshi K9 Neural 12-Core Processor @ 3.60GHz".into();
+    d.cpu_count = 24;
     d.gpus.clear();
+    d.pools.clear();
     d.hung.clear();
     d.disks = vec![DiskState {
         number: 0,
@@ -88,9 +88,11 @@ pub fn shoot(app: &App, out: &str) {
     }
     for (page, name) in [(Page::Processes, "taskmgr-processes"), (Page::Performance, "taskmgr-performance"), (Page::History, "taskmgr-history"), (Page::Details, "taskmgr-details"), (Page::Services, "taskmgr-services"), (Page::Startup, "taskmgr-startup")] {
         app.go_page(page);
+        app.startup_asked.set(app.startup_asked.get().wrapping_add(1)); // the machine's own list, still being read, is dropped
         freeze(&mut app.data.borrow_mut());
         app.rebuild();
         winrust_common::bench::settle(Duration::from_millis(400), Duration::from_secs(8));
+        freeze(&mut app.data.borrow_mut()); // the first look at the machine, taken as the window opened, has landed
         app.rebuild();
         unsafe { winrust_common::bench::shoot(h as _, out, name) };
     }

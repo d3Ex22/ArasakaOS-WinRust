@@ -3,7 +3,7 @@ mod saver;
 mod watchdog;
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = winrust_common::launch::args().skip(1).collect();
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["saver", m @ ("on" | "off")] => saver::run(*m == "on"),
         ["hotkeys"] | [] => {
@@ -25,7 +25,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("{}", winrust_common::t!("usage: reshell saver on|off | hotkeys (default)", "usage: reshell saver on|off | hotkeys (default)", tw: "用法：reshell saver on|off | hotkeys（預設）"));
+            eprintln!("{}", winrust_common::t!("usage: reshell saver on|off | hotkeys (default)", "usage: reshell saver on|off | hotkeys (default)", ar: "الاستخدام: reshell saver on|off | hotkeys (الافتراضي)", tw: "用法：reshell saver on|off | hotkeys（預設）", uk: "використання: reshell saver on|off | hotkeys (типово)", es: "uso: reshell saver on|off | hotkeys (predeterminado)"));
             2
         }
     };

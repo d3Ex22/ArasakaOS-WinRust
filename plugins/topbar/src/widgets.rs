@@ -9,6 +9,13 @@
 use super::*;
 use std::sync::Mutex;
 
+mod draw;
+mod net;
+mod parts;
+pub(crate) use net::island_stats;
+use net::{NetUnit, Rates, format_rate, net_octets, rates};
+use parts::sample;
+
 static TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 
@@ -26,7 +33,7 @@ fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
 }
 
 /// Busy percent of the graphics card as Task Manager counts it: the processes of one engine add up, the busiest engine wins.
-fn gpu_load() -> u32 {
+fn gpu_sample() -> u32 {
     use windows_sys::Win32::System::Performance::*;
     static QUERY: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
     let &Some((query, counter)) = QUERY.get_or_init(|| unsafe {
@@ -58,6 +65,24 @@ fn gpu_load() -> u32 {
     }
 }
 
+/// The GPU percent as the bar shows it: `gpu_sample` runs on a worker, this hands back the last answer. PDH costs
+/// about a millisecond and grows with the number of GPU processes, so the bar's thread must not pay it every second.
+fn gpu_load() -> u32 {
+    static LAST: Mutex<Option<u32>> = Mutex::new(None);
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    cached_sample(&LAST, &BUSY, gpu_sample)
+}
+
+/// Hand back `last`'s cached value while a worker runs `sample` to refresh it; `busy` keeps the refreshes from
+/// overlapping. The same shape as the network widget's `net_octets`: a slow system read stays off the caller's thread.
+fn cached_sample(last: &'static Mutex<Option<u32>>, busy: &'static std::sync::atomic::AtomicBool, sample: impl Fn() -> u32 + Send + 'static) -> u32 {
+    crate::shared::spawn_one(busy, move || {
+        let v = sample();
+        *last.lock().unwrap() = Some(v);
+    });
+    last.lock().unwrap().unwrap_or(0)
+}
+
 /// Instances are "pid_1_luid_A_B_phys_0_eng_3_engtype_3D": one engine is everything after the process id.
 fn busiest_engine(items: impl Iterator<Item = (String, f64)>) -> u32 {
     let mut sum = std::collections::HashMap::new();
@@ -75,50 +100,29 @@ mod gpu_tests {
         let v = [("pid_1_luid_A_eng_0_engtype_3D", 20.0), ("pid_2_luid_A_eng_0_engtype_3D", 30.0), ("pid_1_luid_A_eng_1_engtype_Copy", 40.0)];
         assert_eq!(super::busiest_engine(v.iter().map(|&(n, x)| (n.to_string(), x))), 50);
     }
-}
 
-static NET: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None); // (when, bytes in, bytes out) at the last look
-
-/// Bytes received and sent by the physical adapters that are up (virtual ones would count the same traffic twice).
-fn net_octets() -> (u64, u64) {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-    let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-    let (mut rx, mut tx) = (0u64, 0u64);
-    unsafe {
-        if GetIfTable2(&mut t) != 0 || t.is_null() {
-            return (0, 0);
+    #[test]
+    fn a_slow_read_is_handed_back_from_the_cache_while_a_worker_fills_it() {
+        static LAST: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        *LAST.lock().unwrap() = Some(7); // as if an earlier sample had landed
+        let start = std::time::Instant::now();
+        let v = super::cached_sample(&LAST, &BUSY, || { std::thread::sleep(std::time::Duration::from_millis(60)); 9 });
+        assert_eq!(v, 7, "the cached answer, not the slow sample");
+        assert!(start.elapsed() < std::time::Duration::from_millis(60), "the read did not wait for the slow sampler");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while *LAST.lock().unwrap() != Some(9) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
-        for r in rows.iter().filter(|r| r.OperStatus == 1 && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0) {
-            rx += r.InOctets;
-            tx += r.OutOctets;
-        }
-        FreeMibTable(t as _);
+        assert_eq!(*LAST.lock().unwrap(), Some(9), "the worker landed the slow sample in the background");
     }
-    (rx, tx)
 }
 
-/// A rate in at most 4 characters ("512B", "34K", "1.2M", "120M"), so the pill never needs more than `sample` gives it.
-fn rate(bytes: u64) -> String {
-    let b = bytes as f64;
-    if bytes < 1000 { format!("{bytes}B") }
-    else if b < 1000.0 * 1024.0 { format!("{:.0}K", b / 1024.0) }
-    else if b < 10.0 * 1048576.0 { format!("{:.1}M", b / 1048576.0) }
-    else { format!("{:.0}M", (b / 1048576.0).min(999.0)) }
-}
-
-fn net_text() -> String {
-    let (rx, tx) = net_octets();
-    let now = std::time::Instant::now();
-    let was = NET.lock().unwrap().replace((now, rx, tx));
-    let (down, up) = match was {
-        Some((t, r0, t0)) if now > t => {
-            let secs = (now - t).as_secs_f64();
-            ((rx.saturating_sub(r0) as f64 / secs) as u64, (tx.saturating_sub(t0) as f64 / secs) as u64)
-        }
-        _ => (0, 0),
-    };
-    format!("↓{} ↑{}", rate(down), rate(up))
+fn net_text(mode: u32) -> String {
+    static LAST: Mutex<Rates> = Mutex::new(None);
+    let unit = NetUnit::from_opt(mode);
+    let (down, up) = rates(&mut LAST.lock().unwrap(), net_octets()).unwrap_or((0, 0));
+    format!("↓{} ↑{}", format_rate(down, unit), format_rate(up, unit))
 }
 
 const HISTORY: usize = 6;
@@ -132,7 +136,7 @@ fn record(samples: &mut [u8; HISTORY], percent: u8) -> bool {
 }
 
 pub(crate) fn meter_width() -> i32 {
-    if crate::opt(Opt::CpuWidget) == 2 && !vert() { sc(30) } else { 0 }
+    if crate::opt(Opt::CpuWidget) == 2 && !vert() && !second::hides().widgets { sc(30) } else { 0 }
 }
 
 pub(crate) fn cpu_tip() -> String {
@@ -174,29 +178,6 @@ fn mem_load() -> u32 {
     m.dwMemoryLoad
 }
 
-/// The island's line, "CPU 12%  RAM 40%  ↓2K ↑15K", read at most once a second. It keeps its own last readings: the
-/// bar's pills keep theirs, and two readers of one pair would each measure only part of the interval.
-pub(crate) fn island_stats() -> String {
-    type Last = (std::time::Instant, (u64, u64), u64, u64, String);
-    static LAST: Mutex<Option<Last>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap();
-    let now = std::time::Instant::now();
-    if let Some(l) = last.as_ref().filter(|l| now.duration_since(l.0).as_millis() < 1000) {
-        return l.4.clone();
-    }
-    let (cpu, (rx, tx), mem) = (cpu_times(), net_octets(), mem_load());
-    let text = match last.as_ref() {
-        Some((t, c0, r0, t0, _)) => {
-            let secs = now.duration_since(*t).as_secs_f64().max(0.001);
-            let per_s = |b: u64, a: u64| (b.saturating_sub(a) as f64 / secs) as u64;
-            format!("CPU {}%   RAM {mem}%   ↓{} ↑{}", busy(*c0, cpu), rate(per_s(rx, *r0)), rate(per_s(tx, *t0)))
-        }
-        None => format!("CPU –   RAM {mem}%   ↓– ↑–"), // a rate needs two readings
-    };
-    *last = Some((now, cpu, rx, tx, text.clone()));
-    text
-}
-
 fn own() -> (Vec<String>, bool) {
     let mut changed = false;
     let mut v = Vec::new();
@@ -226,13 +207,22 @@ fn own() -> (Vec<String>, bool) {
     if crate::opt(Opt::GpuWidget) != 0 {
         v.push(format!("GPU {}%", gpu_load()));
     }
-    if crate::opt(Opt::NetWidget) != 0 {
-        v.push(net_text());
+    let net_mode = crate::opt(Opt::NetWidget);
+    static LAST_NET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LAST_NET.swap(net_mode, std::sync::atomic::Ordering::Relaxed) != net_mode {
+        SLOTS.lock().unwrap().clear();
+    }
+    if net_mode != 0 {
+        v.push(net_text(net_mode));
     }
     (v, changed)
 }
 
+/// What the bar being drawn or measured shows: nothing on another monitor's dock whose widgets are hidden.
 fn texts() -> Vec<String> {
+    if second::hides().widgets {
+        return Vec::new();
+    }
     let mut v = OWN.lock().unwrap().clone();
     v.extend(TEXTS.lock().unwrap().iter().cloned());
     v
@@ -268,47 +258,38 @@ fn parse(s: &str) -> Vec<String> {
 const PAD: i32 = 10; // inside a pill, each side
 const GAP: i32 = 4;
 
-/// The widest a built-in pill can get: a percentage is 0..100, so "CPU 100%" needs the room "CPU 9%" gets as well.
-fn sample(s: &str) -> &str {
-    if s.contains('\n') {
-        "CPU 100%\nRAM 100%" // the compact pill: each of its lines is measured at its own widest
-    } else if s.starts_with("CPU ") {
-        "CPU 100%"
-    } else if s.starts_with("RAM ") {
-        "RAM 100%"
-    } else if s.starts_with("GPU ") {
-        "GPU 100%"
-    } else if s.starts_with('↓') {
-        "↓999M ↑999M"
-    } else {
-        s // a mod's own text: no pattern to widen it to, the latch below keeps it from wobbling
-    }
-}
+type Latched = std::collections::BTreeMap<i32, Vec<i32>>;
+/// The pill widths by the digit cell they were latched at: bars on monitors of different scales must not reset each other's.
+static SLOTS: Mutex<Latched> = Mutex::new(Latched::new());
 
-/// (the digit cell the widths were latched at, the pill widths)
-static SLOTS: Mutex<(i32, Vec<i32>)> = Mutex::new((0, Vec::new()));
+/// The entry of `cell` for `n` pills, measured afresh for a new scale or face, or another set of widgets.
+fn latched(all: &mut Latched, cell: i32, n: usize) -> &mut Vec<i32> {
+    let widths = all.entry(cell).or_default();
+    if widths.len() != n {
+        *widths = vec![0; n];
+    }
+    widths
+}
 
 /// Pill widths for these texts: whole digit cells, and never smaller than a pill has already been in this run, so a value
 /// that gains or loses a digit (or a mod that rewrites its text) cannot resize anything on the bar.
 fn slots(dc: HDC, f: HFONT, t: &[String]) -> Vec<i32> {
     let cell = unsafe { text_size(dc, f, "0").0.max(1) };
-    let mut g = SLOTS.lock().unwrap();
-    if g.0 != cell || g.1.len() != t.len() {
-        *g = (cell, vec![0; t.len()]); // another scale or face, or another set of widgets: measure afresh
-    }
+    let mut all = SLOTS.lock().unwrap();
+    let widths = latched(&mut all, cell, t.len());
     for (i, s) in t.iter().enumerate() {
         let sam = sample(s);
-        let want = if sam.contains('\n') {
+        let want = if let Some(p) = winrust_common::mods::parts::decode(s) {
+            (unsafe { draw::content_width(dc, f, &p) }) + 2 * sc(PAD)
+        } else if sam.contains('\n') {
             sam.lines().map(|l| unsafe { text_size(dc, f, l).0 }).max().unwrap_or(0) + 2 * sc(PAD)
         } else {
             (unsafe { text_size(dc, f, sam).0 }) + 2 * sc(PAD)
         };
         let want = (want + cell - 1) / cell * cell; // a digit more is a whole cell, never half of one
-        if want > g.1[i] {
-            g.1[i] = want;
-        }
+        widths[i] = widths[i].max(want);
     }
-    g.1.clone()
+    widths.clone()
 }
 
 /// The width the widgets take on the bar (0 without any, or on a side bar).
@@ -327,33 +308,37 @@ pub(crate) fn width() -> i32 {
 }
 
 pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
+    if !vert() { paint_for(dc, x0, top, bot, style().glass(), bar_alpha()); }
+}
+
+pub(crate) unsafe fn paint_for(dc: HDC, x0: i32, top: i32, bot: i32, glass: bool, alpha: u8) {
     let meter = meter_width();
-    if meter > 0 {
-        paint_meter(dc, x0, (top + bot) / 2, meter);
-    }
+    if meter > 0 { paint_meter(dc, x0, (top + bot) / 2, meter); }
     let t = texts();
-    if t.is_empty() || vert() {
-        return;
-    }
+    if t.is_empty() { return; }
     let [_, f_small, _, _] = bar_fonts();
     let ws = slots(dc, f_small, &t); // the widths `width()` gave the layout: a pill keeps its size when it is repainted
     let mut x = x0 + meter + sc(GAP);
     let (pt, pb) = (top + sc(4), bot - sc(4));
     for (i, s) in t.iter().enumerate() {
         let w = ws.get(i).copied().unwrap_or(0);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        let r = RECT { left: x, top: pt, right: x + w, bottom: pb };
+        let pill = mix(pal().bg, pal().hover, 0.8);
+        if glass { crate::mac::wash(dc, r, 0.1, sc(8)); } else if alpha == 255 { fill(dc, r, pill, sc(8)); }
         SelectObject(dc, f_small);
-        if s.contains('\n') {
+        if let Some(p) = winrust_common::mods::parts::decode(s) {
+            draw::pill(dc, f_small, &p, RECT { left: x + sc(PAD), top: pt, right: x + w - sc(PAD), bottom: pb }, pill);
+        } else if s.contains('\n') {
             // the compact pill: one line per reading, each centred in its own half, never overlapping
             let slot = (pb - pt) / s.lines().count() as i32;
             for (k, l) in s.lines().enumerate() {
                 let lt = pt + k as i32 * slot;
-                text(dc, l, RECT { left: x, top: lt, right: x + w, bottom: lt + slot }, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(dc, l, RECT { top: lt, bottom: lt + slot, ..r }, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         } else {
-            text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
+            text(dc, s, r, pal().text, DT_CENTER);
         }
-        x += w + sc(GAP);
+        x = r.right + sc(GAP);
     }
 }
 
@@ -361,13 +346,14 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
 mod tests {
     #[test]
     fn rates_are_short() {
-        assert_eq!(super::rate(0), "0B");
-        assert_eq!(super::rate(999), "999B");
-        assert_eq!(super::rate(1000), "1K");
-        assert_eq!(super::rate(34 * 1024), "34K");
-        assert_eq!(super::rate(1_500_000), "1.4M");
-        assert_eq!(super::rate(120 * 1048576), "120M");
-        assert_eq!(super::rate(u64::MAX), "999M");
+        let rate = |b| super::format_rate(b, super::NetUnit::Auto);
+        assert_eq!(rate(0), "0B");
+        assert_eq!(rate(999), "999B");
+        assert_eq!(rate(1000), "1K");
+        assert_eq!(rate(34 * 1024), "34K");
+        assert_eq!(rate(1_500_000), "1.4M");
+        assert_eq!(rate(120 * 1048576), "120M");
+        assert_eq!(rate(u64::MAX), "999M");
     }
 
     #[test]
@@ -402,6 +388,16 @@ mod tests {
         assert_eq!(super::sample("RAM 7%"), "RAM 100%");
         assert_eq!(super::sample("CPU 100%"), "CPU 100%");
         assert_eq!(super::sample("12:30"), "12:30"); // a mod's own text is taken as it is
+    }
+
+    #[test]
+    fn bars_of_different_scales_keep_their_own_widths() {
+        let mut all = super::Latched::new();
+        super::latched(&mut all, 7, 2)[0] = 70;
+        super::latched(&mut all, 10, 2)[0] = 100;
+        assert_eq!(*super::latched(&mut all, 7, 2), [70, 0], "the other bar's scale leaves these alone");
+        assert_eq!(*super::latched(&mut all, 7, 3), [0, 0, 0], "another set of widgets");
+        assert_eq!(*super::latched(&mut all, 10, 2), [100, 0]);
     }
 
     #[test]

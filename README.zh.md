@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/HuhDept/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/HuhDept/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
   <a href="https://github.com/HuhDept/WinRust/releases"><img src="https://img.shields.io/github/downloads/HuhDept/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://trendshift.io/repositories/364300?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-364300"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust" alt="WinRust | Trendshift" width="127" height="28"></picture></a>
   <a href="https://github.com/HuhDept/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/HuhDept/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
@@ -24,12 +25,13 @@
   <a href="#装了些什么">包含内容</a> ·
   <a href="#基准测试">基准测试</a> ·
   <a href="#社区">社区</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+  <a href="https://discord.gg/5H4r7kBsxP">Discord</a> ·
+  <a href="CODE_SIGNING.md">Code signing policy</a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <b>简体中文</b> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.uk.md">Українська</a> · <a href="README.ja.md">日本語</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文（台灣）</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.tr.md">Türkçe</a></p>
 
-<p align="center"><img src="docs/screenshots/taskbar.webp" alt="正常主题下的 WinRust 桌面：顶部深色任务栏、应用图标、CPU 与内存小组件，以及干净的 Windows 11 壁纸" width="100%"></p>
+<p align="center"><img src="docs/screenshots/taskbar.webp" alt="正常主题下的 WinRust 桌面：蓝橙色壁纸上的 Rust Explorer 和设置，底部任务栏显示应用图标、CPU 与内存" width="100%"></p>
 
 > [!WARNING]
 > **请先读这里。** WinRust 会关闭 Windows 搜索、隐藏任务栏，还可以把资源管理器当作外壳关掉。exe 没有代码签名，SmartScreen 会报警。安装程序会先尝试创建还原点（仅在开启“系统保护”时有效，且 24 小时内最多一个），所以仍建议先在一台备用机器或虚拟机里试。
@@ -57,7 +59,7 @@
 
 ## 为什么选择 WinRust
 
-<p align="center"><b>185×</b> 搜索提速 · <b>46 MB</b> 外壳内存 · <b>9</b> 种样式 · <b>12</b> 种语言</p>
+<p align="center"><b>185×</b> 搜索提速 · <b>46 MB</b> 外壳内存 · <b>13</b> 种样式 · <b>14</b> 种语言</p>
 
 <table>
 <tr>
@@ -67,32 +69,31 @@
 </tr>
 <tr>
 <td width="33%" valign="top"><b>可逆</b><br>每项改动前都会保存原值，卸载时自动还原。一个按钮即可全部移除。</td>
-<td width="33%" valign="top"><b>随心定制</b><br>9 种样式和已保存外观，包括 Liquid Glass 的 Oxid 停靠栏（BETA）、任意配色、栏可放在任意边缘、支持 12 种语言。</td>
+<td width="33%" valign="top"><b>随心定制</b><br>13 种样式和已保存外观，包括 Liquid Glass 的 Oxid 停靠栏（BETA）、任意配色、栏可放在任意边缘、支持 14 种语言。</td>
 <td width="33%" valign="top"><b>一起参与</b><br>在 <a href="https://discord.gg/5H4r7kBsxP">Discord</a> 上用英语或俄语获取帮助、分享点子和桌面配置。</td>
 </tr>
 </table>
 
 ## 截图
 
-<p align="center"><img src="docs/screenshots/explorer.webp" alt="正常主题下的 Rust Explorer，显示标签页、快速访问、磁盘和 WinRustDemo 文件夹" width="100%"></p>
-<p align="center"><sub><b>Rust Explorer</b> · 标签页、快速访问和整洁的项目文件夹 — 正常主题</sub></p>
-
-<p align="center"><img src="docs/screenshots/task-manager.webp" alt="正常主题下的 WinRust 任务管理器性能页面，显示 CPU 图表、内存、磁盘、以太网和 GPU" width="100%"></p>
-<p align="center"><sub><b>任务管理器</b> · 性能页面：CPU、内存、磁盘、以太网和 GPU — 正常主题</sub></p>
-
-<p align="center"><img src="docs/screenshots/settings.webp" alt="正常主题下的 WinRust 设置首页，显示、声音、电源和存储、网络等彩色卡片" width="100%"></p>
-<p align="center"><sub><b>设置</b> · 显示、声音、电源、网络等一页搞定 — 正常主题</sub></p>
-
-<p align="center"><img src="docs/screenshots/notepad.webp" alt="正常主题下的 WinRust 记事本，显示演示笔记和标签栏" width="100%"></p>
-<p align="center"><sub><b>记事本</b> · 跟随 WinRust 主题的标签页编辑器 — 正常主题</sub></p>
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/screenshots/explorer.webp" alt="正常主题下的 Rust Explorer，显示标签页、快速访问、磁盘和 WinRustDemo 文件夹"><br><sub><b>Rust Explorer</b> · 标签页、快速访问和整洁的项目文件夹</sub></td>
+<td width="50%" valign="top"><img src="docs/screenshots/task-manager.webp" alt="正常主题下的 WinRust 任务管理器性能页面，显示 CPU 图表、内存、磁盘、以太网和 GPU"><br><sub><b>任务管理器</b> · 性能页面：CPU、内存、磁盘、以太网和 GPU</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/screenshots/settings.webp" alt="WinRust 设置的显示与系统总览页，包含侧边栏以及显示、声音、电源和存储、网络、Windows 更新和安全卡片"><br><sub><b>设置</b> · 侧边栏与显示和系统总览</sub></td>
+<td width="50%" valign="top"><img src="docs/screenshots/personalization.webp" alt="WinRust 设置的个性化页面，显示全部 13 种样式的预览"><br><sub><b>个性化</b> · 全部 13 种样式、自定义颜色、语言</sub></td>
+</tr>
+</table>
 
 ## 安装
 
 1. 从[最新版本](https://github.com/HuhDept/WinRust/releases/latest)下载 `WinRust.exe`（Windows 10/11，x64）。
 2. 以管理员身份运行它。
-3. 选择 **推荐** 并按 **安装**：磁盘分析、图片查看器和设置；不替换也不删除 Windows 的任何东西。其他组件在 **自己选择** 里挑。列表分为四部分：**外壳**（任务栏和替换资源管理器）、**替换 Windows 程序**（搜索、任务管理器、记事本、计算器等）、**不更改 Windows 的程序** 和 **Windows 清理**。勾选一开始与系统当前状态一致：勾上想要的，取消勾选已安装的组件即可移除。组件会按正确顺序安装；某个失败或被跳过不会中断其它组件，最后一页列出每个组件的结果。
+3. 安装窗口是一个小桌面：上面的每个窗口以及任务栏都是一个组件。点击想要的组件，然后按 **安装**。在没有 WinRust 的系统上，磁盘分析、图片查看器和设置已预先选中：它们不替换也不删除 Windows 的任何东西。点击已安装的组件即可移除它。在替换或删除 Windows 的任何东西之前，安装程序会说明将更改什么并询问。组件会按正确顺序安装；某个失败或被跳过不会中断其它组件，最后每个窗口都会显示自己的结果。
 
-**先试用：** 尚未安装任何组件时，第一页有 **免安装试用 15 分钟**：任务栏、开始菜单和快速设置从临时文件夹运行，结束后关闭，Windows 任务栏恢复。不会安装任何东西。
+**先试用：** 尚未安装任何组件时，窗口中有 **免安装试用 15 分钟**：任务栏、开始菜单和快速设置从临时文件夹运行，结束后关闭，Windows 任务栏恢复。不会安装任何东西。
 
 <details>
 <summary><b>更新、语言与更多安装说明</b></summary>
@@ -101,11 +102,13 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 
 如果 UAC 要求的是**另一个管理员**的密码，那么按用户保存的设置（启动项、计划任务、PowerShell 配置文件、搜索权限）仍然写到当前登录的用户名下，而不是你输入的那个管理员。安装程序判断不出当前用户时，会在改动任何东西之前停下。
 
-**自动更新：** 首次安装后，计划任务 `WinRust-update`（以 SYSTEM 运行，不弹 UAC）会在开机时和每天一次检查最新版本。它下载新的 `WinRust.exe`（以及版本单独附带的程序），用项目密钥签名的清单逐个校验文件（被篡改或未签名的版本会被拒绝）；然后新的 `WinRust.exe` 会替换与其内置版本不同的已安装程序。只替换已经安装过的文件。正在运行的程序会在下次启动（登录或重启）时换到新版本。日志：`%ProgramData%\plugin-launcher\install.log`（`autoupdate:` 开头的行）。想关掉它，就在「任务计划程序」里禁用 `WinRust-update` 任务；**全部移除**会删除这个任务。
+**自动更新：** 首次安装后，计划任务 `WinRust-update`（以 SYSTEM 运行，不弹 UAC）会在开机时及联网后每小时检查最新版本（并在后台触发 `rs-du` 的 30 天隔离区清理）。它下载新的 `WinRust.exe`（以及版本单独附带的程序），用项目密钥签名的清单逐个校验文件（被篡改或未签名的版本会被拒绝）；然后新的 `WinRust.exe` 会替换与其内置版本不同的已安装程序。只替换已经安装过的文件。正在运行的程序会在下次启动（登录或重启）时换到新版本。日志：`%ProgramData%\plugin-launcher\install.log`（`autoupdate:` 开头的行）。想关掉它，就在「任务计划程序」里禁用 `WinRust-update` 任务；**全部移除**会删除这个任务。
+
+**最新合并构建：** 每次推送到 `main` 都会在 **Actions → `build`** 上传 **`WinRust`**（x64）和 **`WinRust-arm64`** 产物，方便在正式版前测试已合并修复。
 
 **手动更新：** 从 releases 页面下载新的 `WinRust.exe`，以管理员身份运行，选要更新或安装的组件。更新时已安装的 `rust-explorer` 默认保持勾选。你的设置和保存下来的 Windows 原值都会保留。
 
-安装程序打开时是英文。右上角是语言下拉框（English、Русский、日本語、Português (Brasil)、简体中文、Čeština、Español、Deutsch、Français、Türkçe、繁體中文（没有译文的文本显示英文）），任务栏的齿轮里也有同一份列表（**任务栏设置 → 语言**），rust-settings 的「个性化」页里同样可以切换（**界面语言**）。选择保存在 `%ProgramData%\WinRust\lang.txt`（`en`、`ru`、`ja`、`pt`、`zh`、`cs`、`es`、`de`、`fr`、`tr`、`zh-TW`、`ko`）：所有正在运行的 WinRust 程序都会在一秒内切换，无需重启（窗口打开时生成的部分文字，比如菜单或列标题，会在下次打开时换成新语言）。
+安装程序打开时是英文。右上角是语言下拉框（English、Русский、日本語、Português (Brasil)、简体中文、Čeština、Español、Deutsch、Français、Türkçe、繁體中文（台灣）、한국어、Українська、العربية（没有译文的文本显示英文）），任务栏的齿轮里也有同一份列表（**任务栏设置 → 语言**），rust-settings 的「个性化」页里同样可以切换（**界面语言**）。选择保存在 `%ProgramData%\WinRust\lang.txt`（`en`、`ru`、`ja`、`pt`、`zh`、`cs`、`es`、`de`、`fr`、`tr`、`zh-TW`、`ko`、`uk`、`ar`）：所有正在运行的 WinRust 程序都会在一秒内切换，无需重启（窗口打开时生成的部分文字，比如菜单或列标题，会在下次打开时换成新语言）。
 
 </details>
 
@@ -136,44 +139,150 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 ## 装了些什么
 
 <details>
-<summary><b>展开全部组件及其对 Windows 的改动</b></summary>
+<summary><b>rust-search</b> · 覆盖全部 NTFS 驱动器的文件搜索，Alt+Space</summary>
+<br>
 
-| 插件 | 你会得到什么 | 它改动了 Windows 的什么 |
-|---|---|---|
-| **rust-search** | 覆盖全部 NTFS 驱动器的文件搜索，Alt+Space。配合 topbar 时 Win+R 打开它的「运行」模式：历史记录、文件夹补全（Tab）、Ctrl+Shift+Enter 以管理员身份运行。Win+S 和 Win+Q 也能打开搜索。文件结果上方有即时结果：计算器（`2+2*2`，Enter 复制）、按名称打开 Windows 工具和设置、`kill <名称>` 结束程序、你的模组里的命令。**模组商店**固定在开始菜单顶部（或输入 `mods`）：用 WinRust 模组语言写的社区模组（快捷键、搜索命令、定时器、对窗口 / 电池 / 剪贴板的响应、任务栏小组件、文本扩展；在沙盒中运行，安装前显示所需权限），经审核并签名的标有 **✓ 已审核**（[制作自己的模组](mods/README.md)）。要把文件夹排除在结果之外，请在 `%APPDATA%\WinRust\search-exclude.txt` 中每行填写一项：`D:\Builds`（该文件夹及其内容）、`W:`（整个驱动器）或 `node_modules`（任意位置的同名文件或文件夹）；下次搜索即生效。要停止索引某个驱动器，请在任务计划程序（管理员）中禁用对应的 `rs-search-<盘符>` 任务：重装和更新会保持其禁用状态。搜索文件内容：`text:phrase *.rs C:\folder`（扩展名和文件夹可省略，默认搜索用户配置文件夹）。读取纯文本、PDF 和 Office 文档，优先处理最近修改的文件。没有后台索引：首次搜索需要读取文件，可能耗时几分钟（杀毒软件会在打开时逐个扫描），之后只需几秒。记录的内容保存在 `%LOCALAPPDATA%\rs-search\content.bin`（几十万个文件约占几百 MB）。 | 关闭 Windows 搜索服务、拦截 SearchHost.exe、隐藏任务栏搜索框 |
-| **rtaskmgr-win32** | 任务管理器（Ctrl+Shift+Esc 打开它） | `taskmgr.exe` 被重定向到它（系统文件本身不动）。同时装 **rs-du** 磁盘清理。**加速**页里有一批自愿开启、可逆的开关：游戏 / 工作配置文件（停止后台服务、关闭启动器或同步类应用，之后再把它们启动回来；游戏配置开启期间，占满一个核心的后台程序会进入效率模式）、清理内存备用缓存（立即，或 topbar 运行时自动）、拦截 Windows 开始菜单、小组件和「手机连接」的进程、用每周一次的 `winget upgrade` 代替第三方更新器、给构建缓存和游戏库加 Defender 排除项、更快的 NTFS（不记录最后访问时间、不用 8.3 短名）、广告拦截 hosts 文件、减少后台活动（商店应用不在后台运行、不在电脑间分享更新、启动项不再延迟），以及关闭基于虚拟化的安全性和内存完整性（游戏更快，内核防护变弱；会先询问）。**启动项**页还会列出登录/启动任务和第三方自启动服务，并给出它们各自拖慢了最近几次启动多少（用 Windows 自己的启动日志）。**什么在变慢**页显示驱动耗时（DPC/中断）、无响应的窗口、慢磁盘和启动耗时。卸载会把这一切改回去 |
-| **topbar** | Windows 11 风格的任务栏：窗口、时钟、音量、各种菜单。没有资源管理器时也会弹出通知；可以隐藏搜索、任务视图和齿轮按钮；还有宽搜索框、文字大小设置和触摸键盘按钮。新选项：图标居中；每个显示器的任务栏只显示本屏窗口；多窗口点击显示预览；PrtSc 截取区域；可关闭 Alt+Tab 悬停选择和商店横幅。点击通知可查看全文，网络列表中有 VPN 按钮。 v0.8.7 起：拖动窗口时预览贴靠位置；没有 Explorer 时也能用 Win+方向键；从任务视图按钮使用虚拟桌面；应用的跳转列表；拖到应用按钮上的文件用该应用打开；快速设置中的 VPN 磁贴和音量合成器；点击灵动岛日期打开日历；锁定、睡眠或关机前先确认；可选的回收站按钮和 GPU 小组件；托盘图标大小和图标间距。 Win+Shift+S 打开工具栏：以截图或视频方式截取区域、窗口或全屏；Win+Shift+R 开始和结束录制（带电脑声音的 MP4，保存在 `Videos\Screen Recordings`）。 | 隐藏系统任务栏。同时装 **reshell**（快捷键：Win+Ctrl+1/2/3 和 Win+\` 切换桌面（Win+1..9 打开栏上的应用按钮）、Win+D 显示桌面、Win+I 打开设置、Win+E 打开文件管理器；栏挂了它会把任务栏找回来）、**rs-du**，以及 PowerShell 配置文件里的一段（`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat；没装就什么都不做）。齿轮（或任务栏右键菜单里的**任务栏设置**）打开一个设置窗口，左侧是分区：主题与颜色（样式、栏和 WinRust 窗口的任何颜色、栏的不透明度）、已保存的外观（保存自己的一套外观并在其间切换）、位置与大小（底部 / 顶部 / 左侧 / 右侧、自动隐藏、栏、图标和文字的大小）、任务栏按钮（居中或像 Windows 10 那样靠左、开始按钮放在最左角、显示哪些按钮）、窗口与通知（吸附、平铺、每个显示器都有任务栏、Alt+Tab）、语言和重置；更改立即生效，也可以用键盘操作（方向键、Enter、Tab、Esc）。应用按钮可拖动调整顺序。另外：开始菜单按其中的文件夹对应用分组（固定的应用在上方，其余应用仍然列出）；启用宽搜索框后可直接在框中输入，结果在其上方打开；内置 CPU 和内存小组件；每个附加显示器的任务栏可以显示各自选定的托盘图标；拖动窗口时点击中键可将其移到下一个显示器。 |
-| **rust-explorer** | 带标签页的文件管理器和桌面。左侧窗格包含回收站、WSL 和 OneDrive；可在终端 / VS Code 中打开；可选所有文件夹使用同一窗口；支持与手机互相复制文件。 F11 全屏、Ctrl+Y 重做、后台删除到回收站、`\\server` 共享列表、固定网络文件夹、保存和恢复桌面图标布局。 | 文件夹和驱动器在它里面打开；**资源管理器不再是外壳**（topbar 出问题时它会自己回来）。全新安装时，会在能备份原值的前提下调整 InventorySvc 和 DoSvc 的启动设置，以及 svchost 分组阈值。它自带的复制引擎（SSD 上同时复制多个文件、大文件用无缓冲方式、进度显示在状态行）和右键菜单的**压缩为 ZIP**（用满所有核心）/ **解压到这里**（ZIP 和 7z），都是我们自己的 ZIP 引擎；`.zip` 像文件夹一样打开（浏览、往外复制、直接打开里面的文件）。其它程序里的「在文件夹中显示」会选中该文件（对于常见文件夹：下载、文档、桌面、图片、音乐、视频以及已固定的文件夹，即使没有打开窗口也可以）；鼠标的「后退 / 前进」键可用；右键单击桌面可以隐藏桌面图标、调整图标和文字的大小，或打开显示设置和个性化；桌面和文件夹的菜单还能在该文件夹以管理员身份打开命令提示符或 PowerShell；手机和相机显示在 Portable devices 下（浏览、打开文件）。需要 topbar |
-| **rust-explorer-app** | 仅 rust-explorer 文件管理器，与常规 Windows 任务栏一起使用（开始菜单中的「WinRust Explorer」）；不需要 topbar。位于「自己选择」的「不更改 Windows 的程序」部分 | 除文件和快捷方式外不做任何更改 |
-| **wiztree** | 磁盘占用图（开始菜单里的「WinRust Disk」） | 除了一个文件和一个快捷方式，什么都不改 |
-| **photoview** | 一个很快的图片查看器 | 把它加到「打开方式」里（不会成为默认程序） |
-| **wintools** | 自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、播放器和通知弹窗。只能格式化、调整大小和删除非系统卷；只显示自己的通知 | 跟随所选的 WinRust 样式。通过 IFEO 替换记事本、计算器、regedit、事件查看器、设备管理器、磁盘管理和 Windows Media Player；卸载后恢复 |
-| **rust-settings** | 用 Rust 写的设置：显示（分辨率、刷新率）、声音（音量）、电源计划和驱动器空间、按应用调音量和选设备、夜间模式、拖动排列显示器、网络适配器、每个适配器上的 Wi-Fi（密码或 802.1X）、VPN 和代理、移动热点（名称、密码）、蓝牙、应用、Windows 更新、磁盘清理、主题、快捷键概览、关于。**右键菜单** 页面可以关闭各程序添加到右键菜单的项目（可恢复，文件管理器重启后生效）。蓝牙文件传输、每个网卡的收发流量、程序的大小和安装日期。**安全**页面显示防病毒和防火墙状态，可运行快速、全面或文件夹扫描、更新病毒定义，并显示最近的检测记录以及 SmartScreen、内存完整性、安全启动和 TPM 的状态；关闭保护会打开 Windows 自带的窗口。 **动态壁纸：**“个性化”页面列出你在 Wallpaper Engine 订阅的视频壁纸，并在桌面图标后面播放（可按显示器分别设置，支持音量、速度、填充或适应、游戏和全屏时暂停）；不支持场景和网页壁纸。也可以添加自己的视频（**“添加视频…”**）。 | 除了一个文件和一个快捷方式，什么都不改。Win+I 和栏上的菜单会打开这个窗口而不是 Windows 设置（只有少数罕见页面仍然打开系统自带的） |
-| **rust-shortcuts** | 快捷键设置（开始菜单里的「WinRust Shortcuts」）：统一查看与调整注册表中 6 个 WinRust 工具（`rust-search`、`topbar`、`rust-explorer`、`rtaskmgr-win32`、`photoview`、`wiztree`）的全局热键和窗口内快捷键，支持按键录制、冲突检测、实时热生效与一键恢复默认。刻意不包含在 `%APPDATA%\WinRust\shortcuts.txt` 中的内容：标准 Windows/对话框/系统外壳快捷键（`Ctrl+C`/`X`/`V`/`A`、`Esc`、`Shift+Delete`、`Alt+Tab`、`Win+1..9` 等）、`wintools`、`rust-settings` 以及 `rust-search` 模组热键。 | 除了一个文件、一个快捷方式和 `%APPDATA%\WinRust\shortcuts.txt`，什么都不改。 |
-| **debloat** | 关闭：遥测、诊断、Copilot、Recall、开始菜单广告、后台 Edge | 服务和注册表策略；旧值会被保存，卸载时还原。**仅命令行：** `install debloat --yes` |
-| **purge** | 像 Tiny11 那样移除捆绑的垃圾：Clipchamp、新闻、天气、Xbox 覆盖层、Teams、Cortana、小组件、Skype 等等，外加遥测任务 | **不可逆，无法撤销。** 应用会对所有用户和镜像一并移除；应用商店、设置、开始菜单和运行库保留。先运行 `purge.exe`：它只列出清单。**仅命令行：** `install purge --yes`（OneDrive 和 Edge：`purge.exe --apply --onedrive --edge`） |
+配合 topbar 时 Win+R 打开它的「运行」模式：历史记录、文件夹补全（Tab）、Ctrl+Shift+Enter 以管理员身份运行。Win+S 和 Win+Q 也能打开搜索。文件结果上方有即时结果：计算器（`2+2*2`，Enter 复制）、按名称打开 Windows 工具和设置、`kill <名称>` 结束程序、你的模组里的命令。**模组商店**固定在开始菜单顶部（或输入 `mods`）：用 WinRust 模组语言写的社区模组（快捷键、搜索命令、定时器、对窗口 / 电池 / 剪贴板的响应、任务栏小组件、文本扩展；在沙盒中运行，安装前显示所需权限），经审核并签名的标有 **✓ 已审核**（[制作自己的模组](mods/README.md)）。要把文件夹排除在结果之外，请在 `%APPDATA%\WinRust\search-exclude.txt` 中每行填写一项：`D:\Builds`（该文件夹及其内容）、`W:`（整个驱动器）或 `node_modules`（任意位置的同名文件或文件夹）；下次搜索即生效。要停止索引某个驱动器，请在任务计划程序（管理员）中禁用对应的 `rs-search-<盘符>` 任务：重装和更新会保持其禁用状态。搜索文件内容：`text:phrase *.rs C:\folder`（扩展名和文件夹可省略，默认搜索用户配置文件夹）。读取纯文本、PDF 和 Office 文档，优先处理最近修改的文件。没有后台索引：首次搜索需要读取文件，可能耗时几分钟（杀毒软件会在打开时逐个扫描），之后只需几秒。记录的内容保存在 `%LOCALAPPDATA%\rs-search\content.bin`（几十万个文件约占几百 MB）。
+
+**对 Windows 的改动：** 关闭 Windows 搜索服务、拦截 SearchHost.exe、隐藏任务栏搜索框
+
+</details>
+
+<details>
+<summary><b>rtaskmgr-win32</b> · 任务管理器（Ctrl+Shift+Esc 打开它）</summary>
+<br>
+
+**对 Windows 的改动：** `taskmgr.exe` 被重定向到它（系统文件本身不动）。同时装 **rs-du** 磁盘清理（30 天隔离区会由每小时更新任务在后台清理，不带盘符的 `--restore` / `--purge` 会处理所有盘符）。设置中也支持关闭结束多个进程或进程树时的确认弹窗。**加速**页里有一批自愿开启、可逆的开关：游戏 / 工作配置文件（停止后台服务、关闭启动器或同步类应用，之后再把它们启动回来；游戏配置开启期间，占满一个核心的后台程序会进入效率模式）、清理内存备用缓存（立即，或 topbar 运行时自动）、让已最小化的程序保持安静（topbar 运行时采用效率模式和较低的内存优先级，还原窗口后立即全速）、拦截 Windows 开始菜单、小组件和「手机连接」的进程、用每周一次的 `winget upgrade` 代替第三方更新器、给构建缓存和游戏库加 Defender 排除项、更快的 NTFS（不记录最后访问时间、不用 8.3 短名）、广告拦截 hosts 文件、减少后台活动（商店应用不在后台运行、不在电脑间分享更新、启动项不再延迟、Defender 计划扫描以低优先级运行），以及关闭基于虚拟化的安全性和内存完整性（游戏更快，内核防护变弱；会先询问）。**启动项**页还会列出登录/启动任务和第三方自启动服务，并给出它们各自拖慢了最近几次启动多少（用 Windows 自己的启动日志）。**什么在变慢**页显示驱动耗时（DPC/中断）、无响应的窗口、慢磁盘和启动耗时。卸载会把这一切改回去
+
+</details>
+
+<details>
+<summary><b>topbar</b> · Windows 11 风格的任务栏：窗口、时钟、音量、各种菜单</summary>
+<br>
+
+没有资源管理器时也会弹出通知；可以隐藏搜索、任务视图和齿轮按钮；还有宽搜索框、文字大小设置和触摸键盘按钮。新选项：图标居中；每个显示器的任务栏只显示本屏窗口；多窗口点击显示预览；PrtSc 截取区域；可关闭 Alt+Tab 悬停选择和商店横幅。点击通知可查看全文，网络列表中有 VPN 按钮。 v0.8.7 起：拖动窗口时预览贴靠位置；没有 Explorer 时也能用 Win+方向键；从任务视图按钮使用虚拟桌面；应用的跳转列表；拖到应用按钮上的文件用该应用打开；快速设置中的 VPN 磁贴和音量合成器；点击灵动岛日期打开日历；锁定、睡眠或关机前先确认；可选的回收站按钮和 GPU 小组件；托盘图标大小和图标间距。 Win+Shift+S 打开工具栏：以截图或视频方式截取区域、窗口或全屏；Win+Shift+R 开始和结束录制（带电脑声音的 MP4，可另外加入麦克风，保存在 `Videos\Screen Recordings`）。
+
+**对 Windows 的改动：** 隐藏系统任务栏。同时装 **reshell**（快捷键：Win+Ctrl+1/2/3 和 Win+\` 切换桌面（Win+1..9 打开栏上的应用按钮）、Win+D 显示桌面、Win+I 打开设置、Win+E 打开文件管理器；栏挂了它会把任务栏找回来）、**rs-du**，以及 PowerShell 配置文件里的一段（`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat；没装就什么都不做）。同时安装了 **rust-settings** 时，**任务栏设置** 会打开 WinRust 设置中的 **Topbar** 页面（8 卡片布局、实时预览、原生栏菜单编辑器以及时钟和音量图标显示开关）。未安装 **rust-settings** 时，齿轮（或任务栏右键菜单里的**任务栏设置**）打开独立设置窗口，左侧是分区：主题与颜色（样式、栏和 WinRust 窗口的任何颜色、栏的不透明度）、已保存的外观（保存自己的一套外观并在其间切换）、位置与大小（底部 / 顶部 / 左侧 / 右侧、自动隐藏、栏、图标和文字的大小）、任务栏按钮（居中或像 Windows 10 那样靠左、开始按钮放在最左角、显示哪些按钮）、窗口与通知（吸附、平铺、每个显示器都有任务栏、Alt+Tab）、语言和重置；更改立即生效，也可以用键盘操作（方向键、Enter、Tab、Esc）。应用按钮可拖动调整顺序。另外：开始菜单按其中的文件夹对应用分组（固定的应用在上方，其余应用仍然列出）；启用宽搜索框后可直接在框中输入，结果在其上方打开；内置 CPU 和内存小组件；每个附加显示器的任务栏可以显示各自选定的托盘图标；拖动窗口时点击中键可将其移到下一个显示器。还会安装 [View Bar Spotify](plugins/view-bar-spotify/README.md)，在任务栏上显示正在播放的歌曲（`viewbar` 打开，`viewbar off` 关闭）。
+
+</details>
+
+<details>
+<summary><b>rust-explorer</b> · 带标签页的文件管理器和桌面</summary>
+<br>
+
+左侧窗格包含回收站、WSL 和 OneDrive；可在终端 / VS Code 中打开；可选所有文件夹使用同一窗口；支持与手机互相复制文件。 F11 全屏、Ctrl+Y 重做、后台删除到回收站、`\\server` 共享列表、固定网络文件夹、保存和恢复桌面图标布局、右键拖拽菜单（拖到回收站或可执行文件时会弹出确认），以及锁定驱动器的 BitLocker 解锁提示。
+
+**对 Windows 的改动：** 文件夹和驱动器在它里面打开；**资源管理器不再是外壳**（topbar 出问题时它会自己回来）。全新安装时，会在能备份原值的前提下调整 InventorySvc 和 DoSvc 的启动设置，以及 svchost 分组阈值。它自带的复制引擎（SSD 上同时复制多个文件、大文件用无缓冲方式、进度显示在状态行）和右键菜单的**压缩为 ZIP**（用满所有核心）/ **解压到这里**（ZIP 和 7z），都是我们自己的 ZIP 引擎；`.zip` 像文件夹一样打开（浏览、往外复制、直接打开里面的文件）。其它程序里的「在文件夹中显示」会选中该文件（对于常见文件夹：下载、文档、桌面、图片、音乐、视频以及已固定的文件夹，即使没有打开窗口也可以）；鼠标的「后退 / 前进」键可用；右键单击桌面可以隐藏桌面图标、调整图标和文字的大小，或打开显示设置和个性化；桌面和文件夹的菜单还能在该文件夹以管理员身份打开命令提示符或 PowerShell；手机和相机显示在 Portable devices 下（浏览、打开文件）。需要 topbar
+
+</details>
+
+<details>
+<summary><b>rust-explorer-app</b> · 仅 rust-explorer 文件管理器，与常规 Windows 任务栏一起使用（开始菜单中的「WinRust Explorer」）；不需要 topbar</summary>
+<br>
+
+**对 Windows 的改动：** 除文件和快捷方式外不做任何更改
+
+</details>
+
+<details>
+<summary><b>wiztree</b> · 磁盘占用图（开始菜单里的「WinRust Disk」）</summary>
+<br>
+
+**对 Windows 的改动：** 除了一个文件和一个快捷方式，什么都不改
+
+</details>
+
+<details>
+<summary><b>photoview</b> · 一个很快的图片查看器</summary>
+<br>
+
+**对 Windows 的改动：** 把它加到「打开方式」里（不会成为默认程序）
+
+</details>
+
+<details>
+<summary><b>wintools</b> · 自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、播放器和通知弹窗</summary>
+<br>
+
+只能格式化、调整大小和删除非系统卷；只显示自己的通知
+
+**对 Windows 的改动：** 跟随所选的 WinRust 样式。通过 IFEO 替换记事本、计算器、regedit、事件查看器、设备管理器、磁盘管理和 Windows Media Player；卸载后恢复
+
+</details>
+
+<details>
+<summary><b>rust-settings</b> · 用 Rust 写的设置</summary>
+<br>
+
+用 Rust 写的设置：显示（分辨率、刷新率）、声音（音量）、电源计划和驱动器空间、按应用调音量和选设备、夜间模式、**Topbar** 设置（安装 `topbar` 时）、拖动排列显示器、网络适配器、每个适配器上的 Wi-Fi（密码或 802.1X）、VPN 和代理、移动热点（名称、密码）、蓝牙、应用、Windows 更新、磁盘清理、主题、快捷键概览、关于。**右键菜单** 页面可以关闭各程序添加到右键菜单的项目（可恢复，文件管理器重启后生效）。蓝牙文件传输、每个网卡的收发流量、程序的大小和安装日期。**安全**页面显示防病毒和防火墙状态，可运行快速、全面或文件夹扫描、更新病毒定义，并显示最近的检测记录以及 SmartScreen、内存完整性、安全启动和 TPM 的状态；关闭保护会打开 Windows 自带的窗口。 **动态壁纸：**“个性化”页面列出你在 Wallpaper Engine 订阅的视频壁纸，并在桌面图标后面播放（可按显示器分别设置，支持音量、速度、填充或适应、游戏和全屏时暂停）；不支持场景和网页壁纸。也可以添加自己的视频（**“添加视频…”**）。
+
+**WinRust 风格终端：**“个性化”中的开关让 Windows 终端里的 cmd 和 PowerShell 使用当前风格的颜色，打开 cmd 时显示徽标和系统信息（通过 AutoRun 值实现，关闭开关即删除）。
+
+**对 Windows 的改动：** 除了一个文件和一个快捷方式，什么都不改。Win+I 和栏上的菜单会打开这个窗口而不是 Windows 设置（只有少数罕见页面仍然打开系统自带的）
+
+</details>
+
+<details>
+<summary><b>rust-shortcuts</b> · 快捷键设置（开始菜单里的「WinRust Shortcuts」）</summary>
+<br>
+
+快捷键设置（开始菜单里的「WinRust Shortcuts」）：统一查看与调整注册表中 6 个 WinRust 工具（`rust-search`、`topbar`、`rust-explorer`、`rtaskmgr-win32`、`photoview`、`wiztree`）的全局热键和窗口内快捷键，支持按键录制、冲突检测、实时热生效与一键恢复默认。刻意不包含在 `%APPDATA%\WinRust\shortcuts.txt` 中的内容：标准 Windows/对话框/系统外壳快捷键（`Ctrl+C`/`X`/`V`/`A`、`Esc`、`Shift+Delete`、`Alt+Tab`、`Win+1..9` 等）、`wintools`、`rust-settings` 以及 `rust-search` 模组热键。
+
+**对 Windows 的改动：** 除了一个文件、一个快捷方式和 `%APPDATA%\WinRust\shortcuts.txt`，什么都不改。
+
+</details>
+
+<details>
+<summary><b>debloat</b> · 关闭：遥测（包括其计划任务）、诊断、Copilot、Recall、开始菜单广告、后台 Edge</summary>
+<br>
+
+**对 Windows 的改动：** 服务、计划任务和注册表策略；旧值会被保存，卸载时还原。**仅命令行：** `install debloat --yes`
+
+</details>
+
+<details>
+<summary><b>purge</b> · 像 Tiny11 那样移除捆绑的垃圾 · <b>不可逆，无法撤销</b></summary>
+<br>
+
+像 Tiny11 那样移除捆绑的垃圾：Clipchamp、新闻、天气、Xbox 覆盖层、Cortana、小组件、Skype 等等，外加遥测任务
+
+**对 Windows 的改动：** **不可逆，无法撤销。** 应用会对所有用户和镜像一并移除；应用商店、设置、开始菜单和运行库保留。先运行 `purge.exe`：它只列出清单。**仅命令行：** `install purge --yes`（OneDrive、Edge 以及 Outlook、Teams 等常用应用：`purge.exe --apply --onedrive --edge --all`）
+
+</details>
 
 在 WinRust 桌面的空白处右键单击并启用**图标菜单使用 WinRust 主题**，即可让图标右键菜单的顶层与当前外观一致。该选项默认关闭，下次打开菜单时生效。Shell 命令和扩展子菜单保留原生行为；自绘菜单项的扩展仍会自行绘制。
 
-每一处改动都是可逆的：卸载会把原来的值放回去。
-
-</details>
+除 `purge` 外，每一处改动都是可逆的：卸载会把原来的值放回去。
 
 ## 样式
 
 栏左端的齿轮打开**任务栏设置**；在它的**主题**页选一个样式，会立刻应用到栏、文件管理器（rust-explorer）和搜索窗口（Alt+Space）：
 
-| 样式 | 外观 |
-|---|---|
-| **正常** | Windows 11 蓝，栏在底部 |
-| **终端** | 黑底绿字，Consolas，直角 |
-| **悬浮停靠** | 居中的胶囊形浮动栏；最大化的窗口占满整屏，浮动栏滑到它们上面再回到下边缘 |
-| **平铺** | 顶部一条细栏，琥珀色点缀，圆角同「正常」；「平铺窗口」把打开的窗口并排放好 |
-| **白色道路** | 浅象牙色配金色：栏、面板和 rust-settings 背后是淡淡的多边形三角形，有些用金色勾边 |
-| **红宝石** | 深石榴红配明亮的红宝石色点缀：平滑的上下渐变，带一层柔和光泽，出现在栏和面板背后 |
-| **Windows 98** (BETA) | 经典灰色配藏青色点缀，直角，Tahoma。目前仅包含颜色、圆角和字体，尚无 3D 斜面边框 |
-| **Windows 7** (BETA) | 类 Aero 毛玻璃蓝配白色文字 |
-| **Oxid** (BETA; [@bloodyhill](https://github.com/bloodyhill)) | 在 GPU 上渲染的 Liquid Glass 停靠栏与面板；玻璃效果可关闭 |
+<table>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/normal.webp" alt="正常"><br><b>正常</b><br><sub>Windows 11 蓝，栏在底部</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/terminal.webp" alt="终端"><br><b>终端</b><br><sub>黑底绿字，Consolas，直角</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/dock.webp" alt="悬浮停靠"><br><b>悬浮停靠</b><br><sub>居中的胶囊形浮动栏；最大化的窗口占满整屏，浮动栏滑到它们上面再回到下边缘</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/tiling.webp" alt="平铺"><br><b>平铺</b><br><sub>顶部一条细栏，琥珀色点缀，圆角同「正常」；「平铺窗口」把打开的窗口并排放好</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/road.webp" alt="白色道路"><br><b>白色道路</b><br><sub>浅象牙色配金色：栏、面板和 rust-settings 背后是淡淡的多边形三角形，有些用金色勾边</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/ruby.webp" alt="红宝石"><br><b>红宝石</b><br><sub>深石榴红配明亮的红宝石色点缀：平滑的上下渐变，带一层柔和光泽，出现在栏和面板背后</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win98.webp" alt="Windows 98"><br><b>Windows 98</b> (BETA)<br><sub>经典灰色配藏青色点缀，直角，Tahoma。任务栏和资源管理器带 3D 斜面边框</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win7.webp" alt="Windows 7"><br><b>Windows 7</b><br><sub>类 Aero 毛玻璃蓝配白色文字</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win11-light.webp" alt="Windows 11 浅色"><br><b>Windows 11 浅色</b><br><sub>Windows 11 的浅灰配蓝色强调色</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/win11-dark.webp" alt="Windows 11 深色"><br><b>Windows 11 深色</b><br><sub>Windows 11 的深灰配浅蓝强调色</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/oxid.webp" alt="Oxid"><br><b>Oxid</b> (BETA; <a href="https://github.com/bloodyhill">@bloodyhill</a>)<br><sub>在 GPU 上渲染的 Liquid Glass 停靠栏与面板；玻璃效果可关闭</sub></td>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/sakura.webp" alt="樱花"><br><b>樱花</b><br><sub>淡粉色，由粉到淡紫的柔和渐变</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><img src="docs/screenshots/styles/lagoon.webp" alt="泻湖"><br><b>泻湖</b><br><sub>深青色，由绿到蓝的渐变</sub></td>
+</tr>
+</table>
 
 <details>
 <summary><b>已保存外观、主题文件与预览透明度</b></summary>
@@ -271,13 +380,18 @@ flowchart LR
     rsshell["rs-shell"]
     search["rust-search"]
     launcher["rs-launcher"]
+    oxid["oxid-settings"]
+    spotify["view-bar-spotify"]
   end
 
   subgraph tools["应用与工具"]
     taskmgr["rtaskmgr-win32"]
     rsdu["rs-du"]
+    wiztree["wiztree"]
+    photoview["photoview"]
     wintools["wintools"]
     settings["rust-settings"]
+    wallpaper["rs-wallpaper"]
     shortcuts["rust-shortcuts"]
   end
 
@@ -288,12 +402,17 @@ flowchart LR
   installer --> wintools
   installer --> settings
   installer --> shortcuts
+  installer --> wiztree
+  installer --> photoview
 
   topbar --> reshell
   topbar --> rsdu
+  topbar --> oxid
+  topbar --> spotify
   explorer --> rsshell
   search --> launcher
   taskmgr --> rsdu
+  settings --> wallpaper
 ```
 
 所有组件都内嵌在同一个安装程序中，并按依赖顺序安装。每个插件都会保存它修改过的 Windows 原值，卸载时可以完整还原。
@@ -305,7 +424,7 @@ src/            安装程序（plugin-launcher.exe）
   main.rs         插件表 PLUGINS：名字、文案、安装/卸载函数对、图标
   install/        每个插件改了什么、怎么撤销（一个插件一个文件）
   cli.rs, ui.rs   命令行和窗口；两者调用同一批安装函数
-common/         winrust-common：语言切换（t!/tf!: 12 种语言）、UI 样式和配色、reg.exe 输出解析、NTFS MFT 读取
+common/         winrust-common：语言切换（t!/tf!: 14 种语言）、UI 样式和配色、reg.exe 输出解析、NTFS MFT 读取
 plugins/        所有插件的源码，每个都是独立的 crate
 ReShell/        reshell（桌面快捷键、topbar 的安全网），随 topbar 一起装
 payload.txt     内嵌进安装程序的 exe，以及构建产物放哪里
@@ -316,15 +435,15 @@ scripts/        构建、更新、发布
 
 ### 添加一种语言
 
-`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어")` 和 `tf!(…)` 会返回当前语言的文本。俄文和英文必填，其余可选（`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`），缺省时显示英文。语言列表就是 `common/src/lib.rs` 里的 `Lang`。
+`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", ko: "한국어", uk: "українська")` 和 `tf!(…)` 会返回当前语言的文本。俄文和英文必填，其余可选（`ja:`, `pt:`, `zh:`, `cs:`, `es:`, `de:`, `fr:`, `tr:`, `tw:`, `ko:`, `uk:`），缺省时显示英文。语言列表就是 `common/src/i18n.rs` 里的 `Lang`。
 
 ### 构建
 
-需要 Windows x64、Rust stable（1.88+）和 MSVC 工具链。
+需要 Windows x64、Rust stable（1.95+）和 MSVC 工具链。
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
-产物：`target\release\plugin-launcher.exe`，所有插件都在里面。先关掉正在运行的安装程序。测试：`cargo test --workspace`（以及在 `plugins\rust-search` 里跑 `cargo test`）。CI 在每次推送时跑同样的步骤（`.github/workflows/build.yml`）。
+产物：`target\release\plugin-launcher.exe`，所有插件都在里面。先关掉正在运行的安装程序。测试：`cargo test --workspace`（以及在 `plugins\rust-search` 里跑 `cargo test`）。CI 在每次推送时会为 x64 和 ARM64 跑同样的步骤（`.github/workflows/build.yml`）。
 
 | 脚本 | 做什么 |
 |---|---|
@@ -342,7 +461,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
 plugin-launcher list
 plugin-launcher install <plugin>... --yes (一个或多个名字，或者 `all` 表示默认组件；不带 --yes 时只打印警告)
-plugin-launcher update <plugin>|all        (从 exe 旁边的 payload\ 重装)
+plugin-launcher update <plugin>|all        (在 cargo target\release 构建中从 payload\ 重装)
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (全部移除)
 plugin-launcher try [分钟]               (从临时文件夹试用任务栏 15 分钟，之后一切恢复原样)

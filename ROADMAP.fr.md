@@ -6,6 +6,19 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 
 ## Terminé
 
+### Après v0.8.9
+
+- **Programmes discrets en arrière-plan** (*testé ; jamais lancé sur un système réel, gain non mesuré*) : une nouvelle option de la page Vitesse, désactivée par défaut : les programmes dont toutes les fenêtres sont réduites passent en mode efficacité avec une priorité mémoire plus basse, et retrouvent leur pleine vitesse dès qu’une fenêtre est restaurée.
+
+### v0.8.9
+
+- **Nouveautés de la barre** (*compilé, testé ; jamais lancé sur un système réel*) : le dock Oxid sur chaque écran (#2024), une alerte de batterie faible sans l’Explorateur (#2104), les captures avec défilement (#1854), l’épinglage et les outils au pixel dans la capture (#1438), le format de l’horloge, les dates lunaires, les jours fériés et le numéro de semaine, des rappels que l’on peut reporter, des tuiles Ne pas déranger et clair / sombre, le mélangeur depuis le menu du haut-parleur, les boutons des programmes sous les aperçus, l’export et l’import sélectif des réglages (#1579), un autre programme pour Démarrer ou la touche Win (#2150), la barre atténuée au repos, l’ancrage entre deux écrans, les titres sur une barre latérale ; les styles Windows 7 et 98 avec verre Aero, bouton Démarrer rond et reliefs 3D.
+- **Autres nouveautés** (*compilé, testé ; jamais lancé sur un système réel*) : une nouvelle apparence des Paramètres avec vue d’ensemble et recherche, le mode d’alimentation, le seuil de l’économiseur et les actions du capot ; rust-explorer : chemins de plus de 260 caractères, affichage et tri propres à chaque dossier, groupement par type, vue compacte, fichiers récents, Ctrl+Maj+T, SHA-256, Nouveau > Raccourci, un thème à lui ; les NPU dans le Gestionnaire des tâches ; l’analyse des disques ReFS ; l’installateur en petit bureau de composants ; les mises à jour depuis les Paramètres ; l’ukrainien et un espagnol complet ; ARM64 natif en compilant les sources.
+- **Mémoire et vitesse** (*mesuré sur un seul PC avec une carte NVIDIA, un panneau ouvert dans son propre processus*) : 178 → 133 Mo pour les réglages rapides d’Oxid et 58 → 7 Mo sans verre ; les panneaux fermés ne laissent plus d’images en mémoire, les images copiées sont gardées compressées ; la barre, le Gestionnaire des tâches et les Paramètres lisent les données lentes dans des threads.
+- **Moins de travail en arrière-plan** (*testé ; jamais lancé sur un système réel*) : la mise à jour est une tâche planifiée lancée une fois par heure, et non plus un programme qui ne se termine jamais ; l’index de recherche est enregistré quand le journal des modifications a avancé de 16 Mo (avant : toutes les 10 minutes, environ 50 Mo à chaque fois) ; la barre vérifie la langue de saisie 4 fois par seconde au lieu de 12, sauf avec une disposition chinoise ; debloat désactive les tâches de télémétrie et `background` met les analyses planifiées de Defender en priorité basse, les deux de façon réversible.
+- **Nettoyeur de disque rs-du** (*testé ; DISM et powercfg jamais lancés*) : deux nouveaux éléments, seulement sur demande : les anciens composants de Windows (DISM) et un fichier de veille prolongée réduit de moitié (le démarrage rapide reste, la veille prolongée disparaît) ; les gros fichiers sont dits « non modifiés » au lieu de « non ouverts » quand Windows n’enregistre pas les dates d’accès.
+- **Corrections** (*testé ; jamais lancé sur un système réel*) : debloat écrivait quatre suggestions de Démarrer et des Paramètres sous des noms que Windows ne lit pas ; annuler la page Vitesse n’échoue plus quand un programme a été désinstallé avec son service de mise à jour ; le profil Jeu ne ralentit plus le jeu après Alt+Tab ; la suppression avec traces laisse les listes du Registre qui citent aussi d’autres chemins ; la fenêtre de mise à jour vient plus tard au lieu de disparaître quand un jeu est au premier plan.
+
 ### v0.8.8
 
 - **Également nouveau** (*compilé, testé ; jamais lancé sur un système réel*) : outil de capture avec annotations et OCR, ancrage en quarts, groupes d’ancrage, gestes à trois doigts, choix de l’écran de la barre principale, export et import des apparences, recherche dans les réglages de la barre, menu Bluetooth, indicateur de volume ; rust-explorer : volet des détails, fenêtre de copie avec pause, menu Partager, choix de la portée de recherche ; rust-shortcuts ; corrections de la mise à jour automatique.
@@ -88,7 +101,7 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 
 ### v0.5.7
 - **Charge réduite :** topbar suit événements WinEvent, met en cache ID/icônes, dessine fond/polices une fois ; surveillance pointeur seulement si nécessaire. CPU inactif 6,3 → 0,5 ms/s. rs-launcher termine SearchHost sur événement (6,3 ms/s → 0, 800 → 110 handles, 12,7 → 1,4 Mo privés). rs-shell sans reg.exe/snapshots (2,1 ms/s → 0). Gestionnaire des tâches vérifie toutes les 5 s ; index recherche 12 → 10 octets. *mesuré dans README*
-- **Assistant d’installation :** assistant sombre, Express ou Custom, progression/résultats. *compilé ; captures vérifiées sauf progression*
+- **Fenêtre d’installation :** petit bureau où chaque fenêtre et la barre des tâches est un composant : un clic choisit ou supprime, avertissements avant tout remplacement, progression et résultats sur les mêmes fenêtres. *compilé ; vérifié par captures, installation complète pas encore testée*
 - Paramètres ouverts sans Explorer ; Win+R, Win+X et recherche Démarrer fonctionnent via composants dédiés. *compilé, installé ; touches non vérifiées*
 - Communauté : chinois simplifié (#104), touche Win ignorée (#119), aperçus nets (#128), jeton utilisateur (#114).
 
@@ -121,14 +134,14 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 - **photoview** : visionneuse WIC, rotation EXIF, entrée « Ouvrir avec ». *exécuté ; orientations 5 et 7 non vérifiées*
 - **wintools** (non installé par défaut) : bloc-notes, calculatrice, registre, événements, périphériques, gestion disques non système, lecteur multimédia, notifications/historique. *compilé, tests ; fenêtres ouvertes une fois, actions non essayées*
 - **debloat** : services/règles télémétrie, Copilot, Recall, pubs, Edge arrière-plan ; annulation dans `%ProgramData%\winrust-debloat\undo.txt`. *dry-run seulement*
-- **purge** : retire applis Store et tâches télémétrie ; OneDrive/Edge sur option. Irréversible, journal `%ProgramData%\winrust-purge\removed.txt`. Liste par défaut, `--ask`, `--apply`. *tests, dry-run ; application non essayée*
+- **purge** : retire applis Store et tâches télémétrie ; OneDrive/Edge sur option, applis d’usage courant (Outlook, Teams…) seulement avec `--all` (#2568). Irréversible, journal `%ProgramData%\winrust-purge\removed.txt`. Liste par défaut, `--ask`, `--apply`. *tests, dry-run ; application non essayée*
 
 ## À venir (dans l’ordre)
 
 0. **Personnalisation du shell par scripts** (#39, à la Windhawk) : la boutique de mods pour commandes et scripts est en place (voir ci-dessus). Prochaine étape : fonctions de script pour la barre, le menu Démarrer et le gestionnaire de fichiers ; cela nécessite d’abord un bac à sable et une API stable des composants du shell.
 0. **Téléphones dans rust-explorer : le reste** (#2) : parcourir un téléphone et ouvrir ses fichiers fonctionne (#19, via le shell), et le menu contextuel du volet gauche permet d’éjecter un lecteur. La copie vers et depuis le téléphone est faite (#160). Restent : déplacer (Couper colle une copie), tester en conditions réelles la suppression et le glisser-déposer, et ajouter une icône de retrait sécurisé dans la zone de notification (le menu de la barre l’a déjà).
 0. **Désépingler en faisant glisser un bouton hors de la barre** (#6) : le réordonnancement par glisser-déposer existe (#73), mais pas le désépinglage en faisant glisser une épingle hors de la barre.
-0. **Thèmes Windows 98 / 7, le reste** (#101) : couleurs, angles et police sont faits ; les biseaux 3D en relief / en creux et les séparateurs gravés ne sont pas encore dessinés.
+0. **Thèmes Windows 98 / 7, le reste** (#101) : la barre, ses panneaux et l’explorateur ont les biseaux et le verre ; les Paramètres, le gestionnaire des tâches et la recherche restent plats.
 0. **Win+.** (#65) : panneau emoji sans Explorer (Win+V dispose déjà de notre historique du presse-papiers). C’est une fonction du shell Windows ; il faut donc créer notre propre panneau.
 0. **topbar : conserver les arguments des épingles** (#79) : épingler une application en cours d’exécution perd ses arguments, ce qui fusionne les profils de navigateur en une seule épingle ; il manque aussi le choix de fenêtre lorsqu’une application en a plusieurs. Une pull request est la bienvenue.
 0. **topbar : Snap Assist** (#78) : zone de dépôt plus large, aperçu pendant le déplacement et étape de suggestions de Windows 11 lors de l’ancrage des fenêtres. Une pull request est la bienvenue.

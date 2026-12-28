@@ -2,6 +2,7 @@
 //! (split out of main.rs; shares its items through `super::*`).
 
 use super::*;
+use winrust_common::edits::{CTRL_BACKSPACE, delete_word};
 
 /// F4 / Ctrl+L / Alt+D: the address box, its text selected.
 pub(super) fn address_focus() {
@@ -34,44 +35,30 @@ pub(super) fn search_focus() {
     update_search_hint();
 }
 
-/// Ctrl+Backspace in an edit box (it arrives as WM_CHAR 0x7F): deletes back to the start of the previous word.
-pub(super) unsafe fn delete_word(h: HWND) {
-    unsafe {
-        let (mut a, mut b) = (0u32, 0u32);
-        SendMessageW(h, EM_GETSEL, &mut a as *mut u32 as usize, &mut b as *mut u32 as isize);
-        if a == b {
-            let n = GetWindowTextLengthW(h) as usize;
-            let mut buf = vec![0u16; n + 1];
-            GetWindowTextW(h, buf.as_mut_ptr(), n as i32 + 1);
-            let mut i = a as usize;
-            while i > 0 && buf[i - 1] == b' ' as u16 { i -= 1; }
-            while i > 0 && buf[i - 1] != b' ' as u16 { i -= 1; }
-            SendMessageW(h, EM_SETSEL, i, a as isize);
-        }
-        SendMessageW(h, EM_REPLACESEL, 1, w("").as_ptr() as isize);
-    }
-}
-
 /// Rename box subclass: Ctrl+Backspace plus layered-desktop refresh while typing.
 pub(super) unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if m == WM_WINDOWPOSCHANGING && !desk() {
+        if m == WM_WINDOWPOSCHANGING {
             ui::clamp_rename_pos(lp);
         }
-        if m == WM_CHAR && wp == 0x7F {
+        if m == WM_CHAR && wp == CTRL_BACKSPACE {
             delete_word(h);
             if desk() { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }
             return 0;
         }
         if m == WM_LABEL_FULL {
             // the thumbnail view shows a shortened label: replace what the list put in the box with the whole name
-            let (name, sel) = *Box::from_raw(lp as *mut (Vec<u16>, usize));
+            let (name, sel) = wm::LABEL_FULL.take(wp);
             SetWindowTextW(h, name.as_ptr());
             SendMessageW(h, EM_SETSEL, 0, sel as isize);
             return 1;
         }
         let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(LABEL_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp);
-        if desk() && matches!(m, WM_CHAR | WM_KEYDOWN | WM_KEYUP | WM_PASTE | WM_CUT) { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }
+        if desk() && (matches!(m, WM_CHAR | WM_KEYDOWN | WM_KEYUP | WM_PASTE | WM_CUT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE) || m == 0x00B1 /* EM_SETSEL */) {
+            HideCaret(h);
+            desk_alpha::reset_blink();
+            desk_alpha::request_render(ST.with_borrow(|st| st.list));
+        }
         r
     }
 }
@@ -83,7 +70,7 @@ pub(super) unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: 
             if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 0); }
             return 0; // WM_CHAR swallowed so there is no beep
         }
-        if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
+        if m == WM_CHAR && wp == CTRL_BACKSPACE { delete_word(h); return 0; }
         CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp)
     }
 }

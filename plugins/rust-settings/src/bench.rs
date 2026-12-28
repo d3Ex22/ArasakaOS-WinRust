@@ -1,7 +1,7 @@
 //! The settings app on the render bench (tools/render-bench), with `ARASAKA_BENCH` set:
 //!   rust-settings --snapshot <dir>
 //! opens hidden on fixed pages, one per kind of page (displays, sound, network, apps, personalization, about), with every
-//! kind of row, and writes each page without touching the machine's settings. Not drawing code.
+//! kind of row, and the overview, and writes each page without touching the machine's settings. Not drawing code.
 use super::*;
 
 /// Two screens side by side, the main one on the left.
@@ -25,6 +25,9 @@ pub fn pages() -> Vec<Page> {
     let adapter = net::Adapter {
         name: "Ethernet".into(),
         desc: "Arasaka 2.5GbE Controller".into(),
+        guid: String::new(),
+        if_index: 0,
+        ipv6_if_index: 0,
         wifi: false,
         up: true,
         speed: 2_500_000_000,
@@ -32,6 +35,7 @@ pub fn pages() -> Vec<Page> {
         ipv6: vec![],
         gateway: vec!["192.168.1.1".into()],
         dns: vec!["192.168.1.1".into()],
+        static_dns: vec![],
         mac: "00-1A-2B-3C-4D-5E".into(),
         traffic: (4_831_838_208, 1_073_741_824),
         dhcp: true,
@@ -51,10 +55,10 @@ pub fn pages() -> Vec<Page> {
     pages[1].rows = vec![
         head(t!("Вывод", "Output", fr: "Sortie", ja: "出力", pt: "Saída", zh: "输出")),
         Row::Cycle(t!("Устройство вывода", "Output device", fr: "Périphérique de sortie", ja: "出力デバイス", pt: "Dispositivo de saída", zh: "输出设备").into(), || "Kiroshi Audio Pro (USB)".into(), Op::Nop),
-        Row::Slider(t!("Громкость", "Volume", fr: "Volume", ja: "音量", pt: "Volume", zh: "音量").into(), audio::Src::Out),
+        Row::Slider(t!("Громкость", "Volume", fr: "Volume", ja: "音量", pt: "Volume", zh: "音量").into(), Dial::Sound(audio::Src::Out)),
         Row::Switch(t!("Без звука", "Mute", fr: "Muet", ja: "ミュート", pt: "Silenciar", zh: "静音").into(), off, Op::Nop),
         head(t!("Громкость приложений", "Volume per app", fr: "Volume par application", ja: "アプリごとの音量", pt: "Volume por app", zh: "应用音量")),
-        Row::Slider("Arasaka Media Player - lecture d'une très longue liste".into(), audio::Src::Mic),
+        Row::Slider("Arasaka Media Player - lecture d'une très longue liste".into(), Dial::Sound(audio::Src::Mic)),
     ];
     pages[NET_PAGE].rows = vec![
         head("Ethernet"),
@@ -65,18 +69,18 @@ pub fn pages() -> Vec<Page> {
         wifi("Night City Free Wi-Fi", 48, false),
         wifi("Kang Tao", 12, false),
     ];
-    let app = |name: &str, version: &str, kb: u32, date: &str| crate::ext::App { name: name.into(), search_name: name.to_lowercase(), version: version.into(), uninstall: String::new(), date: date.into(), kb, icon: None };
+    let app = |name: &str, version: &str, kb: u32, date: &str| crate::ext::App { name: name.into(), search_name: name.to_lowercase(), version: version.into(), uninstall: String::new(), date: date.into(), kb, location: String::new(), icon: None };
     pages[APPS_PAGE].rows = [app("Arasaka Sync", "4.2.1", 131_482, "20261002"), app("Kiroshi Optics Calibration Suite for Night City Mercenaries", "1.0", 2_150, ""), app("Militech Arsenal", "12.0", 3_565_158, "20260618")]
         .iter()
-        .map(|a| Row::Item(a.name.clone(), crate::app_info(a), Cmd::Uninstall(String::new(), None)))
+        .map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(String::new(), None)))
         .collect();
-    pages[7].rows = vec![
+    pages[PERSONAL_PAGE].rows = vec![
         head(t!("Оформление", "Appearance", fr: "Apparence", ja: "外観", pt: "Aparência", zh: "外观")),
         Row::Switch(t!("Тёмная тема для приложений", "Dark theme for apps", fr: "Thème sombre pour les applications", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题").into(), on, Op::Nop),
         Row::Switch(t!("Эффекты прозрачности", "Transparency effects", fr: "Effets de transparence", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果").into(), off, Op::Nop),
-        Row::Menu(menu::Entry { name: "Arasaka Shell Extension".into(), clsid: String::new(), on: true }),
+        Row::Menu(menu::Entry { name: "Arasaka Shell Extension".into(), subtitle: "ArasakaOS".into(), clsid: String::new(), on: true, details: vec![] }),
     ];
-    pages[10].rows = vec![
+    pages[ABOUT_PAGE].rows = vec![
         head(t!("Устройство", "Device", fr: "Appareil", ja: "デバイス", pt: "Dispositivo", zh: "设备")),
         Row::Info(t!("Имя компьютера", "Computer name", fr: "Nom de l'ordinateur", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名").into(), "ARASAKA-TOWER".into()),
         Row::Info(t!("Оперативная память", "Memory", fr: "Mémoire", ja: "メモリ", pt: "Memória", zh: "内存").into(), "32,0 GB".into()),
@@ -88,9 +92,12 @@ pub fn pages() -> Vec<Page> {
 pub unsafe fn shoot(hwnd: HWND, out: &str) {
     unsafe {
         winrust_common::bench::lay_out(hwnd);
-        for (i, name) in [(0, "display"), (1, "sound"), (NET_PAGE, "network"), (APPS_PAGE, "apps"), (7, "personalization"), (10, "about")] {
-            APP.with_borrow_mut(|a| (a.page, a.scroll, a.hover) = (i, 0, None));
-            winrust_common::bench::settle(std::time::Duration::from_millis(200), std::time::Duration::from_secs(4));
+        let settle = || winrust_common::bench::settle(std::time::Duration::from_millis(200), std::time::Duration::from_secs(4));
+        settle();
+        winrust_common::bench::shoot(hwnd, out, "settings-app-overview");
+        for (i, name) in [(0, "display"), (1, "sound"), (NET_PAGE, "network"), (APPS_PAGE, "apps"), (PERSONAL_PAGE, "personalization"), (ABOUT_PAGE, "about")] {
+            APP.with_borrow_mut(|a| (a.home, a.page, a.scroll, a.hover) = (false, i, 0, None));
+            settle();
             winrust_common::bench::shoot(hwnd, out, &format!("settings-app-{name}"));
         }
     }

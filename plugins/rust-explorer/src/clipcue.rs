@@ -6,7 +6,6 @@
 use super::*;
 use std::collections::HashSet;
 
-pub const WM_CLIPCUE: u32 = WM_APP + 12; // posted by WM_CLIPBOARDUPDATE: read the clipboard again (not inside the notification, the clipboard may still be busy)
 pub const NONE: u8 = 0;
 pub const COPY: u8 = 1;
 pub const CUT: u8 = 2;
@@ -33,6 +32,13 @@ pub fn any() -> bool { CLIP.with_borrow(|(set, _)| !set.is_empty()) }
 pub unsafe fn listen(h: HWND) {
     windows_sys::Win32::System::DataExchange::AddClipboardFormatListener(h);
     refresh();
+}
+
+/// The window closes and the program ends. Files it has put on the clipboard stay there, as in Explorer: until now the
+/// clipboard only had a pointer to them in this program.
+pub unsafe fn leave(h: HWND) {
+    windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h);
+    let _ = sh::when_free(|| windows::Win32::System::Ole::OleFlushClipboard()); // does nothing if they are someone else's
 }
 
 /// Takes the files on the clipboard and repaints the list when the cue changed.

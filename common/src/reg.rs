@@ -84,12 +84,22 @@ pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
     set_value(path, name, REG_DWORD, &v.to_le_bytes()).is_ok()
 }
 
+/// Deletes an existing value natively, reporting whether this call actually removed it.
+/// `Ok(true)` = deleted by this call; `Ok(false)` = already missing; `Err(rc)` = Win32 error code.
+pub fn delete_existing_value(path: &str, name: &str) -> Result<bool, u32> {
+    use windows_sys::Win32::{Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND}, System::Registry::RegDeleteKeyValueW};
+    let Some((root, sub)) = split(path) else { return Err(ERROR_INVALID_PARAMETER) };
+    let rc = unsafe { RegDeleteKeyValueW(root, sub.as_ptr(), w(name).as_ptr()) };
+    match rc {
+        0 => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        _ => Err(rc),
+    }
+}
+
 /// Deletes a value natively. true when it is gone (also when it never existed).
 pub fn delete_value(path: &str, name: &str) -> bool {
-    use windows_sys::Win32::{Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND}, System::Registry::*};
-    let Some((root, sub)) = split(path) else { return false };
-    let rc = unsafe { RegDeleteKeyValueW(root, sub.as_ptr(), w(name).as_ptr()) };
-    rc == 0 || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND
+    delete_existing_value(path, name).is_ok()
 }
 
 /// Every value of a key as (name, type, data); empty when the key is missing.
@@ -133,6 +143,16 @@ pub fn text(ty: u32, b: &[u8]) -> Option<String> {
 /// A REG_SZ / REG_EXPAND_SZ read natively (not expanded); None when missing or of another type.
 pub fn get_text(path: &str, name: &str) -> Option<String> {
     raw(path, Some(name)).and_then(|(ty, b)| text(ty, &b))
+}
+
+/// The strings of a REG_MULTI_SZ value; empty when it is missing or of another type.
+pub fn get_multi(path: &str, name: &str) -> Vec<String> {
+    raw(path, Some(name)).filter(|(ty, _)| *ty == 7).map(|(_, b)| multi(&b)).unwrap_or_default()
+}
+
+fn multi(b: &[u8]) -> Vec<String> {
+    let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    u.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
 /// Writes a REG_SZ value natively (`name` "" = the key's default value). true when the write worked.
@@ -191,7 +211,9 @@ pub fn dword(out: &str) -> Option<u32> {
 pub const SID_ENV: &str = "WINRUST_SID";
 
 pub fn valid_sid(s: &str) -> bool {
-    s.starts_with("S-1-") && s.len() > 4 && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'S')
+    s.strip_prefix("S-1-").is_some_and(|rest| {
+        rest.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// A reg.exe key argument aimed at the user `sid`: `HKCU\x` becomes `HKU\<sid>\x`. Anything else (HKLM, values, flags) is unchanged.
@@ -215,6 +237,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn splits_a_multi_string() {
+        let bytes: Vec<u8> = "en-US\0ja\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(multi(&bytes), ["en-US", "ja"]);
+        assert!(multi(&[]).is_empty());
+    }
+
+    #[test]
     fn aims_hkcu_at_the_given_user() {
         assert_eq!(for_user(r"HKCU\Software\X", "S-1-5-21-1-2-3-1001"), r"HKU\S-1-5-21-1-2-3-1001\Software\X");
         assert_eq!(for_user("HKEY_CURRENT_USER", "S-1-5-21-9"), r"HKU\S-1-5-21-9");
@@ -222,6 +251,9 @@ mod tests {
         assert_eq!(for_user(r"HKCUX\a", "S-1-5-21-9"), r"HKCUX\a");
         assert_eq!(for_user("/v", "S-1-5-21-9"), "/v");
         assert!(valid_sid("S-1-5-21-1-2-3-1001") && !valid_sid("S-1-5-x; calc") && !valid_sid(""));
+        for bad in ["S-1-", "S-1-S", "S-1--", "S-1-5-", "S-1-5--21"] {
+            assert!(!valid_sid(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -253,7 +285,9 @@ mod tests {
         assert_eq!(values(k), [("a".to_string(), 4, 0x8000_0001u32.to_le_bytes().to_vec())]);
         assert!(set_text(k, "s", "hello 世界") && get_text(k, "s").as_deref() == Some("hello 世界"));
         assert!(set_text(k, "", "default text") && get_text(k, "").as_deref() == Some("default text"));
-        assert!(delete_value(k, "a") && get_dword(k, "a").is_none());
+        assert_eq!(delete_existing_value(k, "a"), Ok(true));
+        assert!(get_dword(k, "a").is_none());
+        assert_eq!(delete_existing_value(k, "a"), Ok(false), "already gone reports false");
         assert!(delete_value(k, "a"), "already gone counts as done");
         unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, w(r"Software\winrust-reg-test-5c1d").as_ptr()) };
         assert!(values(r"HKCU\Software\no-such-key-winrust").is_empty());

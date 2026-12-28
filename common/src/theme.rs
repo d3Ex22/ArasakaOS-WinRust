@@ -1845,7 +1845,7 @@ pub fn tokens(f: Family) -> Tokens {
 /// writes whatever else differs from the old colours, so the screen does not change.
 type Migration = (Style, Family, &'static str, &'static [(usize, u32)]);
 
-const MIGRATION: [Migration; 11] = [
+const MIGRATION: [Migration; 14] = [
     (Style::Normal, Family::Corpo, "arasaka", &[]),
     (Style::Terminal, Family::Netrunner, "arasaka", &[(7, 0xF2C6CB)]),
     (Style::Dock, Family::Holo, "maelstrom", &[]),
@@ -1854,9 +1854,12 @@ const MIGRATION: [Migration; 11] = [
     (Style::Ruby, Family::Corpo, "arasaka", &[(1, 0x2E0A10), (2, 0x3C0C15)]),
     (Style::Win98, Family::Netrunner, "maelstrom", &[(6, 0xF2F2F2), (7, 0x8A8A8A)]),
     (Style::Win7, Family::NeonStreet, "voodoo", &[]),
+    (Style::Win7Dark, Family::Corpo, "arasaka", &[]),
     (Style::Win11Light, Family::Corpo, "trauma", &[]),
     (Style::Win11Dark, Family::Corpo, "arasaka", &[]),
     (Style::Mac, Family::Holo, "maelstrom", &[]),
+    (Style::Sakura, Family::Corpo, "trauma", &[]),
+    (Style::Lagoon, Family::Holo, "maelstrom", &[]),
 ];
 
 /// The setup that shows what a WinRust style and colors.txt showed. Without colors.txt the palette's own colours
@@ -1903,10 +1906,9 @@ fn nearest(s: &Setup) -> Style {
     match s.family {
         _ if PALETTES[s.palette].light => Style::Road,
         Family::Netrunner => Style::Terminal,
-        Family::NeonStreet => Style::Win7,
         Family::Holo => Style::Dock,
         Family::Corpo if PALETTES[s.palette].id == "kangtao" => Style::Tiling,
-        Family::Corpo => Style::Normal,
+        Family::Corpo | Family::NeonStreet => Style::Normal,
     }
 }
 
@@ -1926,10 +1928,10 @@ fn load() -> (Setup, bool) {
         return (migrate(Style::parse(&s), [u32::MAX; 7]), true);
     }
     let (s, read) = load_file();
-    (followed(s, style::following_look()), read)
+    (followed(s, style::shown_look()), read)
 }
 
-/// "Follow Windows" shows its template's look; the bars stay where look.txt puts them.
+/// "Follow Windows" shows its template's look, a program with its own style that one; the bars stay where look.txt puts them.
 fn followed(file: Setup, template: Option<Setup>) -> Setup {
     match template {
         Some(t) => Setup { layout: file.layout, ..t },

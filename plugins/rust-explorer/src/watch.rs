@@ -1,16 +1,15 @@
 //! The open folder follows its changes without polling: the shell tells the window (SHChangeNotifyRegister) and holds no
 //! handle on the folder, so renaming a parent or ejecting the drive still works. Those notices come from the shell
 //! Explorer's change server: without a shell Explorer (ArasakaOS, or WinRust once it replaced Explorer) a watch is never
-//! told, and like a path with no ID list the folder's write time is polled instead: only while the window is in front,
-//! with one refresh when it comes back, so a folder window at rest costs nothing.
+//! told, and like a share or a path with no ID list the folder is polled instead: only while the window is in front, with
+//! one look when it comes back, so a folder window at rest costs nothing.
 use super::*;
+use crate::wm::WM_FOLDERCHANGED;
 use std::cell::Cell;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 
-/// Posted by the shell: wp = the notice, lp = our process id (SHCNRF_NewDelivery).
-pub(super) const WM_FOLDERCHANGED: u32 = WM_APP + 18;
 pub(super) const POLL_TIMER: usize = 11;
-pub(super) const SETTLE_TIMER: usize = 13;
+pub(super) const SETTLE_TIMER: usize = 14;
 const POLL_MS: u32 = 1500;
 const SETTLE_MS: u32 = 200; // a copy of many files is one reload, not one per file
 
@@ -25,8 +24,7 @@ thread_local! {
 /// Watches `dir` for window `h`, in place of the folder shown before.
 pub(super) fn follow(h: HWND, dir: &Path) {
     stop(h);
-    if !followed(dir) { return; }
-    let id = if shell_notices() { unsafe { register(h, dir) } } else { 0 };
+    let id = if local(dir) && shell_notices() { unsafe { register(h, dir) } } else { 0 };
     ID.set(id);
     POLLING.set(id == 0);
     poll(h, in_front(h));
@@ -36,7 +34,7 @@ fn in_front(h: HWND) -> bool {
     unsafe { GetForegroundWindow() == h }
 }
 
-/// Whether the folder's write time is polled now: a window without the shell's notices, while it is in front.
+/// Whether the folder is polled now: a window without the shell's notices, while it is in front.
 fn polls(polling: bool, minimized: bool, foreground: bool) -> bool {
     polling && !minimized && foreground
 }
@@ -57,19 +55,17 @@ fn shell_notices() -> bool {
     !winrust_common::proc::shell_explorers().is_empty()
 }
 
-/// WM_ACTIVATE. Coming to the front, a polled folder catches up on what changed meanwhile, and a watch whose Explorer has
-/// gone since (WinRust replaces it after the sign-in) is never told again, so the folder is polled from now on.
+/// WM_ACTIVATE. A folder coming to the front catches up on what changed meanwhile, and a watch whose Explorer has gone
+/// since (WinRust replaces it after the sign-in) is never told again, so the folder is polled from now on.
 pub(super) fn activated(h: HWND, active: bool) {
     if active && ID.get() != 0 && !shell_notices() { follow(h, &cur_dir()); }
     poll(h, active);
-    if active && POLLING.get() && unsafe { IsIconic(h) } == 0 { unsafe { refresh_if_changed(h) }; }
+    if active && unsafe { IsIconic(h) } == 0 { unsafe { refresh_if_changed(h) }; }
 }
 
-/// Folders that follow their changes: not This PC, a zip, a phone or a network folder (a dead share would stall the window).
-pub(super) fn followed(dir: &Path) -> bool {
-    if this_pc(dir) || in_zip() || sh::is_portable(&dir.to_path_buf()) || dir.to_string_lossy().starts_with(r"\\") { return false; }
-    let root: PathBuf = dir.components().take(2).collect();
-    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) != 4 } // DRIVE_REMOTE
+/// A folder on a local disk: not This PC, a zip, a phone or a share.
+fn local(dir: &Path) -> bool {
+    !this_pc(dir) && !in_zip() && !sh::is_portable(&dir.to_path_buf()) && on_network(dir) == Some(false)
 }
 
 /// The shell's watch on `dir` (not its subfolders), 0 when it cannot watch it.
@@ -105,7 +101,13 @@ pub(super) fn changed(h: HWND, wp: WPARAM, lp: LPARAM) {
     }
 }
 
-/// SETTLE_TIMER: reload, unless a drag, a menu or a name box is open: the timer then tries again.
+/// What was read could not be shown (a drag, a menu, a name box): the poll comes back by itself, a watched folder is read
+/// again shortly.
+pub(super) fn again(h: HWND) {
+    if ID.get() != 0 { unsafe { SetTimer(h, SETTLE_TIMER, SETTLE_MS, None) }; }
+}
+
+/// SETTLE_TIMER: the folder is read again; the timer stays until it could be.
 pub(super) fn settle(h: HWND) {
     if unsafe { refresh_now(h) } { unsafe { KillTimer(h, SETTLE_TIMER) }; }
 }

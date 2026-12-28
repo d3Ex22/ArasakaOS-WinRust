@@ -6,17 +6,20 @@ mod bench;
 mod boost;
 mod data;
 mod draw;
+mod events;
 mod gpu;
 mod hw;
 mod model;
 mod net;
 mod perf;
 mod res;
+mod restart;
 mod single;
 mod startup;
 mod store;
 mod suspect;
 mod sys;
+mod tray_icon;
 mod typeahead;
 mod ui;
 
@@ -37,7 +40,7 @@ use winapi::um::winuser::*;
 fn net_selftest(out: &str) {
     use std::io::{Read, Write};
     let report = (|| -> Result<String, String> {
-        let ses = net::start().ok_or(t!("не удалось запустить ETW-сессию (нужны права администратора)", "could not start the ETW session (administrator rights needed)", ja: "ETW セッションを開始できませんでした (管理者権限が必要です)", pt: "não foi possível iniciar a sessão ETW (são necessários direitos de administrador)", zh: "无法启动 ETW 会话（需要管理员权限）", es: "no se pudo iniciar la sesión ETW (se necesitan permisos de administrador)", de: "ETW-Sitzung konnte nicht gestartet werden (Administratorrechte erforderlich)", fr: "impossible de démarrer la session ETW (droits d’administrateur requis)", tr: "ETW oturumu başlatılamadı (yönetici izni gerekiyor)", tw: "無法啟動 ETW 工作階段（需要系統管理員權限）"))?;
+        let ses = net::start().ok_or(t!("не удалось запустить ETW-сессию (нужны права администратора)", "could not start the ETW session (administrator rights needed)", ar: "تعذر بدء جلسة ETW (يلزم حقوق المسؤول)", ja: "ETW セッションを開始できませんでした (管理者権限が必要です)", pt: "não foi possível iniciar a sessão ETW (são necessários direitos de administrador)", zh: "无法启动 ETW 会话（需要管理员权限）", es: "no se pudo iniciar la sesión ETW (se necesitan permisos de administrador)", de: "ETW-Sitzung konnte nicht gestartet werden (Administratorrechte erforderlich)", fr: "impossible de démarrer la session ETW (droits d’administrateur requis)", tr: "ETW oturumu başlatılamadı (yönetici izni gerekiyor)", tw: "無法啟動 ETW 工作階段（需要系統管理員權限）", uk: "не вдалося запустити сеанс ETW (потрібні права адміністратора)"))?;
         std::thread::sleep(Duration::from_millis(500));
         let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -61,25 +64,12 @@ fn net_selftest(out: &str) {
         let all = net::drain();
         net::stop(ses);
         let (rx, tx) = all.get(&me).copied().unwrap_or((0, 0));
-        Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", tw: "pid={me} 已接收={rx} 已傳送={tx} 資料中的處理程序數={}", all.len()))
+        Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", tw: "pid={me} 已接收={rx} 已傳送={tx} 資料中的處理程序數={}", uk: "pid={me} отримано={rx} надіслано={tx} процесів_у_даних={}", all.len()))
     })();
-    let _ = std::fs::write(out, report.unwrap_or_else(|e| tf!("ОШИБКА: {e}", "ERROR: {e}", ja: "エラー: {e}", pt: "ERRO: {e}", zh: "错误：{e}", de: "FEHLER: {e}", fr: "ERREUR : {e}", tr: "HATA: {e}", tw: "錯誤：{e}")));
+    let _ = std::fs::write(out, report.unwrap_or_else(|e| tf!("ОШИБКА: {e}", "ERROR: {e}", ar: "خطأ: {e}", ja: "エラー: {e}", pt: "ERRO: {e}", zh: "错误：{e}", es: "ERROR: {e}", de: "FEHLER: {e}", fr: "ERREUR : {e}", tr: "HATA: {e}", tw: "錯誤：{e}", uk: "ПОМИЛКА: {e}")));
 }
 
 /// (Re)registers the global "show the task manager" hotkey from the shortcut settings (none = off).
-fn sync_hotkey(hwnd: winapi::shared::windef::HWND) {
-    use winrust_common::shortcuts::{get, Action};
-    unsafe { UnregisterHotKey(hwnd, 1) };
-    let s = get(Action::TaskmgrToggle);
-    if !s.is_none() {
-        unsafe { RegisterHotKey(hwnd, 1, s.mods | 0x4000 /* MOD_NOREPEAT */, s.vk) };
-    }
-}
-
-fn xy(l: isize) -> (i32, i32) {
-    ((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32)
-}
-
 /// Если диспетчер уже запущен (именованный мьютекс жив), показывает его окно (даже спрятанное в трей) и возвращает true.
 /// Мьютекс держится до конца процесса: его хэндл намеренно не закрываем.
 fn bring_running_forward(hidden: bool) -> bool {
@@ -93,24 +83,25 @@ fn bring_running_forward(hidden: bool) -> bool {
         if hidden {
             return true; // автозагрузка, а диспетчер уже открыт: второй значок в трее не нужен
         }
-        let title = w(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員"));
+        let title = w(t!("Диспетчер задач", "Task Manager", ar: "إدارة المهام", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員", uk: "Диспетчер завдань"));
         let h = FindWindowW(w("NativeWindowsGuiWindow").as_ptr(), title.as_ptr());
         if h.is_null() {
             return false; // окна не нашли (у первой копии другой язык): лучше второе окно, чем никакого
         }
-        ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+        ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOWNA }); // SW_SHOW: see single::activate_existing
         winrust_common::fg::force(h as _); // a plain SetForegroundWindow is refused over another app's window (#272)
         true
     }
 }
 
 fn main() {
-    if let Some(i) = std::env::args().position(|a| a == "--net-selftest") {
-        if let Some(out) = std::env::args().nth(i + 1) {
+    winrust_common::launch::trust_env();
+    if let Some(i) = winrust_common::launch::args().position(|a| a == "--net-selftest") {
+        if let Some(out) = winrust_common::launch::args().nth(i + 1) {
             return net_selftest(&out);
         }
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
     // установщик при удалении: вернуть всё, что включили на странице «Ускорение» (код выхода 1 = что-то не вернулось)
     if args.first().is_some_and(|a| a == "--undo-speed") {
         let errs = boost::undo_all();
@@ -133,7 +124,7 @@ fn main() {
             let _ = std::fs::create_dir_all(store::dir());
             let _ = std::fs::write(&tray_flag, "");
         }
-        if sys::run_elevated_task() {
+        if sys::run_elevated_task() && single::appeared(Duration::from_secs(5)) {
             return;
         }
         let _ = std::fs::remove_file(&tray_flag);
@@ -141,9 +132,11 @@ fn main() {
     // Только один экземпляр: второй запуск (Ctrl+Shift+Esc, ярлык, «Параметры» → автозагрузка) поднимает уже
     // открытое окно. Из автозагрузки — молча выходим, чтобы вход в систему не открывал окно сам.
     // Мьютекс берём после перезапуска с правами администратора: иначе его держал бы промежуточный процесс.
-    let title = t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員");
-    if !single::claim() {
-        if !args.iter().any(|a| a == "--tray") && !tray_flag.exists() {
+    let title = t!("Диспетчер задач", "Task Manager", ar: "إدارة المهام", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員", uk: "Диспетчер завдань");
+    if snapshot.is_none() && !single::claim() {
+        // consumed here too: a flag left behind would keep every later launch hidden
+        let from_tray = sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok();
+        if !args.iter().any(|a| a == "--tray") && !from_tray && !tray_flag.exists() {
             single::activate_existing(title);
         }
         return;
@@ -153,9 +146,7 @@ fn main() {
     // (panic = "abort" всё равно сначала вызывает этот хук.)
     let fallback_args = ifeo.clone().unwrap_or_default();
     std::panic::set_hook(Box::new(move |info| {
-        let dir = store::dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("crash.log"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
+        winrust_common::crash::record(&store::dir().join("crash.log"), info);
         sys::start_real_taskmgr(&fallback_args, true);
     }));
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
@@ -187,32 +178,25 @@ fn main() {
 
     let mut win = nwg::Window::default();
     nwg::Window::builder()
-        .flags(if hidden || snapshot.is_some() { nwg::WindowFlags::MAIN_WINDOW } else { nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE })
+        .flags(nwg::WindowFlags::MAIN_WINDOW)
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
-        .position(cfg.pos)
+        .position(single::usable_position(cfg.pos, cfg.size.0 as i32, scale))
         .title(title)
         .build(&mut win)
         .unwrap();
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)
     if let Some(h) = win.handle.hwnd() {
         single::mark_window(h);
-        single::ensure_on_screen(h);
     }
-    let mut search = nwg::TextInput::default();
-    nwg::TextInput::builder()
-        .parent(&win)
-        .placeholder_text(Some(draw::search_hint()))
-        .flags(nwg::TextInputFlags::VISIBLE | nwg::TextInputFlags::TAB_STOP)
-        .position((0, 0))
-        .size((300, 20))
-        .build(&mut search)
-        .unwrap();
+    let fonts = Fonts::new(scale);
+    let cue = search_placeholder();
+    let search = new_search_edit(win.handle.hwnd().unwrap(), cue, Some(fonts.get(Font::Ui)));
     // поле ввода окна «Запустить новую задачу»: контрол создаётся сразу, показывается по требованию
     let mut run_input = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&win)
-        .placeholder_text(Some(t!("например, notepad.exe", "e.g. notepad.exe", ja: "例: notepad.exe", pt: "por exemplo, notepad.exe", zh: "例如 notepad.exe", tw: "例如 notepad.exe")))
+        .placeholder_text(Some(t!("например, notepad.exe", "e.g. notepad.exe", ar: "مثال: notepad.exe", ja: "例: notepad.exe", pt: "por exemplo, notepad.exe", zh: "例如 notepad.exe", es: "p. ej., notepad.exe", tw: "例如 notepad.exe", uk: "наприклад, notepad.exe", fr: "p. ex. notepad.exe", de: "z. B. notepad.exe", tr: "ör. notepad.exe")))
         .flags(nwg::TextInputFlags::TAB_STOP)
         .position((0, 0))
         .size((200, 22))
@@ -224,13 +208,15 @@ fn main() {
     nwg::Timer::builder().parent(&win).interval(1000).stopped(snapshot.is_some()).build(&mut timer).unwrap();
     let mut tray = nwg::TrayNotification::default();
     if snapshot.is_none() {
-        nwg::TrayNotification::builder().parent(&win).icon(Some(&tray_icon)).tip(Some(t!("Диспетчер задач (Rust)", "Task Manager (Rust)", ja: "タスク マネージャー (Rust)", pt: "Gerenciador de Tarefas (Rust)", zh: "任务管理器（Rust）", es: "Administrador de tareas (Rust)", de: "Task-Manager (Rust)", fr: "Gestionnaire des tâches (Rust)", tr: "Görev Yöneticisi (Rust)", tw: "工作管理員（Rust）"))).build(&mut tray).unwrap();
+        nwg::TrayNotification::builder().parent(&win).icon(Some(&tray_icon)).tip(Some(t!("Диспетчер задач (Rust)", "Task Manager (Rust)", ar: "إدارة المهام (Rust)", ja: "タスク マネージャー (Rust)", pt: "Gerenciador de Tarefas (Rust)", zh: "任务管理器（Rust）", es: "Administrador de tareas (Rust)", de: "Task-Manager (Rust)", fr: "Gestionnaire des tâches (Rust)", tr: "Görev Yöneticisi (Rust)", tw: "工作管理員（Rust）", uk: "Диспетчер завдань (Rust)"))).build(&mut tray).unwrap();
     }
 
     let ui = Ui {
         page,
         nav_open: false,
         th: theme(),
+        menu_dark: false,
+        last_style: winrust_common::style::style(),
         rows: vec![],
         sel: None,
         hold: None,
@@ -248,6 +234,7 @@ fn main() {
         lay: None,
         last_click: None,
         col_drag: None,
+        head_drag: None,
         run: false,
     };
     let app = Rc::new(App {
@@ -257,228 +244,32 @@ fn main() {
         timer,
         tray,
         tray_icon,
+        tray_meter: RefCell::new(tray_icon::TrayCpuMeter::new()),
         icon_big,
         data: RefCell::new(Data::new(cfg.clone())),
         ui: RefCell::new(ui),
-        fonts: RefCell::new(Fonts::new(scale)),
+        fonts: RefCell::new(fonts),
         scale,
         edit_brush: Cell::new(0),
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
+        search_cue: Cell::new(cue),
         run_rect: Cell::new(R::new(0, 0, 0, 0)),
         last_tick: Cell::new(Instant::now()),
+        painted: RefCell::default(),
+        dress: Cell::default(),
+        gathering: Cell::new(false),
+        gathered: std::sync::mpsc::channel(),
+        startup_asked: Cell::new(0),
+        startup_got: Cell::new(0),
+        startup_read: std::sync::mpsc::channel(),
     });
     app.apply_theme();
-    {
-        let mut d = app.data.borrow_mut();
-        match page {
-            Page::Startup => d.load_startup(),
-            Page::History => d.load_history(),
-            _ => {}
-        }
+    app.update_tray_meter();
+    match page {
+        Page::Startup => app.load_startup(),
+        Page::History => app.data.borrow_mut().load_history(),
+        _ => {}
     }
-    if snapshot.is_none() {
-        app.tick();
-        app.apply_speed(); // сохранённая частота обновления (в том числе «Приостановлено»)
-    }
-
-    // global hotkey (default Ctrl+Alt+T), changeable in rust-shortcuts
-    let hwnd = app.win.handle.hwnd().unwrap();
-    if snapshot.is_none() {
-        sync_hotkey(hwnd);
-    }
-    winrust_common::shortcuts::allow_broadcast(hwnd as _); // this window may be elevated
-
-    // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
-    let activate_msg = single::activate_message();
-
-    let a = app.clone();
-    let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
-        if msg == winrust_common::fg::WM_FORCE {
-            winrust_common::fg::take_foreground(hwnd as _);
-            return Some(0);
-        }
-        if let Some(r) = unsafe { winrust_common::caption::message(hwnd as _, msg, w, l) } {
-            return Some(r);
-        }
-        let l = winrust_common::caption::content_lp(hwnd as _, msg, l);
-        if msg == winrust_common::style::msg() {
-            a.apply_theme();
-            return Some(0);
-        }
-        match msg {
-            WM_PAINT | WM_PRINTCLIENT => {
-                a.paint(hwnd, winrust_common::look::printed(msg, w as _) as _);
-                Some(0)
-            }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                a.refresh_system_theme();
-                None
-            }
-            WM_ERASEBKGND => Some(1),
-            WM_GETMINMAXINFO => unsafe {
-                let mmi = &mut *(l as *mut MINMAXINFO);
-                mmi.ptMinTrackSize = winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (560.0 * a.scale) as i32 };
-                Some(0)
-            },
-            WM_DISPLAYCHANGE => {
-                single::ensure_on_screen(hwnd);
-                None
-            }
-            WM_SIZE => {
-                if w == SIZE_RESTORED {
-                    single::ensure_on_screen(hwnd);
-                }
-                a.invalidate();
-                None
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = xy(l);
-                a.on_mouse_move(hwnd, x, y);
-                None
-            }
-            WM_MOUSELEAVE => {
-                a.on_mouse_leave();
-                None
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = xy(l);
-                a.on_lbutton_down(hwnd, x, y);
-                Some(0)
-            }
-            WM_LBUTTONUP => {
-                a.on_lbutton_up();
-                None
-            }
-            WM_RBUTTONUP => {
-                let (x, y) = xy(l);
-                a.on_rbutton_up(hwnd, x, y);
-                Some(0)
-            }
-            WM_MOUSEWHEEL => {
-                a.on_wheel(((w >> 16) & 0xFFFF) as i16);
-                Some(0)
-            }
-            winrust_common::touch::WM_GESTURENOTIFY => unsafe {
-                winrust_common::touch::allow_vertical_pan(hwnd as _);
-                None
-            },
-            winrust_common::touch::WM_GESTURE => unsafe {
-                if let Some(steps) = winrust_common::touch::vertical_pan_steps(hwnd as _, l, steps(&[S7]) as i32) {
-                    if steps != 0 {
-                        a.on_wheel((-steps).saturating_mul(WHEEL_DELTA as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
-                    }
-                    Some(0)
-                } else {
-                    None
-                }
-            },
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                a.on_key(hwnd, w as u32);
-                None
-            }
-            WM_TIMER if w == 77 => {
-                a.on_tip_timer(hwnd);
-                Some(0)
-            }
-            WM_CTLCOLOREDIT => unsafe {
-                // поле поиска: цвета как у плашки в шапке
-                let th = a.ui.borrow().th;
-                winapi::um::wingdi::SetTextColor(w as _, th.text.c());
-                winapi::um::wingdi::SetBkColor(w as _, th.panel.c());
-                Some(a.edit_brush.get())
-            },
-            m if m == winrust_common::shortcuts::msg() => {
-                winrust_common::shortcuts::reload();
-                sync_hotkey(hwnd);
-                a.invalidate();
-                Some(0)
-            }
-            WM_HOTKEY if w == 1 => {
-                a.show_window();
-                Some(0)
-            }
-            m if activate_msg != 0 && m == activate_msg => {
-                a.show_window();
-                Some(0)
-            }
-            WM_SETCURSOR => {
-                // над границей колонки — курсор «тянуть влево-вправо», иначе обычная стрелка от nwg
-                let over = matches!(a.ui.try_borrow().map(|u| u.hit), Ok(Hit::ColResize(_)));
-                if over {
-                    unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE)) };
-                    Some(1)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    })
-    .unwrap();
-    unsafe { winrust_common::caption::attach(hwnd as _) };
-    if let Some(out) = snapshot {
-        return bench::shoot(&app, &out);
-    }
-
-    let a = app.clone();
-    let _h = nwg::full_bind_event_handler(&app.win.handle, move |evt, data, handle| {
-        use nwg::Event as E;
-        match evt {
-            E::OnWindowClose => {
-                if let nwg::EventData::OnWindowClose(d) = data {
-                    let (asked, to_tray) = { let c = &a.data.borrow().cfg; (c.tray_asked, c.to_tray) };
-                    let to_tray = if asked { Some(to_tray) } else { a.ask_tray() };
-                    if to_tray.is_none() {
-                        d.close(false); // "Cancel": the window stays
-                    } else if to_tray == Some(true) {
-                        d.close(false);
-                        a.save_settings();
-                        a.win.set_visible(false);
-                    } else {
-                        a.quit();
-                    }
-                }
-            }
-            E::OnTimerTick => a.on_timer(),
-            E::OnTextInput if handle == a.search.handle => a.on_search_changed(),
-            E::OnMousePress(nwg::MousePressEvent::MousePressLeftUp) if handle == a.tray.handle => a.show_window(),
-            E::OnContextMenu if handle == a.tray.handle => {
-                let (x, y) = nwg::GlobalCursor::position();
-                let items = a.tray_menu();
-                if let Some(h) = a.win.handle.hwnd() {
-                    if let Some(act) = a.show_menu(h, &items, x, y) {
-                        a.do_act(act);
-                    }
-                }
-            }
-            _ => {}
-        }
-    });
-    // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
-    if app.win.visible() {
-        if let Some(h) = app.win.handle.hwnd() {
-            winrust_common::fg::force(h as _);
-        }
-    }
-
-    // Enter — запустить, Esc — закрыть: клавиши приходят в поле ввода, до окна они не доходят
-    let a = app.clone();
-    let _run_keys = nwg::bind_raw_event_handler(&app.run_input.handle, 0x10001, move |_hwnd, msg, w, _l| -> Option<isize> {
-        if msg != WM_KEYDOWN {
-            return None;
-        }
-        match w as u32 {
-            13 => {
-                a.run_command();
-                Some(0)
-            }
-            27 => {
-                a.close_run_dialog();
-                Some(0)
-            }
-            _ => None,
-        }
-    })
-    .unwrap();
-    nwg::dispatch_thread_events();
+    app.rebuild();
+    events::run_loop(app, !hidden, snapshot);
 }
