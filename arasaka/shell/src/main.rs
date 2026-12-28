@@ -2512,9 +2512,7 @@ impl App {
             keys::switching().store(false, Relaxed);
             self.alt_done(keys::CANCEL)?;
         }
-        let pid = apps::pid_of(fg);
-        follow_moves(pid);
-        if pid == std::process::id() {
+        if apps::pid_of(fg) == std::process::id() {
             return Ok(());
         }
         // the click that plays a menu's slot brings the settings window forward
@@ -3806,12 +3804,23 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             Ok(())
         }),
         // windows open, close and take the focus in bursts: one scan once the burst is over
-        WM_WINEVENT if wp.0 == EVENT_OBJECT_LOCATIONCHANGE as usize => with_app(|a| {
-            a.watch_zoom();
-            a.zoomed(HWND(lp.0 as *mut _))
-        }),
+        WM_WINEVENT if wp.0 == EVENT_OBJECT_LOCATIONCHANGE as usize => {
+            let mut heard = false;
+            with_app(|a| {
+                heard = true;
+                a.watch_zoom();
+                a.zoomed(HWND(lp.0 as *mut _))
+            });
+            // dropped by a busy app, the move that takes a screen would leave its bars over the window: no other event
+            // comes after it
+            if !heard {
+                scan_soon(hwnd);
+            }
+        }
         WM_WINEVENT => {
             if wp.0 == EVENT_SYSTEM_FOREGROUND as usize {
+                // whether the app is busy or not: the moves of the window in front are heard from its process alone
+                follow_moves(apps::pid_of(unsafe { GetForegroundWindow() }));
                 with_app(App::foreground);
             }
             with_app(|a| a.window_event(wp.0 as u32, HWND(lp.0 as *mut _)));
@@ -5465,6 +5474,16 @@ mod tests {
         });
         let waited: Vec<_> = std::iter::from_fn(next_waiting).collect();
         assert_eq!(waited, [(keys::WM_ALTTAB, 0, 0), (keys::WM_ALTUP, keys::SWITCH, 0), (play_msg(), 2, 0), (WM_POWERBROADCAST, 0, 0)], "every key in order, the last of each state");
+    }
+
+    #[test]
+    fn a_window_that_moves_while_the_app_is_busy_is_looked_at_once_it_is_free() {
+        SCAN.store(false, Relaxed);
+        APP.with(|a| {
+            let _busy = a.borrow_mut();
+            proc(HWND::default(), WM_WINEVENT, WPARAM(EVENT_OBJECT_LOCATIONCHANGE as usize), LPARAM(0));
+        });
+        assert!(SCAN.load(Relaxed));
     }
 
     #[test]
