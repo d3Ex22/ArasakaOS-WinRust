@@ -171,13 +171,14 @@ fn own_page(uri: &str) -> Option<Own> {
     match uri.trim().to_ascii_lowercase().as_str() {
         "ms-settings:" => Some(Own::Home),
         "ms-settings:display" | "ms-settings:nightlight" => Some(Own::Page("display")),
-        "ms-settings:sound" => Some(Own::Page("sound")),
+        "ms-settings:sound" | "ms-settings:apps-volume" => Some(Own::Page("sound")),
         "ms-settings:personalization" | "ms-settings:colors" | "ms-settings:personalization-colors" | "ms-settings:themes" => Some(Own::Page("personalization")),
-        "ms-settings:lockscreen" => Some(Own::Page("lockscreen")),
+        "ms-settings:lockscreen" | "ms-settings:personalization-background" => Some(Own::Page("lockscreen")),
         "ms-settings:powersleep" | "ms-settings:storagesense" | "ms-settings:batterysaver" => Some(Own::Page("power")),
         "ms-settings:network" | "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some(Own::Page("network")),
         "ms-settings:bluetooth" | "ms-settings:network-airplanemode" => Some(Own::Page("bluetooth")),
         "ms-settings:appsfeatures" => Some(Own::Page("apps")),
+        "ms-settings:defaultapps" => Some(Own::Page("defaultapps")),
         "ms-settings:windowsupdate" => Some(Own::Page("update")),
         "ms-settings:about" => Some(Own::Page("about")),
         "ms-settings:shortcuts" | "ms-settings:keyboardshortcuts" => Some(Own::Page("shortcuts")),
@@ -367,7 +368,9 @@ mod tests {
         assert_eq!(own_page("ms-settings:powersleep"), Some(Own::Page("power")));
         assert_eq!(own_page("ms-settings:network"), Some(Own::Page("network"))); // the Win+X menu, the bar's network icon
         assert_eq!(own_page("ms-settings:network-status"), Some(Own::Page("network")));
-        assert_eq!(own_page("ms-settings:personalization-background"), None);
+        assert_eq!(own_page("ms-settings:personalization-background"), Some(Own::Page("lockscreen"))); // one page holds both
+        assert_eq!(own_page("ms-settings:defaultapps"), Some(Own::Page("defaultapps")));
+        assert_eq!(own_page("ms-settings:defaultapps?registeredAppMachine=WinRust"), None, "one app's page: Windows only");
         assert_eq!(own_page("ms-settings:lockscreen"), Some(Own::Page("lockscreen")));
         assert_eq!(own_page("MS-Settings:LockScreen"), Some(Own::Page("lockscreen")));
         assert_eq!(own_page("ms-settings:network-wifi"), Some(Own::Page("network")));

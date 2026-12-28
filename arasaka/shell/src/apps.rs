@@ -497,6 +497,10 @@ pub fn launch(target: &str) {
 /// `launch`, done when it returns.
 pub fn launch_now(target: &str) {
     let id = target.strip_prefix(r"shell:AppsFolder\").unwrap_or(target);
+    // Windows' own Settings, listed among the apps: ours, unless the user picked Windows' one
+    if id.starts_with("windows.immersivecontrolpanel_") {
+        return open_now("ms-settings:");
+    }
     if id.contains('!') && !id.contains('\\') {
         let started = unsafe { CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
             .and_then(|m| unsafe { m.ActivateApplication(&HSTRING::from(id), None, ACTIVATEOPTIONS(0)) });
