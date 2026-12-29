@@ -555,16 +555,14 @@ fn rows_of(table: &[(lang::Tr, bool, Op)]) -> Vec<(String, bool, Op)> {
     table.iter().map(|&(s, warn, op)| (lang::tr(s).to_string(), warn, op)).collect()
 }
 
-/// "Open file location" for an app's file. A group's shortcut lives in the hidden settings folder, which the settings
-/// window manages: only its target is offered.
+/// "Open file location" for an app's file and, when it is a shortcut from another folder, "Open shortcut location".
 fn place_rows(file: &str) -> Vec<(String, bool, Op)> {
-    let hidden = std::path::Path::new(file).starts_with(config::dir());
     apps::places(file)
         .into_iter()
-        .filter_map(|p| match p {
-            apps::Place::File => Some((lang::tr(lang::OPEN_LOCATION).into(), false, Op::Folder)),
-            apps::Place::Gone => Some((lang::tr(lang::TARGET_GONE).into(), false, Op::Off)),
-            apps::Place::Link => (!hidden).then(|| (lang::tr(lang::OPEN_LINK_LOCATION).into(), false, Op::LinkFolder)),
+        .map(|p| match p {
+            apps::Place::File => (lang::tr(lang::OPEN_LOCATION).into(), false, Op::Folder),
+            apps::Place::Gone => (lang::tr(lang::TARGET_GONE).into(), false, Op::Off),
+            apps::Place::Link => (lang::tr(lang::OPEN_LINK_LOCATION).into(), false, Op::LinkFolder),
         })
         .collect()
 }
@@ -5474,6 +5472,18 @@ mod tests {
         });
         let waited: Vec<_> = std::iter::from_fn(next_waiting).collect();
         assert_eq!(waited, [(keys::WM_ALTTAB, 0, 0), (keys::WM_ALTUP, keys::SWITCH, 0), (play_msg(), 2, 0), (WM_POWERBROADCAST, 0, 0)], "every key in order, the last of each state");
+    }
+
+    #[test]
+    fn a_widgets_shortcut_offers_its_app_and_its_own_place() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let dir = config::dir().join("Apps").join("Night Market");
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("Shell.lnk");
+        let app = std::env::current_exe().unwrap();
+        winrust_common::groups::make_link(&link, &app.to_string_lossy(), "").unwrap();
+        let ops: Vec<Op> = place_rows(&link.to_string_lossy()).into_iter().map(|r| r.2).collect();
+        assert!(matches!(ops[..], [Op::Folder, Op::LinkFolder]));
     }
 
     #[test]
