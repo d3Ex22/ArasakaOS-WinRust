@@ -101,7 +101,7 @@ fn apply(h: HWND, want: [Option<u32>; 5], pick: impl Fn(usize) -> bool) {
 
 pub(crate) fn paint(h: HWND) {
     let active = unsafe { GetForegroundWindow() } == h;
-    apply(h, attributes(&style(), active, contour::drawn(h), band::holds(h)), |_| true);
+    apply(h, attributes(&style(), active, contour::hides_edge(h), band::holds(h)), |_| true);
 }
 
 /// Whether the frame set `attr` on `h`: the program's own call for it is refused.
@@ -127,7 +127,7 @@ pub(crate) fn backdrop(h: HWND) -> u32 {
 
 /// The system's edge of `h` in `colour`, as the focus lights it.
 pub(crate) fn edge(h: HWND, colour: u32) {
-    if !contour::drawn(h) && ours(h, DWMWA_BORDER_COLOR as u32) {
+    if !contour::hides_edge(h) && ours(h, DWMWA_BORDER_COLOR as u32) {
         set(h, DWMWA_BORDER_COLOR, colour);
     }
 }
@@ -148,7 +148,7 @@ pub(crate) fn message(h: HWND, msg: u32, wp: WPARAM, _: LPARAM) -> Option<LRESUL
         let s = style();
         // the focus lights the edge itself, from the inactive colour
         let lights = wp != 0 && s.focus.variant != arasaka_winfx::contour::focus::OFF;
-        apply(h, attributes(&s, wp != 0, contour::drawn(h), band::holds(h)), |i| i == TEXT || (i == BORDER && !lights));
+        apply(h, attributes(&s, wp != 0, contour::hides_edge(h), band::holds(h)), |i| i == TEXT || (i == BORDER && !lights));
     }
     None
 }

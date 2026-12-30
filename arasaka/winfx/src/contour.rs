@@ -13,21 +13,10 @@ pub const HALO: u32 = 5;
 pub const OUTER_BEVELS: u32 = 6;
 pub const OUTER_BRACKETS: u32 = 7;
 pub const NAMES: [&str; 8] = ["system", "line", "brackets", "stepped", "bar", "halo", "outer-bevels", "outer-brackets"];
-/// The brackets without the line they stand on: outer brackets on the edge (`inner`), not offered in the settings.
-pub const CORNERS: u32 = 8;
 
 /// Whether `variant` is drawn outside the window rather than on its edge.
 pub fn outside(variant: u32) -> bool {
     matches!(variant, OUTER_BEVELS | OUTER_BRACKETS)
-}
-
-/// The contour drawn on the edge closest to `variant`, for a window that cannot paint a band.
-pub fn inner(variant: u32) -> u32 {
-    match variant {
-        OUTER_BEVELS => LINE,
-        OUTER_BRACKETS => CORNERS,
-        v => v,
-    }
 }
 
 /// The opacity of the thin line the brackets stand on.
@@ -230,11 +219,9 @@ pub fn rest(out: &mut Vec<Bar>, variant: u32, f: &Focus, edge: u32, active: bool
     let outline = |out: &mut Vec<Bar>, colour: u32, alpha: f32, t: f32, inset: f32| out.extend(sides(w, h, t, inset).map(|band| Bar { colour, alpha, band }));
     match variant {
         LINE => outline(out, edge, 1.0, line, 0.0),
-        BRACKETS | CORNERS => {
+        BRACKETS => {
             let arm = (f.arm * scale).round().max(2.0 * line);
-            if variant == BRACKETS {
-                outline(out, edge, THIN, thin, 0.0);
-            }
+            outline(out, edge, THIN, thin, 0.0);
             for (x, y, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)] {
                 let at = |wide: f32, tall: f32| [f32::min(x, x + sx * wide), f32::min(y, y + sy * tall), wide, tall];
                 out.push(Bar { colour: accent, alpha: 1.0, band: at(arm, line) });
@@ -636,13 +623,6 @@ pub mod outer {
         }
 
         #[test]
-        fn a_window_without_its_band_draws_the_closest_contour_on_its_edge() {
-            use super::super::{CORNERS, HALO, LINE, inner, outside};
-            assert_eq!([inner(OUTER_BRACKETS), inner(OUTER_BEVELS), inner(HALO)], [CORNERS, LINE, HALO]);
-            assert!(!outside(inner(OUTER_BRACKETS)) && !outside(inner(OUTER_BEVELS)));
-        }
-
-        #[test]
         fn the_band_resizes_from_the_side_or_corner_under_it() {
             let at = |x, y| grip(x, y, 400, 300, 8);
             assert_eq!([at(200, 150), at(8, 8), at(391, 291)], [None; 3], "inside the band");
@@ -714,7 +694,7 @@ mod tests {
             rest(&mut out, v, &f, 0x303030, active, w, 480.0, 1.25);
             out
         };
-        let all: Vec<Vec<Bar>> = [LINE, BRACKETS, CORNERS, STEPPED, BAR, HALO].iter().map(|&v| of(v, true, 640.0)).collect();
+        let all: Vec<Vec<Bar>> = [LINE, BRACKETS, STEPPED, BAR, HALO].iter().map(|&v| of(v, true, 640.0)).collect();
         for (i, v) in all.iter().enumerate() {
             assert!(!v.is_empty());
             let [x, y, w, h] = [0.0, 0.0, 640.0, 480.0];
@@ -722,25 +702,12 @@ mod tests {
             // nothing reaches further in than a tube's glow
             assert!(v.iter().all(|b| b.band[2] <= 12.0 || b.band[3] <= 12.0), "{i}");
             assert!(all[i + 1..].iter().all(|o| o != v));
-            let v = [LINE, BRACKETS, CORNERS, STEPPED, BAR, HALO][i];
+            let v = [LINE, BRACKETS, STEPPED, BAR, HALO][i];
             assert_eq!(of(v, false, 900.0).len(), all[i].len(), "a resize or a change of focus moves the same bars");
         }
         assert!(of(SYSTEM, true, 640.0).is_empty());
         let dim = of(BAR, false, 640.0);
         assert!(dim.iter().all(|b| b.colour == 0x303030 || b.alpha == 0.0), "an inactive window shows no accent");
-    }
-
-    #[test]
-    fn corners_are_the_brackets_without_their_line() {
-        let f = theme();
-        let of = |v: u32| {
-            let mut out = Vec::new();
-            rest(&mut out, v, &f, 0x303030, true, 640.0, 480.0, 1.25);
-            out
-        };
-        let brackets: Vec<Bar> = of(BRACKETS).into_iter().filter(|b| b.alpha == 1.0).collect();
-        assert_eq!(of(CORNERS), brackets);
-        assert!(NAMES.get(CORNERS as usize).is_none(), "not offered in the settings");
     }
 
     #[test]

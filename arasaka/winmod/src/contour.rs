@@ -2,8 +2,9 @@
 //! its process, so the contour is part of the window and moves, sizes and stacks with it. Its bands are stretched
 //! pixels of colour: a resize only moves them, and the focus ring plays on the compositor. One WARP device per process,
 //! made off the windows' threads. A window whose caption the system draws, or whose target is taken, plays the focus
-//! on the system's edge instead (`frame::edge`). The contours drawn outside the window are its band's (`band`).
-use crate::{band, frame};
+//! on the system's edge instead (`frame::edge`). The contours drawn outside the window are its band's (`band`); a window
+//! that cannot hold one shows none, the system's edge hidden too.
+use crate::{band, frame, style};
 use arasaka_winfx::{
     Style,
     contour::{self, Bar, Bezier, Piece, Pose, focus},
@@ -92,27 +93,14 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s.get_or_insert_with(State::default))
 }
 
-/// Whether the style asks for anything of the contour.
+/// Whether the style asks for anything of the contour on the window's edge.
 fn wanted(s: &Style) -> bool {
-    s.has(flag::FRAME) && (s.contour != contour::SYSTEM || s.focus.variant != focus::OFF)
-}
-
-/// The style as the targets draw it: a contour drawn outside on the edge, for a window that cannot hold its band.
-fn style() -> Style {
-    let s = crate::style();
-    Style { contour: contour::inner(s.contour), ..s }
-}
-
-/// Makes the process's device ahead, unless the contour is drawn outside: then once a window cannot hold its band.
-pub(crate) fn prepare() {
-    if !contour::outside(crate::style().contour) {
-        make();
-    }
+    s.has(flag::FRAME) && !band::outside(s) && (s.contour != contour::SYSTEM || s.focus.variant != focus::OFF)
 }
 
 /// Makes the process's device on a thread of its own, the first time it is wanted: the held windows take their contour
 /// once it is there.
-fn make() {
+pub(crate) fn make() {
     let s = style();
     if !wanted(&s) || with(|s| s.device.is_some() || std::mem::replace(&mut s.making, true)) {
         return;
@@ -349,8 +337,8 @@ fn light_bars(dev: &Device, d: &Drawn, f: &contour::Focus) -> Result<()> {
     }
 }
 
-/// Takes or gives back `h`'s contour as the style asks: in its band when drawn outside, by its own target when it
-/// draws its own caption, on the system's edge otherwise.
+/// Takes or gives back `h`'s contour as the style asks: in its band when drawn outside, or none, by its own
+/// target when it draws its own caption, on the system's edge otherwise.
 pub(crate) fn own(h: HWND) {
     // a window's frame changes on its own thread, where its timers run
     if unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) != GetCurrentThreadId() } {
@@ -358,7 +346,7 @@ pub(crate) fn own(h: HWND) {
         return;
     }
     let held = band::holds(h);
-    if band::own(h, &crate::style()) {
+    if band::own(h, &style()) {
         forget(h);
         frame::paint(h);
         return;
@@ -427,9 +415,10 @@ fn attach(dev: &mut Device, h: HWND, at: [f32; 4], scale: f32, active: bool, s: 
     }
 }
 
-/// Whether `h` draws its contour itself: the system's edge stays out of its way.
-pub(crate) fn drawn(h: HWND) -> bool {
-    band::holds(h) || (with(|s| s.drawn.iter().any(|d| d.hwnd == h as usize)) && style().contour != contour::SYSTEM)
+/// Whether the system's edge is hidden on `h`: it draws its contour itself, or shows none in place of an outer one.
+pub(crate) fn hides_edge(h: HWND) -> bool {
+    let s = style();
+    band::outside(&s) || (s.contour != contour::SYSTEM && with(|st| st.drawn.iter().any(|d| d.hwnd == h as usize)))
 }
 
 /// `h` moved or changed size: its bars follow, and a ring playing at the old size stops.
@@ -528,7 +517,7 @@ fn play(h: HWND) {
 /// The focus on the system's edge of `h`, lit in steps as the focus slot plays.
 fn light(h: HWND) {
     let s = style();
-    if s.focus.variant == focus::OFF || !s.has(flag::FRAME) {
+    if s.focus.variant == focus::OFF || !wanted(&s) {
         return;
     }
     with(|st| {
@@ -599,6 +588,13 @@ pub(crate) fn forget(h: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_without_its_outer_band_draws_nothing_on_its_edge() {
+        let at = |contour: u32| wanted(&Style { flags: flag::ON | flag::FRAME, contour, focus: contour::Focus { variant: focus::BRACKETS, ..Default::default() }, ..Style::default() });
+        assert!(at(contour::SYSTEM) && at(contour::BRACKETS));
+        assert!(!at(contour::OUTER_BEVELS) && !at(contour::OUTER_BRACKETS));
+    }
 
     #[test]
     fn colours_go_premultiplied_in_bgra() {

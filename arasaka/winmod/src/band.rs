@@ -5,7 +5,7 @@
 //! made opaque after each paint where DWM reads it, its thread's child windows included; those of another thread stay
 //! see-through during a live resize. All of the band resizes the window. Nothing is drawn while maximized, nothing runs
 //! at rest. A window that paints without GDI, has DWM draw glass, caption buttons or a backdrop in its frame, or may
-//! have, keeps its frame: its contour is drawn on its edge (`contour::inner`).
+//! have, keeps its frame and shows no contour.
 use crate::{atlas::FRAME_MS, caption, control_msg, frame, style};
 use arasaka_winfx::{
     Style,

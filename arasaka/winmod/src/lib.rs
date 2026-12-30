@@ -163,7 +163,7 @@ unsafe extern "system" fn keeper(_: *mut c_void) -> u32 {
             return 0;
         }
         notify(event::READY, pid as isize);
-        contour::prepare();
+        contour::make();
         // windows made before the module came get their frame on their own thread
         EnumWindows(Some(adopt_each), pid as LPARAM);
         keep();
